@@ -579,4 +579,19 @@ export interface LocationRequestRecord {
   updatedAt?: unknown;
 }
 
-
+export interface LiveLocationRecord {
+  uid: string;
+  role: 'driver' | 'customer' | 'admin';
+  displayName: string;
+  latitude: number;
+  longitude: number;
+  timestamp: number;
+  accuracyMeters: number;
+  heading: number;
+  rotationDeg: number;
+  speedKmh: number;
+  isMoving: boolean;
+  vehicleType: VehicleType | 'none';
+  source: 'watchPosition' | 'gps' | 'google_maps_share';
+  updatedAt?: unknown;
+}

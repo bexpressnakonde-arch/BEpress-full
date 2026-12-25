@@ -58,8 +58,10 @@ import type {
 import { NakondeMap, type MapPickedPlace } from './NakondeMap';
 import { NakondeSearchBox, type SelectedLocation } from './NakondeSearchBox';
 import { NavigationDirectionsCard } from './NavigationDirectionsCard';
+import { GpsPermissionPrompt } from './GpsPermissionPrompt';
 import {
   type PhoneLocationFix,
+  type PhoneLocationPermissionState,
   analyzeLocationFixQuality,
   checkPhoneLocationPermission,
   clearIncomingPageLocationCommand,
@@ -80,6 +82,10 @@ import {
   subscribeToLiveDriverStream,
   type LiveDriverStreamRecord,
 } from '../utils/driverLocationStream';
+import {
+  subscribeToDatabaseLiveLocations,
+  subscribeToGpsPermissionChanges,
+} from '../utils/liveGpsTracker';
 import {
   requestDeviceOrientationAccess,
   startDeviceOrientationTracker,
@@ -132,6 +138,8 @@ export function CustomerView({
   const [customerRotationDeg, setCustomerRotationDeg] = useState<number | null>(null);
   const [livePickupSynced, setLivePickupSynced] = useState(false);
   const [showPermissionPrompt, setShowPermissionPrompt] = useState(true);
+  const [gpsPermissionState, setGpsPermissionState] =
+    useState<PhoneLocationPermissionState>('prompt');
   const [customerPhone, setCustomerPhone] = useState('');
   const [voiceNavActive, setVoiceNavActive] = useState(false);
   const [rideActionBusy, setRideActionBusy] = useState(false);
@@ -381,6 +389,7 @@ export function CustomerView({
             role: 'customer',
             lat: fix.lat,
             lng: fix.lng,
+            timestamp: fix.timestamp,
             heading: resolvedHeading,
             rotationDeg: resolvedRotation,
             speedKmh: activelyMoving ? safeSpeed : 0,
@@ -388,7 +397,7 @@ export function CustomerView({
             isMoving: activelyMoving,
             displayName: signedInUser.displayName || 'Rider',
             photoUrl: signedInUser.photoURL,
-            source: 'gps',
+            source: 'watchPosition',
           });
         }
 
@@ -536,7 +545,19 @@ export function CustomerView({
     };
   }, [applySynchronizedFix]);
 
-  // Immediately sense current live phone location on app open, on login, and whenever returning to the app
+  // Observe live browser GPS permission state so the prompt reflects granted/prompt/denied in real time
+  useEffect(() => {
+    return subscribeToGpsPermissionChanges((state) => {
+      setGpsPermissionState(state);
+      if (state === 'granted') {
+        setShowPermissionPrompt(false);
+      } else if (state === 'denied') {
+        setShowPermissionPrompt(true);
+      }
+    });
+  }, []);
+
+  // Immediately sense current live phone location when GPS permission is already granted, and on resume
   useEffect(() => {
     let cancelled = false;
     let lastResumeMs = 0;
@@ -544,13 +565,16 @@ export function CustomerView({
     const triggerCustomerLiveSync = (forceFresh = false) => {
       checkPhoneLocationPermission().then((perm) => {
         if (cancelled) return;
-        if (perm === 'granted' || perm === 'prompt') {
+        setGpsPermissionState(perm);
+        if (perm === 'granted') {
           if (forceFresh) {
             latestPhoneFixRef.current = null;
           }
           livePickupSyncedRef.current = true;
           setLivePickupSynced(true);
           runGpsScan(false);
+        } else if (perm === 'prompt' || perm === 'denied') {
+          setShowPermissionPrompt(true);
         }
       });
     };
@@ -915,6 +939,27 @@ export function CustomerView({
       },
     });
   }, []);
+
+  // Also subscribe directly to persisted Firestore `/live_locations` (driver roles)
+  // so database-backed live tracking stays populated across server restarts & refreshes
+  useEffect(() => {
+    if (!user) return;
+    return subscribeToDatabaseLiveLocations({
+      mode: 'drivers_only',
+      onUpdate: (dbMap) => {
+        setLiveBackendLocations((prev) => {
+          const merged = { ...prev };
+          for (const [uid, rec] of Object.entries(dbMap)) {
+            const existing = merged[uid];
+            if (!existing || rec.updatedAt >= existing.updatedAt) {
+              merged[uid] = rec;
+            }
+          }
+          return merged;
+        });
+      },
+    });
+  }, [user]);
 
   // Real-time merged online driver fleet: overlays freshest SSE coordinates/heading/speed onto Firestore drivers_public
   const liveOnlineDrivers = useMemo(() => {
@@ -1888,49 +1933,26 @@ export function CustomerView({
             </div>
           )}
 
-          {/* Optional Single-Button GPS Sync Prompt */}
-          {showPermissionPrompt && !pickup && !activeRide && !cancelledRideToRate && (
-            <div className="bg-blue-900 text-white rounded-2xl p-4 flex flex-col gap-3 shadow-sm">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-bold">
-                    Synchronize Live GPS, or enter your pickup manually?
-                  </h3>
-                  <p className="text-xs text-blue-100 mt-0.5">
-                    Tap Synchronize GPS to automatically connect to your phone&apos;s live Google Maps GPS and turn on real-time navigation.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowPermissionPrompt(false)}
-                  className="text-blue-200 hover:text-white p-1"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => runGpsScan(true)}
-                  className="w-full min-h-[44px] bg-white hover:bg-emerald-50 text-emerald-900 font-extrabold text-xs sm:text-sm rounded-xl transition-colors flex items-center justify-center gap-2 px-3"
-                >
-                  <Crosshair className="w-4 h-4 text-emerald-700 shrink-0" />
-                  <span>Synchronize GPS</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowPermissionPrompt(false);
-                    setMapClickTarget('pickup');
-                    window.setTimeout(() => pickupInputRef.current?.focus(), 30);
-                  }}
-                  className="w-full min-h-[44px] bg-blue-800 hover:bg-blue-700 border border-blue-500 text-white font-bold text-xs sm:text-sm rounded-xl transition-colors px-3"
-                >
-                  Add Manually
-                </button>
-              </div>
-            </div>
-          )}
+          {/* Permission-Based Continuous GPS Updates Prompt */}
+          {showPermissionPrompt &&
+            gpsStatus !== 'active' &&
+            !pickup &&
+            !activeRide &&
+            !cancelledRideToRate && (
+              <GpsPermissionPrompt
+                role="customer"
+                permissionState={gpsPermissionState}
+                gpsStatus={gpsStatus}
+                failureReason={gpsFailureReason}
+                onEnableContinuousGps={() => runGpsScan(true)}
+                onManualOption={() => {
+                  setShowPermissionPrompt(false);
+                  setMapClickTarget('pickup');
+                  window.setTimeout(() => pickupInputRef.current?.focus(), 30);
+                }}
+                onDismiss={() => setShowPermissionPrompt(false)}
+              />
+            )}
 
           {/* Inline GPS Off / Retry Notice (No WhatsApp Dialogs) */}
           {gpsFailureReason && gpsStatus === 'off' && (

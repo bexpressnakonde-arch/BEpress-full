@@ -502,6 +502,28 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["queryText", "requestedByUid", "requestedByName", "requestedByRole", "suggestedLat", "suggestedLng", "status", "addedPlaceName", "resolvedByAdmin", "createdAt", "updatedAt"]
+    },
+    "LiveLocation": {
+      "title": "LiveLocation",
+      "description": "Real-time continuous GPS tracking coordinates (latitude, longitude, timestamp) streamed from navigator.geolocation.watchPosition through the backend into Firestore",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["driver", "customer", "admin"] },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "timestamp": { "type": "number" },
+        "accuracyMeters": { "type": "number" },
+        "heading": { "type": "number" },
+        "rotationDeg": { "type": "number" },
+        "speedKmh": { "type": "number" },
+        "isMoving": { "type": "boolean" },
+        "vehicleType": { "type": "string", "enum": ["car", "motorcycle", "truck", "none"] },
+        "source": { "type": "string", "enum": ["watchPosition", "gps", "google_maps_share"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "role", "displayName", "latitude", "longitude", "timestamp", "accuracyMeters", "heading", "rotationDeg", "speedKmh", "isMoving", "vehicleType", "source", "updatedAt"]
     }
   },
   "firestore": {
@@ -572,6 +594,10 @@
     "/location_requests/{requestId}": {
       "schema": { "$ref": "#/entities/LocationRequest" },
       "description": "Missing location notifications sent by customers or drivers to Admin for 1-click addition onto the live map"
+    },
+    "/live_locations/{uid}": {
+      "schema": { "$ref": "#/entities/LiveLocation" },
+      "description": "Live GPS coordinates (latitude, longitude, timestamp) streamed continuously via navigator.geolocation.watchPosition and backend API"
     }
   }
 }

@@ -86,20 +86,25 @@ import {
 } from '../utils/promoRecovery';
 import {
   type PhoneLocationFix,
-  analyzeLocationFixQuality,
+  type PhoneLocationPermissionState,
   checkPhoneLocationPermission,
   clearIncomingPageLocationCommand,
   createPhoneLocationFix,
   enrichFixWithRealPlaceName,
   parseIncomingPageLocationCommand,
   reverseGeocodeCoords,
-  startWhatsAppStylePhoneGps,
 } from '../utils/phoneLocation';
 import {
   type LiveDriverStreamRecord,
   purgeLivePresenceAsAdmin,
   subscribeToLiveDriverStream,
 } from '../utils/driverLocationStream';
+import {
+  startContinuousGpsTracking,
+  subscribeToDatabaseLiveLocations,
+  subscribeToGpsPermissionChanges,
+} from '../utils/liveGpsTracker';
+import { GpsPermissionPrompt } from './GpsPermissionPrompt';
 import {
   commitDeletesInSafeChunks,
   formatDeleteErrorMessage,
@@ -846,56 +851,99 @@ export function AdminView({
     }
   };
 
-  const runAdminGpsScan = useCallback((isUserClick = false) => {
-    if (!('geolocation' in navigator)) {
-      setAdminGpsStatus('off');
-      return;
-    }
-    if (stopAdminGpsRef.current) {
-      stopAdminGpsRef.current();
-      stopAdminGpsRef.current = null;
-    }
-    setAdminGpsStatus('scanning');
-    if (isUserClick) {
-      setAdminFollowGps(true);
-    }
+  const [adminGpsPermissionState, setAdminGpsPermissionState] =
+    useState<PhoneLocationPermissionState>('prompt');
+  const [adminGpsFailureReason, setAdminGpsFailureReason] = useState<string | null>(null);
+  const [dismissedAdminGpsPrompt, setDismissedAdminGpsPrompt] = useState(false);
 
-    let firstDelivered = false;
-    stopAdminGpsRef.current = startWhatsAppStylePhoneGps({
-      onFix: (fix) => {
-        const prev = latestAdminFixRef.current;
-        const analysis = analyzeLocationFixQuality(fix, prev);
-        const labelEnriched = Boolean(prev && fix.label !== prev.label);
-        if (firstDelivered && prev && !analysis.shouldAcceptUpdate && !labelEnriched) {
-          return;
-        }
-        firstDelivered = true;
-        latestAdminFixRef.current = fix;
-        const coords = { lat: fix.lat, lng: fix.lng };
-        setAdminLocation(coords);
-        setAdminGpsAccuracy(fix.accuracyMeters);
-        setAdminLocationLabel(`Admin · ${fix.nearestPlaceName}`);
-        setAdminGpsStatus('active');
-
-        if (!hasCenteredAdminOnceRef.current || isUserClick) {
-          hasCenteredAdminOnceRef.current = true;
-          setAdminMapFocus(coords);
-        }
-      },
-      onError: () => {
+  const runAdminGpsScan = useCallback(
+    (isUserClick = false) => {
+      if (!('geolocation' in navigator)) {
         setAdminGpsStatus('off');
-      },
+        setAdminGpsFailureReason('Geolocation is not supported on this browser.');
+        return;
+      }
+      if (stopAdminGpsRef.current) {
+        stopAdminGpsRef.current();
+        stopAdminGpsRef.current = null;
+      }
+      setAdminGpsStatus('scanning');
+      setAdminGpsFailureReason(null);
+      if (isUserClick) {
+        setAdminFollowGps(true);
+        setDismissedAdminGpsPrompt(true);
+      }
+
+      const tracker = startContinuousGpsTracking({
+        getUser: () => user,
+        role: 'admin',
+        getMetadata: () => ({
+          displayName: user?.displayName || 'Admin',
+          photoUrl: user?.photoURL || null,
+          vehicleType: 'none',
+        }),
+        minMoveMeters: 2.5,
+        minSendIntervalMs: 1800,
+        onPosition: (sample) => {
+          const fix = createPhoneLocationFix(sample.latitude, sample.longitude, {
+            accuracyMeters: sample.accuracyMeters,
+            heading: sample.heading,
+            speedMps: sample.speedKmh / 3.6,
+            timestamp: sample.timestamp,
+            source: 'gps',
+          });
+          latestAdminFixRef.current = fix;
+          const coords = { lat: sample.latitude, lng: sample.longitude };
+          setAdminLocation(coords);
+          setAdminGpsAccuracy(sample.accuracyMeters);
+          setAdminLocationLabel(`Admin · ${fix.nearestPlaceName}`);
+          setAdminGpsStatus('active');
+          setAdminGpsFailureReason(null);
+
+          if (!hasCenteredAdminOnceRef.current || isUserClick) {
+            hasCenteredAdminOnceRef.current = true;
+            setAdminMapFocus(coords);
+          }
+
+          if (fix.nearestDistanceKm > 0.35) {
+            void reverseGeocodeCoords(sample.latitude, sample.longitude).then((geo) => {
+              if (geo?.shortName) {
+                setAdminLocationLabel(`Admin · ${geo.shortName}`);
+              }
+            });
+          }
+        },
+        onError: (msg) => {
+          setAdminGpsStatus('off');
+          setAdminGpsFailureReason(msg);
+        },
+      });
+      stopAdminGpsRef.current = tracker.stop;
+    },
+    [user]
+  );
+
+  // Observe live browser GPS permission state for Admin continuous GPS tracking
+  useEffect(() => {
+    return subscribeToGpsPermissionChanges((state) => {
+      setAdminGpsPermissionState(state);
+      if (state === 'granted') {
+        setDismissedAdminGpsPrompt(true);
+      } else if (state === 'denied') {
+        setDismissedAdminGpsPrompt(false);
+      }
     });
   }, []);
 
-  // Immediately sense Admin's true current GPS location when opening / logging into Admin Panel or returning to app
+  // Immediately sense Admin's true current GPS location when permission is already granted or on resume
   useEffect(() => {
     let cancelled = false;
     let lastResumeMs = 0;
     const triggerAdminLiveSync = (forceFresh = false) => {
       checkPhoneLocationPermission().then((perm) => {
         if (cancelled) return;
-        if (perm === 'granted' || perm === 'prompt') {
+        setAdminGpsPermissionState(perm);
+        if (perm === 'granted') {
           if (forceFresh) {
             latestAdminFixRef.current = null;
             hasCenteredAdminOnceRef.current = false;
@@ -1490,6 +1538,27 @@ export function AdminView({
           const next = { ...prev };
           delete next[uid];
           return next;
+        });
+      },
+    });
+  }, [isAuthorized]);
+
+  // Also subscribe directly to persisted Firestore `/live_locations` (all roles for Admin)
+  // so Admin maps show real-time database-backed coordinates across refreshes & restarts
+  useEffect(() => {
+    if (!isAuthorized) return;
+    return subscribeToDatabaseLiveLocations({
+      mode: 'all_admin',
+      onUpdate: (dbMap) => {
+        setLiveBackendLocations((prev) => {
+          const merged = { ...prev };
+          for (const [uid, rec] of Object.entries(dbMap)) {
+            const existing = merged[uid];
+            if (!existing || rec.updatedAt >= existing.updatedAt) {
+              merged[uid] = rec;
+            }
+          }
+          return merged;
         });
       },
     });
@@ -4227,6 +4296,24 @@ export function AdminView({
                   </div>
                 )}
               </div>
+
+              {/* Permission-Based Continuous GPS Updates Prompt for Admin */}
+              {!dismissedAdminGpsPrompt && adminGpsStatus !== 'active' && (
+                <GpsPermissionPrompt
+                  role="admin"
+                  permissionState={adminGpsPermissionState}
+                  gpsStatus={adminGpsStatus}
+                  failureReason={adminGpsFailureReason}
+                  onEnableContinuousGps={() => {
+                    latestAdminFixRef.current = null;
+                    hasCenteredAdminOnceRef.current = false;
+                    setAdminFollowGps(true);
+                    setAdminMapFocusZoom(16);
+                    runAdminGpsScan(true);
+                  }}
+                  onDismiss={() => setDismissedAdminGpsPrompt(true)}
+                />
+              )}
 
               {/* Dual Side-by-Side Admin Maps: Independent Website Map (Left) + Google Maps Mirror (Right) */}
               {(() => {

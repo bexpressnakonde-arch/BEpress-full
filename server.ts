@@ -1274,26 +1274,30 @@ Return strictly valid JSON matching the schema.`;
   });
 
   // ---------------------------------------------------------------------------
-  // Real-Time Google-Authenticated Background Location & Orientation Stream
-  // Supports both Drivers (car / motorcycle / truck) and Customers
+  // Real-Time Authenticated Live GPS Tracking & Orientation Stream
+  // Accepts { latitude, longitude, timestamp } from navigator.geolocation.watchPosition,
+  // streams directly into Firestore (/live_locations/{uid}) and broadcasts via SSE.
   // ---------------------------------------------------------------------------
   interface LivePresenceLocationRecord {
     uid: string;
-    role: 'driver' | 'customer';
+    role: 'driver' | 'customer' | 'admin';
     displayName: string;
     photoUrl?: string;
     lat: number;
     lng: number;
+    latitude: number;
+    longitude: number;
+    timestamp: number;
     heading: number;
     rotationDeg: number;
     speedKmh: number;
     accuracyMeters: number | null;
     isMoving: boolean;
-    vehicleType: 'car' | 'motorcycle' | 'truck';
+    vehicleType: 'car' | 'motorcycle' | 'truck' | 'none';
     rideCategory?: string;
     carModel?: string;
     carPlate?: string;
-    source: 'gps' | 'google_maps_share';
+    source: 'watchPosition' | 'gps' | 'google_maps_share';
     updatedAt: number;
   }
 
@@ -1322,6 +1326,97 @@ Return strictly valid JSON matching the schema.`;
     }
   };
 
+  async function persistLiveLocationToFirestore(
+    authHeader: string,
+    record: LivePresenceLocationRecord
+  ): Promise<boolean> {
+    if (!FIREBASE_PROJECT_ID || !authHeader) return false;
+    const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents:commit`;
+    const docName = `projects/${FIREBASE_PROJECT_ID}/databases/${FIREBASE_DATABASE_ID}/documents/live_locations/${record.uid}`;
+    const safeAccuracy =
+      typeof record.accuracyMeters === 'number' && Number.isFinite(record.accuracyMeters)
+        ? Math.min(10000, Math.max(0, record.accuracyMeters))
+        : 0;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const resp = await fetch(commitUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          writes: [
+            {
+              update: {
+                name: docName,
+                fields: {
+                  uid: { stringValue: record.uid },
+                  role: { stringValue: record.role },
+                  displayName: { stringValue: record.displayName.slice(0, 80) },
+                  latitude: { doubleValue: record.latitude },
+                  longitude: { doubleValue: record.longitude },
+                  timestamp: { integerValue: String(Math.round(record.timestamp)) },
+                  accuracyMeters: { doubleValue: safeAccuracy },
+                  heading: { doubleValue: record.heading },
+                  rotationDeg: { doubleValue: record.rotationDeg },
+                  speedKmh: { doubleValue: record.speedKmh },
+                  isMoving: { booleanValue: record.isMoving },
+                  vehicleType: { stringValue: record.vehicleType },
+                  source: { stringValue: record.source },
+                },
+              },
+              updateTransforms: [
+                {
+                  fieldPath: 'updatedAt',
+                  setToServerValue: 'REQUEST_TIME',
+                },
+              ],
+            },
+          ],
+        }),
+        signal: controller.signal,
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function deleteLiveLocationFromFirestore(
+    authHeader: string,
+    targetUid: string
+  ): Promise<boolean> {
+    if (!FIREBASE_PROJECT_ID || !authHeader || !/^[a-zA-Z0-9_-]{1,128}$/.test(targetUid)) {
+      return false;
+    }
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/live_locations/${encodeURIComponent(
+      targetUid
+    )}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    try {
+      const resp = await fetch(docUrl, {
+        method: 'DELETE',
+        headers: { Authorization: authHeader },
+        signal: controller.signal,
+      });
+      return resp.ok || resp.status === 404;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const ALLOWED_STREAM_CATEGORIES = new Set([
     'car_economy',
     'car_comfort',
@@ -1347,18 +1442,19 @@ Return strictly valid JSON matching the schema.`;
   };
 
   const handleUpsertLivePresence = async (req: Request, res: Response) => {
-    const verified = await verifyFirebaseBearerToken(req.header('authorization'));
-    if (!verified || !verified.isGoogleAccount) {
+    const authHeader = req.header('authorization');
+    const verified = await verifyFirebaseBearerToken(authHeader);
+    if (!verified) {
       res.status(401).json({
         ok: false,
-        error: 'Google account authentication is required to stream live location and orientation.',
+        error: 'Verified account authentication is required to stream live GPS coordinates.',
       });
       return;
     }
 
     const body = req.body as Record<string, unknown>;
-    const lat = Number(body?.lat);
-    const lng = Number(body?.lng);
+    const lat = Number(body?.latitude ?? body?.lat);
+    const lng = Number(body?.longitude ?? body?.lng);
     if (
       !Number.isFinite(lat) ||
       !Number.isFinite(lng) ||
@@ -1369,7 +1465,27 @@ Return strictly valid JSON matching the schema.`;
       return;
     }
 
-    const role: 'driver' | 'customer' = body?.role === 'customer' ? 'customer' : 'driver';
+    let role: 'driver' | 'customer' | 'admin' =
+      body?.role === 'customer'
+        ? 'customer'
+        : body?.role === 'admin'
+          ? 'admin'
+          : 'driver';
+
+    if (role === 'admin') {
+      const adminCaller = await isAuthorizedAdminCaller(authHeader);
+      if (!adminCaller) {
+        res.status(403).json({ ok: false, error: 'Approved Admin authorization required for admin role.' });
+        return;
+      }
+    }
+
+    const now = Date.now();
+    const rawTimestamp = Number(body?.timestamp);
+    const fixTimestamp =
+      Number.isFinite(rawTimestamp) && rawTimestamp > 0 && Math.abs(now - rawTimestamp) <= 24 * 60 * 60 * 1000
+        ? Math.round(rawTimestamp)
+        : now;
 
     const rawHeading = Number(body?.heading);
     const heading =
@@ -1383,16 +1499,18 @@ Return strictly valid JSON matching the schema.`;
     const speedKmh =
       Number.isFinite(rawSpeed) ? Math.min(250, Math.max(0, Math.round(rawSpeed * 10) / 10)) : 0;
 
-    const rawAccuracy = Number(body?.accuracyMeters);
+    const rawAccuracy = Number(body?.accuracyMeters ?? body?.accuracy);
     const accuracyMeters =
       Number.isFinite(rawAccuracy) && rawAccuracy >= 0
-        ? Math.min(5000, Math.round(rawAccuracy))
+        ? Math.min(10000, Math.round(rawAccuracy))
         : null;
 
-    const vehicleType =
-      body?.vehicleType === 'motorcycle' || body?.vehicleType === 'truck'
-        ? body.vehicleType
-        : 'car';
+    const vehicleType: 'car' | 'motorcycle' | 'truck' | 'none' =
+      role !== 'driver'
+        ? 'none'
+        : body?.vehicleType === 'motorcycle' || body?.vehicleType === 'truck'
+          ? body.vehicleType
+          : 'car';
 
     const rideCategory =
       typeof body?.rideCategory === 'string' && ALLOWED_STREAM_CATEGORIES.has(body.rideCategory)
@@ -1401,8 +1519,8 @@ Return strictly valid JSON matching the schema.`;
 
     const displayName =
       typeof body?.displayName === 'string' && body.displayName.trim()
-        ? body.displayName.trim().slice(0, 60)
-        : verified.displayName || (role === 'customer' ? 'Rider' : 'Online Driver');
+        ? body.displayName.trim().slice(0, 80)
+        : verified.displayName || (role === 'customer' ? 'Rider' : role === 'admin' ? 'Admin' : 'Online Driver');
 
     const photoUrl = sanitizeAvatarUrl(body?.photoUrl);
 
@@ -1416,10 +1534,13 @@ Return strictly valid JSON matching the schema.`;
         ? body.carPlate.trim().slice(0, 24)
         : undefined;
 
-    const source: 'gps' | 'google_maps_share' =
-      body?.source === 'google_maps_share' ? 'google_maps_share' : 'gps';
+    const source: 'watchPosition' | 'gps' | 'google_maps_share' =
+      body?.source === 'google_maps_share'
+        ? 'google_maps_share'
+        : body?.source === 'watchPosition'
+          ? 'watchPosition'
+          : 'gps';
 
-    const now = Date.now();
     pruneStaleLiveDrivers(now);
 
     if (!liveDriverStreamStore.has(verified.uid) && liveDriverStreamStore.size >= MAX_LIVE_DRIVERS) {
@@ -1435,6 +1556,9 @@ Return strictly valid JSON matching the schema.`;
       photoUrl,
       lat,
       lng,
+      latitude: lat,
+      longitude: lng,
+      timestamp: fixTimestamp,
       heading,
       rotationDeg,
       speedKmh,
@@ -1451,32 +1575,53 @@ Return strictly valid JSON matching the schema.`;
     liveDriverStreamStore.set(verified.uid, record);
     broadcastSseEvent('location_update', record);
 
-    res.json({ ok: true, uid: verified.uid, role, updatedAt: now });
+    const persistedToDatabase = authHeader
+      ? await persistLiveLocationToFirestore(authHeader, record)
+      : false;
+
+    res.json({
+      ok: true,
+      uid: verified.uid,
+      role,
+      latitude: lat,
+      longitude: lng,
+      timestamp: fixTimestamp,
+      persistedToDatabase,
+      updatedAt: now,
+    });
   };
 
   const handleDeleteLivePresence = async (req: Request, res: Response) => {
-    const verified = await verifyFirebaseBearerToken(req.header('authorization'));
-    if (!verified || !verified.isGoogleAccount) {
-      res.status(401).json({ ok: false, error: 'Google account authentication required.' });
+    const authHeader = req.header('authorization');
+    const verified = await verifyFirebaseBearerToken(authHeader);
+    if (!verified) {
+      res.status(401).json({ ok: false, error: 'Verified account authentication required.' });
       return;
     }
     if (liveDriverStreamStore.delete(verified.uid)) {
       broadcastSseEvent('driver_offline', { uid: verified.uid, updatedAt: Date.now() });
     }
+    if (authHeader) {
+      await deleteLiveLocationFromFirestore(authHeader, verified.uid);
+    }
     res.json({ ok: true, uid: verified.uid });
   };
 
-  // Authenticated GPS + Orientation Stream Ingest (Drivers & Customers via Google Account)
+  // Authenticated GPS + Orientation Stream Ingest (Drivers, Customers & Admins)
+  // Streams { latitude, longitude, timestamp } into Firestore (/live_locations/{uid}) + SSE hub
+  app.post('/api/live-location', handleUpsertLivePresence);
   app.post('/api/driver-location', handleUpsertLivePresence);
   app.post('/api/live-presence', handleUpsertLivePresence);
 
   // Authenticated Offline Cleanup
+  app.delete('/api/live-location', handleDeleteLivePresence);
   app.delete('/api/driver-location', handleDeleteLivePresence);
   app.delete('/api/live-presence', handleDeleteLivePresence);
 
-  // Admin Hard Purge: immediately expunge a deleted driver/customer from live SSE stream
+  // Admin Hard Purge: immediately expunge a deleted driver/customer from live SSE stream & Firestore live_locations
   app.delete('/api/admin/live-presence/:uid', async (req: Request, res: Response) => {
-    const adminCaller = await isAuthorizedAdminCaller(req.header('authorization'));
+    const authHeader = req.header('authorization');
+    const adminCaller = await isAuthorizedAdminCaller(authHeader);
     if (!adminCaller) {
       res.status(403).json({ ok: false, error: 'Approved Admin authentication required.' });
       return;
@@ -1488,6 +1633,9 @@ Return strictly valid JSON matching the schema.`;
     }
     if (liveDriverStreamStore.delete(targetUid)) {
       broadcastSseEvent('driver_offline', { uid: targetUid, updatedAt: Date.now() });
+    }
+    if (authHeader) {
+      await deleteLiveLocationFromFirestore(authHeader, targetUid);
     }
     res.json({ ok: true, purgedUid: targetUid });
   });

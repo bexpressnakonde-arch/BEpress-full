@@ -703,6 +703,8 @@ export function NakondeMap({
     }
     for (const rec of Object.values(streamPresenceMap)) {
       if (rec.role !== 'driver') continue;
+      const safeVehicleType: VehicleType | undefined =
+        rec.vehicleType && rec.vehicleType !== 'none' ? rec.vehicleType : undefined;
       const existing = map.get(rec.uid);
       if (existing) {
         map.set(rec.uid, {
@@ -713,16 +715,16 @@ export function NakondeMap({
           rotationDeg: rec.rotationDeg,
           isMoving: rec.isMoving,
           speedKmh: rec.speedKmh,
-          vehicleType: rec.vehicleType || existing.vehicleType,
+          vehicleType: safeVehicleType || existing.vehicleType,
           rideCategory: rec.rideCategory || existing.rideCategory,
         });
       } else {
         map.set(rec.uid, {
           uid: rec.uid,
           displayName: rec.displayName || 'Online Driver',
-          vehicleType: rec.vehicleType || 'car',
+          vehicleType: safeVehicleType || 'car',
           rideCategory: rec.rideCategory,
-          carModel: rec.carModel || formatVehicleTypeLabel(rec.vehicleType),
+          carModel: rec.carModel || formatVehicleTypeLabel(safeVehicleType || 'car'),
           carPlate: rec.carPlate || 'LIVE',
           carPhoto: '',
           driverPhoto: rec.photoUrl || '',

@@ -713,6 +713,32 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidLiveLocation(data) {
+      return data.keys().hasAll([
+          'uid', 'role', 'displayName', 'latitude', 'longitude', 'timestamp',
+          'accuracyMeters', 'heading', 'rotationDeg', 'speedKmh', 'isMoving',
+          'vehicleType', 'source', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'role', 'displayName', 'latitude', 'longitude', 'timestamp',
+          'accuracyMeters', 'heading', 'rotationDeg', 'speedKmh', 'isMoving',
+          'vehicleType', 'source', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.role in ['driver', 'customer', 'admin'] &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        isValidGeoCoord(data.latitude, data.longitude) &&
+        data.timestamp is number && data.timestamp >= 0 &&
+        data.accuracyMeters is number && data.accuracyMeters >= 0 && data.accuracyMeters <= 10000 &&
+        data.heading is number && data.heading >= 0 && data.heading <= 360 &&
+        data.rotationDeg is number && data.rotationDeg >= 0 && data.rotationDeg <= 360 &&
+        data.speedKmh is number && data.speedKmh >= 0 && data.speedKmh <= 250 &&
+        data.isMoving is bool &&
+        data.vehicleType in ['car', 'motorcycle', 'truck', 'none'] &&
+        data.source in ['watchPosition', 'gps', 'google_maps_share'] &&
+        data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     match /test/connection {
@@ -1314,6 +1340,33 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
       allow delete: if (hasAdminTask('overview') || hasAdminTask('alerts')) && isValidId(requestId);
+    }
+
+    match /live_locations/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (
+        uid == request.auth.uid ||
+        isAdmin() ||
+        (resource != null && resource.data.role == 'driver')
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.role == 'driver' ||
+        resource.data.uid == request.auth.uid
+      );
+      allow create: if isVerifiedUser() && isValidId(uid) && uid == request.auth.uid &&
+        isValidLiveLocation(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        (incoming().role != 'admin' || isAdmin()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(uid) && uid == request.auth.uid &&
+        isValidLiveLocation(incoming()) &&
+        incoming().uid == existing().uid &&
+        (incoming().role != 'admin' || isAdmin()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(uid) && (
+        (isVerifiedUser() && uid == request.auth.uid) ||
+        isAdmin()
+      );
     }
   }
 }

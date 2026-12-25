@@ -1,7 +1,9 @@
 import type { User } from 'firebase/auth';
+import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { db } from '../firebase';
 import type { RideCategory, VehicleType } from '../types';
 
-export type LivePresenceRole = 'driver' | 'customer';
+export type LivePresenceRole = 'driver' | 'customer' | 'admin';
 
 export interface LiveDriverStreamRecord {
   uid: string;
@@ -10,16 +12,19 @@ export interface LiveDriverStreamRecord {
   photoUrl?: string;
   lat: number;
   lng: number;
+  latitude?: number;
+  longitude?: number;
+  timestamp?: number;
   heading: number;
   rotationDeg: number;
   speedKmh: number;
   accuracyMeters: number | null;
   isMoving: boolean;
-  vehicleType: VehicleType;
+  vehicleType: VehicleType | 'none';
   rideCategory?: RideCategory;
   carModel?: string;
   carPlate?: string;
-  source?: 'gps' | 'google_maps_share';
+  source?: 'watchPosition' | 'gps' | 'google_maps_share';
   updatedAt: number;
 }
 
@@ -28,47 +33,145 @@ export interface PublishLivePresenceParams {
   role?: LivePresenceRole;
   lat: number;
   lng: number;
+  timestamp?: number;
   heading?: number;
   rotationDeg?: number;
   speedKmh?: number;
   accuracyMeters?: number | null;
   isMoving?: boolean;
-  vehicleType?: VehicleType;
+  vehicleType?: VehicleType | 'none';
   rideCategory?: RideCategory;
   displayName?: string;
   photoUrl?: string | null;
   carModel?: string;
   carPlate?: string;
-  source?: 'gps' | 'google_maps_share';
+  source?: 'watchPosition' | 'gps' | 'google_maps_share';
 }
 
 export type PublishDriverLocationParams = PublishLivePresenceParams;
 
+export interface LiveLocationPushResult {
+  ok: boolean;
+  persistedToDatabase: boolean;
+  timestamp: number;
+}
+
 /**
- * Sends a Google-authenticated user's (Driver or Customer) live GPS coordinates, orientation,
- * and compass rotation to our backend (`/api/live-presence`) using their Firebase Google ID token.
+ * Fallback direct write into Firestore `/live_locations/{uid}` when the backend REST commit
+ * could not persist directly (e.g., transient network/proxy glitch), guaranteeing live tracking
+ * coordinates always reach the database.
+ */
+async function persistLiveLocationClientFallback(
+  params: PublishLivePresenceParams,
+  safeTimestamp: number,
+  safeHeading: number,
+  safeRotation: number,
+  safeSpeed: number,
+  safeAccuracy: number
+): Promise<boolean> {
+  const role: LivePresenceRole = params.role || 'driver';
+  const vehicleType: VehicleType | 'none' =
+    role !== 'driver'
+      ? 'none'
+      : params.vehicleType === 'motorcycle' || params.vehicleType === 'truck'
+        ? params.vehicleType
+        : 'car';
+  const displayName = (
+    params.displayName ||
+    params.user.displayName ||
+    (role === 'customer' ? 'Rider' : role === 'admin' ? 'Admin' : 'Online Driver')
+  )
+    .trim()
+    .slice(0, 80);
+
+  try {
+    await setDoc(doc(db, 'live_locations', params.user.uid), {
+      uid: params.user.uid,
+      role,
+      displayName: displayName || 'Live User',
+      latitude: params.lat,
+      longitude: params.lng,
+      timestamp: safeTimestamp,
+      accuracyMeters: safeAccuracy,
+      heading: safeHeading,
+      rotationDeg: safeRotation,
+      speedKmh: safeSpeed,
+      isMoving: Boolean(params.isMoving) || safeSpeed >= 1.5,
+      vehicleType,
+      source: params.source || 'watchPosition',
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sends an authenticated user's live GPS coordinates (`latitude`, `longitude`, `timestamp`),
+ * orientation, and compass rotation to the backend (`/api/live-location`), which immediately
+ * streams the update into Firestore (`/live_locations/{uid}`) and broadcasts via SSE.
  * Uses `keepalive: true` so background / tab-hidden flushes complete reliably.
  */
 export async function publishLivePresenceToBackend(
   params: PublishLivePresenceParams
 ): Promise<boolean> {
+  const result = await sendLiveLocationToBackend(params);
+  return result.ok;
+}
+
+export async function sendLiveLocationToBackend(
+  params: PublishLivePresenceParams
+): Promise<LiveLocationPushResult> {
   const { user, lat, lng } = params;
-  if (!user || !Number.isFinite(lat) || !Number.isFinite(lng)) {
-    return false;
+  const safeTimestamp =
+    typeof params.timestamp === 'number' && Number.isFinite(params.timestamp) && params.timestamp > 0
+      ? Math.round(params.timestamp)
+      : Date.now();
+
+  if (
+    !user ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    Math.abs(lat) > 90 ||
+    Math.abs(lng) > 180
+  ) {
+    return { ok: false, persistedToDatabase: false, timestamp: safeTimestamp };
   }
+
+  const safeHeading =
+    typeof params.heading === 'number' && Number.isFinite(params.heading)
+      ? ((Math.round(params.heading) % 360) + 360) % 360
+      : 0;
+  const safeRotation =
+    typeof params.rotationDeg === 'number' && Number.isFinite(params.rotationDeg)
+      ? ((Math.round(params.rotationDeg) % 360) + 360) % 360
+      : safeHeading;
+  const safeSpeed =
+    typeof params.speedKmh === 'number' && Number.isFinite(params.speedKmh)
+      ? Math.min(250, Math.max(0, Math.round(params.speedKmh * 10) / 10))
+      : 0;
+  const safeAccuracy =
+    typeof params.accuracyMeters === 'number' &&
+    Number.isFinite(params.accuracyMeters) &&
+    params.accuracyMeters >= 0
+      ? Math.min(10000, Math.round(params.accuracyMeters))
+      : 0;
+  const role: LivePresenceRole = params.role || 'driver';
+  const vehicleType: VehicleType | 'none' =
+    role !== 'driver'
+      ? 'none'
+      : params.vehicleType === 'motorcycle' || params.vehicleType === 'truck'
+        ? params.vehicleType
+        : 'car';
 
   try {
     const idToken = await user.getIdToken();
-    if (!idToken) return false;
+    if (!idToken) {
+      return { ok: false, persistedToDatabase: false, timestamp: safeTimestamp };
+    }
 
-    const safeHeading =
-      typeof params.heading === 'number' && Number.isFinite(params.heading) ? params.heading : 0;
-    const safeRotation =
-      typeof params.rotationDeg === 'number' && Number.isFinite(params.rotationDeg)
-        ? params.rotationDeg
-        : safeHeading;
-
-    const response = await fetch('/api/live-presence', {
+    const response = await fetch('/api/live-location', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -76,33 +179,68 @@ export async function publishLivePresenceToBackend(
       },
       keepalive: true,
       body: JSON.stringify({
-        role: params.role || 'driver',
+        role,
+        latitude: lat,
+        longitude: lng,
         lat,
         lng,
+        timestamp: safeTimestamp,
         heading: safeHeading,
         rotationDeg: safeRotation,
-        speedKmh:
-          typeof params.speedKmh === 'number' && Number.isFinite(params.speedKmh)
-            ? params.speedKmh
-            : 0,
-        accuracyMeters:
-          typeof params.accuracyMeters === 'number' && Number.isFinite(params.accuracyMeters)
-            ? params.accuracyMeters
-            : null,
+        speedKmh: safeSpeed,
+        accuracyMeters: params.accuracyMeters ?? null,
         isMoving: Boolean(params.isMoving),
-        vehicleType: params.vehicleType || 'car',
+        vehicleType,
         rideCategory: params.rideCategory,
-        displayName: params.displayName || user.displayName || (params.role === 'customer' ? 'Rider' : 'Online Driver'),
+        displayName:
+          params.displayName ||
+          user.displayName ||
+          (role === 'customer' ? 'Rider' : role === 'admin' ? 'Admin' : 'Online Driver'),
         photoUrl: params.photoUrl ?? user.photoURL ?? undefined,
         carModel: params.carModel,
         carPlate: params.carPlate,
-        source: params.source || 'gps',
+        source: params.source || 'watchPosition',
       }),
     });
 
-    return response.ok;
+    if (response.ok) {
+      const json = (await response.json().catch(() => ({}))) as {
+        persistedToDatabase?: boolean;
+      };
+      if (json.persistedToDatabase) {
+        return { ok: true, persistedToDatabase: true, timestamp: safeTimestamp };
+      }
+      const fallbackSaved = await persistLiveLocationClientFallback(
+        params,
+        safeTimestamp,
+        safeHeading,
+        safeRotation,
+        safeSpeed,
+        safeAccuracy
+      );
+      return { ok: true, persistedToDatabase: fallbackSaved, timestamp: safeTimestamp };
+    }
+
+    // Backend unreachable or returned non-OK: ensure database still gets live coordinates
+    const fallbackSaved = await persistLiveLocationClientFallback(
+      params,
+      safeTimestamp,
+      safeHeading,
+      safeRotation,
+      safeSpeed,
+      safeAccuracy
+    );
+    return { ok: fallbackSaved, persistedToDatabase: fallbackSaved, timestamp: safeTimestamp };
   } catch {
-    return false;
+    const fallbackSaved = await persistLiveLocationClientFallback(
+      params,
+      safeTimestamp,
+      safeHeading,
+      safeRotation,
+      safeSpeed,
+      safeAccuracy
+    );
+    return { ok: fallbackSaved, persistedToDatabase: fallbackSaved, timestamp: safeTimestamp };
   }
 }
 
@@ -113,14 +251,14 @@ export async function publishDriverLocationToBackend(
 }
 
 /**
- * Removes an authenticated user from the live backend location stream when going offline.
+ * Removes an authenticated user from the live backend location stream & Firestore `/live_locations/{uid}` when going offline.
  */
 export async function clearDriverLocationOnBackend(user: User): Promise<void> {
   if (!user) return;
   try {
     const idToken = await user.getIdToken();
     if (!idToken) return;
-    await fetch('/api/live-presence', {
+    await fetch('/api/live-location', {
       method: 'DELETE',
       headers: {
         Authorization: `Bearer ${idToken}`,
@@ -134,7 +272,7 @@ export async function clearDriverLocationOnBackend(user: User): Promise<void> {
 
 /**
  * Admin hard-purge: immediately expunges a deleted driver or customer from the real-time
- * live location broadcast store so no map continues displaying them.
+ * live location broadcast store & Firestore `/live_locations/{uid}`.
  */
 export async function purgeLivePresenceAsAdmin(adminUser: User | null, targetUid: string): Promise<void> {
   if (!adminUser || !targetUid) return;
@@ -218,15 +356,26 @@ export function subscribeToLiveDriverStream(handlers: LiveDriverStreamHandlers):
         if (closed) return;
         try {
           const parsed = JSON.parse((ev as MessageEvent).data) as LiveDriverStreamRecord;
+          const lat = Number(parsed?.latitude ?? parsed?.lat);
+          const lng = Number(parsed?.longitude ?? parsed?.lng);
           if (
             parsed &&
             typeof parsed.uid === 'string' &&
-            Number.isFinite(parsed.lat) &&
-            Number.isFinite(parsed.lng)
+            Number.isFinite(lat) &&
+            Number.isFinite(lng)
           ) {
             handlers.onLocationUpdate?.({
               ...parsed,
-              role: parsed.role === 'customer' ? 'customer' : 'driver',
+              lat,
+              lng,
+              latitude: lat,
+              longitude: lng,
+              timestamp:
+                typeof parsed.timestamp === 'number' && Number.isFinite(parsed.timestamp)
+                  ? parsed.timestamp
+                  : parsed.updatedAt || Date.now(),
+              role:
+                parsed.role === 'customer' || parsed.role === 'admin' ? parsed.role : 'driver',
               rotationDeg:
                 typeof parsed.rotationDeg === 'number' && Number.isFinite(parsed.rotationDeg)
                   ? parsed.rotationDeg

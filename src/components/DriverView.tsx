@@ -61,9 +61,11 @@ import type {
 import { NakondeMap } from './NakondeMap';
 import { NavigationDirectionsCard } from './NavigationDirectionsCard';
 import { SubscriptionCalendar } from './SubscriptionCalendar';
+import { GpsPermissionPrompt } from './GpsPermissionPrompt';
 import { submitMissingLocationRequest } from '../utils/locationRequests';
 import {
   type PhoneLocationFix,
+  type PhoneLocationPermissionState,
   analyzeLocationFixQuality,
   captureImmediatePhonePosition,
   checkPhoneLocationPermission,
@@ -82,6 +84,10 @@ import {
   publishDriverLocationToBackend,
   subscribeToLiveDriverStream,
 } from '../utils/driverLocationStream';
+import {
+  subscribeToDatabaseLiveLocations,
+  subscribeToGpsPermissionChanges,
+} from '../utils/liveGpsTracker';
 import {
   requestDeviceOrientationAccess,
   startDeviceOrientationTracker,
@@ -168,6 +174,9 @@ export function DriverView({
   const [driverRotationDeg, setDriverRotationDeg] = useState<number | null>(null);
   const [liveTrackingLocked, setLiveTrackingLocked] = useState(false);
   const [gpsFailureReason, setGpsFailureReason] = useState<string | null>(null);
+  const [gpsPermissionState, setGpsPermissionState] =
+    useState<PhoneLocationPermissionState>('prompt');
+  const [dismissedGpsPrompt, setDismissedGpsPrompt] = useState(false);
   const [keywordQuery, setKeywordQuery] = useState('');
   const [standMissingNotice, setStandMissingNotice] = useState<string | null>(null);
   const [scanningGps, setScanningGps] = useState(false);
@@ -797,6 +806,7 @@ export function DriverView({
               user,
               lat: fix.lat,
               lng: fix.lng,
+              timestamp: fix.timestamp,
               heading: safeHeading,
               rotationDeg: liveRotation,
               speedKmh: clampedSpeed,
@@ -808,7 +818,7 @@ export function DriverView({
               photoUrl: activeDrv.driverPhoto || user.photoURL,
               carModel: activeDrv.carModel,
               carPlate: activeDrv.carPlate,
-              source: 'gps',
+              source: 'watchPosition',
             });
           }
 
@@ -895,6 +905,7 @@ export function DriverView({
         user,
         lat,
         lng,
+        timestamp: latestFix?.timestamp ?? Date.now(),
         heading: headingVal,
         rotationDeg: driverRotationDegRef.current ?? headingVal,
         speedKmh: currentDrv.speedKmh || 0,
@@ -906,7 +917,7 @@ export function DriverView({
         photoUrl: currentDrv.driverPhoto || user.photoURL,
         carModel: currentDrv.carModel,
         carPlate: currentDrv.carPlate,
-        source: 'gps',
+        source: 'watchPosition',
       });
     };
 
@@ -983,18 +994,7 @@ export function DriverView({
   useEffect(() => {
     if (!user?.uid) return;
     const myUid = user.uid;
-    const applyOwnRemoteDriverFeed = (record: {
-      uid: string;
-      role: 'driver' | 'customer';
-      lat: number;
-      lng: number;
-      heading: number;
-      rotationDeg: number;
-      isMoving: boolean;
-      speedKmh: number;
-      accuracyMeters: number | null;
-      updatedAt: number;
-    }) => {
+    const applyOwnRemoteDriverFeed = (record: LiveDriverStreamRecord) => {
       if (record.uid !== myUid || record.role !== 'driver') return;
       if (record.updatedAt <= localDriverGpsTimestampRef.current + 1500) return;
       setLiveDriverCoords({ lat: record.lat, lng: record.lng });
@@ -1032,6 +1032,38 @@ export function DriverView({
       },
     });
   }, [user?.uid]);
+
+  // Also subscribe to persisted Firestore `/live_locations` so fleet tracking stays synced across refreshes
+  useEffect(() => {
+    if (!user?.uid) return;
+    return subscribeToDatabaseLiveLocations({
+      mode: 'drivers_only',
+      onUpdate: (dbMap) => {
+        setLiveBackendLocations((prev) => {
+          const merged = { ...prev };
+          for (const [uid, rec] of Object.entries(dbMap)) {
+            const existing = merged[uid];
+            if (!existing || rec.updatedAt >= existing.updatedAt) {
+              merged[uid] = rec;
+            }
+          }
+          return merged;
+        });
+      },
+    });
+  }, [user?.uid]);
+
+  // Observe live browser GPS permission state for the Driver continuous GPS prompt
+  useEffect(() => {
+    return subscribeToGpsPermissionChanges((state) => {
+      setGpsPermissionState(state);
+      if (state === 'granted') {
+        setDismissedGpsPrompt(true);
+      } else if (state === 'denied') {
+        setDismissedGpsPrompt(false);
+      }
+    });
+  }, []);
 
   const applySynchronizedDriverFix = useCallback(
     (fix: PhoneLocationFix) => {
@@ -1090,7 +1122,8 @@ export function DriverView({
     const triggerLiveSync = (forceFresh = false) => {
       checkPhoneLocationPermission().then((perm) => {
         if (cancelled) return;
-        if (perm === 'granted' || perm === 'prompt') {
+        setGpsPermissionState(perm);
+        if (perm === 'granted') {
           if (forceFresh) {
             latestPhoneFixRef.current = null;
             prevGpsRef.current = null;
@@ -1098,7 +1131,7 @@ export function DriverView({
           scanDriverGps(false);
         } else {
           setGpsStatus('off');
-          setGpsNotice('Phone GPS is OFF · Tap Synchronize GPS to connect live navigation');
+          setGpsNotice('Allow Continuous GPS Updates to stream live latitude, longitude & movement');
         }
       });
     };
@@ -3179,7 +3212,18 @@ export function DriverView({
                       </div>
                     </div>
 
-                    {gpsFailureReason && gpsStatus === 'off' && (
+                    {!dismissedGpsPrompt && gpsStatus !== 'active' && (
+                      <GpsPermissionPrompt
+                        role="driver"
+                        permissionState={gpsPermissionState}
+                        gpsStatus={scanningGps ? 'scanning' : gpsStatus}
+                        failureReason={gpsFailureReason}
+                        onEnableContinuousGps={() => scanDriverGps(true)}
+                        onDismiss={() => setDismissedGpsPrompt(true)}
+                      />
+                    )}
+
+                    {dismissedGpsPrompt && gpsFailureReason && gpsStatus === 'off' && (
                       <div className="bg-amber-50 border border-amber-300 rounded-xl px-3 py-2 text-[11px] font-semibold text-amber-950">
                         {gpsFailureReason}
                       </div>
