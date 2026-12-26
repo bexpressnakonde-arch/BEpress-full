@@ -1,12 +1,16 @@
-import { haversineKm } from '../data/nakondePlaces';
+import { haversineKm, isSubscriptionCurrentlyActive } from '../data/nakondePlaces';
 import type { DriverPublic, LatLngLiteral, VehicleType } from '../types';
-import { isValidGeoCoord } from './phoneLocation';
+import { computeBearingDegrees, isValidGeoCoord } from './phoneLocation';
 
 export interface VehicleLocationInput {
   id: string;
   lat: number;
   lng: number;
   vehicleType?: VehicleType;
+  heading?: number;
+  rotationDeg?: number;
+  isMoving?: boolean;
+  speedKmh?: number;
 }
 
 export interface VehicleMatrixResult {
@@ -18,12 +22,25 @@ export interface VehicleMatrixResult {
   source: 'routes_matrix' | 'estimated';
 }
 
+export interface DriverOrientationAlignment {
+  bearingToPickupDeg: number | null;
+  vehicleOrientationDeg: number | null;
+  orientationDeltaDeg: number | null;
+  orientationPenaltyMeters: number;
+  orientationPenaltySeconds: number;
+  isHeadingTowardPickup: boolean;
+}
+
 export interface DriverProximityMatch {
   driver: DriverPublic;
   durationSeconds: number;
   etaMinutes: number;
   distanceMeters: number;
   distanceKm: number;
+  effectiveDistanceMeters: number;
+  bearingToPickupDeg: number | null;
+  orientationDeltaDeg: number | null;
+  isHeadingTowardPickup: boolean;
   source: 'routes_matrix' | 'estimated';
 }
 
@@ -40,6 +57,103 @@ function averageSpeedKmhForVehicle(vehicleType?: VehicleType): number {
   if (vehicleType === 'motorcycle') return 36;
   if (vehicleType === 'truck') return 24;
   return 30;
+}
+
+function normalizeAngleDeg(deg: number): number {
+  return ((deg % 360) + 360) % 360;
+}
+
+function shortestAngularDeltaDeg(a: number, b: number): number {
+  const diff = Math.abs(normalizeAngleDeg(a) - normalizeAngleDeg(b));
+  return diff > 180 ? 360 - diff : diff;
+}
+
+/**
+ * Evaluates how well a driver's live orientation/rotation (compass rotationDeg or GPS heading)
+ * aligns with the bearing from the driver's live position toward the customer's pickup location.
+ * Moving vehicles heading away from the passenger incur a realistic turnaround/re-alignment penalty
+ * while vehicles already facing/moving toward the passenger receive zero penalty.
+ */
+export function computeDriverOrientationAlignment(
+  target: LatLngLiteral,
+  vehicle: {
+    lat: number;
+    lng: number;
+    heading?: number;
+    rotationDeg?: number;
+    isMoving?: boolean;
+    speedKmh?: number;
+  }
+): DriverOrientationAlignment {
+  const bearingToPickupDeg = computeBearingDegrees(
+    { lat: vehicle.lat, lng: vehicle.lng },
+    target
+  );
+  const rawOrientation =
+    typeof vehicle.rotationDeg === 'number' && Number.isFinite(vehicle.rotationDeg)
+      ? vehicle.rotationDeg
+      : typeof vehicle.heading === 'number' && Number.isFinite(vehicle.heading)
+        ? vehicle.heading
+        : null;
+  const vehicleOrientationDeg =
+    rawOrientation !== null ? normalizeAngleDeg(rawOrientation) : null;
+
+  if (bearingToPickupDeg === null || vehicleOrientationDeg === null) {
+    return {
+      bearingToPickupDeg,
+      vehicleOrientationDeg,
+      orientationDeltaDeg: null,
+      orientationPenaltyMeters: 0,
+      orientationPenaltySeconds: 0,
+      isHeadingTowardPickup: false,
+    };
+  }
+
+  const delta = shortestAngularDeltaDeg(vehicleOrientationDeg, bearingToPickupDeg);
+  const isHeadingTowardPickup = delta <= 60;
+  const speedKmh = typeof vehicle.speedKmh === 'number' && Number.isFinite(vehicle.speedKmh)
+    ? Math.max(0, vehicle.speedKmh)
+    : 0;
+  const isMoving = Boolean(vehicle.isMoving) || speedKmh >= 4;
+
+  // Apply realistic orientation/rotation turnaround penalty:
+  // - Facing toward passenger (<= 60°): 0m / 0s penalty
+  // - Cross-angle (61°-115°): small turn penalty
+  // - Facing away (> 115°): larger U-turn penalty (especially if moving away at speed)
+  let orientationPenaltyMeters = 0;
+  let orientationPenaltySeconds = 0;
+  if (delta > 60) {
+    const awayRatio = Math.min(1, (delta - 60) / 120);
+    const movementMultiplier = isMoving ? 1 + Math.min(0.6, speedKmh / 50) : 0.45;
+    orientationPenaltyMeters = Math.round(awayRatio * 140 * movementMultiplier);
+    orientationPenaltySeconds = Math.round(awayRatio * 28 * movementMultiplier);
+  }
+
+  return {
+    bearingToPickupDeg,
+    vehicleOrientationDeg,
+    orientationDeltaDeg: Math.round(delta),
+    orientationPenaltyMeters,
+    orientationPenaltySeconds,
+    isHeadingTowardPickup,
+  };
+}
+
+/**
+ * Strictly ensures only Admin-approved, online, active-subscription, non-busy drivers
+ * with valid live coordinates can receive ride offers.
+ */
+export function isApprovedAvailableDriver(driver: DriverPublic, nowMs = Date.now()): boolean {
+  if (!driver) return false;
+  if (driver.status !== 'active') return false;
+  if (driver.isOnline !== true) return false;
+  if (driver.isBusy === true) return false;
+  if (!isValidGeoCoord({ lat: driver.lat, lng: driver.lng })) return false;
+  return isSubscriptionCurrentlyActive(
+    driver.subscriptionStatus,
+    driver.subscriptionEndDate,
+    nowMs
+  );
 }
 
 export function estimateVehicleTravelMetric(
@@ -169,7 +283,6 @@ export async function computeDistanceMatrixForVehicles(
     const merged: VehicleMatrixResult[] = shortlisted.map(
       (v) => matrixById.get(v.id) ?? fallbackMap.get(v.id)!
     );
-    // Strict Nearest-Neighbor sorting: always rank by shortest distance first, breaking ties by travel duration
     merged.sort(
       (a, b) => a.distanceMeters - b.distanceMeters || a.durationSeconds - b.durationSeconds
     );
@@ -190,8 +303,9 @@ export async function computeDistanceMatrixForVehicles(
 }
 
 /**
- * Synchronous strict nearest-neighbor dispatch helper:
- * Always ranks available vehicles strictly by shortest live geographic distance to the pickup target.
+ * Synchronous nearest-neighbor dispatch helper incorporating live GPS coordinates
+ * AND live vehicle orientation/rotation alignment toward the pickup location.
+ * Strictly filters to approved, online, active-subscription, non-busy drivers.
  */
 export function findNearestAvailableDrivers(
   target: LatLngLiteral,
@@ -207,9 +321,10 @@ export function findNearestAvailableDrivers(
   const reqType = options?.requestedVehicleType ?? 'any';
   const excludeIds = options?.excludeDriverIds ?? new Set<string>();
   const maxDrivers = Math.max(1, Math.min(25, options?.maxDrivers ?? 5));
+  const nowMs = Date.now();
 
   const eligiblePool = activeDrivers.filter((d) => {
-    if (!isValidGeoCoord({ lat: d.lat, lng: d.lng })) return false;
+    if (!isApprovedAvailableDriver(d, nowMs)) return false;
     if (excludeIds.has(d.uid)) return false;
     const drvType: VehicleType = d.vehicleType || 'car';
     if (reqType !== 'any' && drvType !== reqType) return false;
@@ -223,32 +338,53 @@ export function findNearestAvailableDrivers(
 
   return pool
     .map((driver) => {
-      const straightMeters = Math.round(haversineKm(target, { lat: driver.lat, lng: driver.lng }) * 1000);
+      const straightMeters = Math.round(
+        haversineKm(target, { lat: driver.lat, lng: driver.lng }) * 1000
+      );
       const metric = estimateVehicleTravelMetric(target, {
         id: driver.uid,
         lat: driver.lat,
         lng: driver.lng,
         vehicleType: driver.vehicleType || 'car',
+        heading: driver.heading,
+        rotationDeg: driver.rotationDeg,
+        isMoving: driver.isMoving,
+        speedKmh: driver.speedKmh,
       });
+      const alignment = computeDriverOrientationAlignment(target, driver);
+      const effectiveDistanceMeters =
+        metric.distanceMeters + alignment.orientationPenaltyMeters;
+      const effectiveDurationSeconds =
+        metric.durationSeconds + alignment.orientationPenaltySeconds;
       return {
         driver,
         straightMeters,
-        durationSeconds: metric.durationSeconds,
-        etaMinutes: metric.etaMinutes,
+        durationSeconds: effectiveDurationSeconds,
+        etaMinutes: Math.max(1, Math.round(effectiveDurationSeconds / 60)),
         distanceMeters: metric.distanceMeters,
         distanceKm: metric.distanceKm,
+        effectiveDistanceMeters,
+        bearingToPickupDeg: alignment.bearingToPickupDeg,
+        orientationDeltaDeg: alignment.orientationDeltaDeg,
+        isHeadingTowardPickup: alignment.isHeadingTowardPickup,
         source: 'estimated' as const,
       };
     })
-    .sort((a, b) => a.straightMeters - b.straightMeters || a.durationSeconds - b.durationSeconds)
+    .sort(
+      (a, b) =>
+        a.effectiveDistanceMeters - b.effectiveDistanceMeters ||
+        a.straightMeters - b.straightMeters ||
+        a.durationSeconds - b.durationSeconds
+    )
     .slice(0, maxDrivers)
     .map(({ straightMeters: _s, ...match }) => match);
 }
 
 /**
  * Nearest-neighbor proximity allocation function:
- * Given a pickup target and active online vehicles, computes live road distance + travel-time matrix
- * and always returns the closest available vehicle first along with the nearest-neighbor ranked queue.
+ * Given a pickup target and approved online vehicles, computes live road distance + travel-time matrix
+ * combined with live vehicle orientation/rotation alignment toward the passenger, returning the
+ * closest & best-oriented available approved driver first.
  */
 export async function allocateNearestDriverByTravelTime(
   target: LatLngLiteral,
@@ -264,9 +400,10 @@ export async function allocateNearestDriverByTravelTime(
   const reqType = options?.requestedVehicleType ?? 'any';
   const excludeIds = options?.excludeDriverIds ?? new Set<string>();
   const maxDrivers = Math.max(1, Math.min(25, options?.maxDrivers ?? 5));
+  const nowMs = Date.now();
 
   const eligiblePool = activeDrivers.filter((d) => {
-    if (!isValidGeoCoord({ lat: d.lat, lng: d.lng })) return false;
+    if (!isApprovedAvailableDriver(d, nowMs)) return false;
     if (excludeIds.has(d.uid)) return false;
     const drvType: VehicleType = d.vehicleType || 'car';
     if (reqType !== 'any' && drvType !== reqType) return false;
@@ -295,6 +432,10 @@ export async function allocateNearestDriverByTravelTime(
       lat: d.lat,
       lng: d.lng,
       vehicleType: d.vehicleType || 'car',
+      heading: d.heading,
+      rotationDeg: d.rotationDeg,
+      isMoving: d.isMoving,
+      speedKmh: d.speedKmh,
     })),
     {
       travelMode: allMotorcycles ? 'TWO_WHEELER' : 'DRIVE',
@@ -307,29 +448,40 @@ export async function allocateNearestDriverByTravelTime(
   for (const row of results) {
     const driver = driverMap.get(row.vehicleId);
     if (!driver) continue;
+    const alignment = computeDriverOrientationAlignment(target, driver);
+    const effectiveDistanceMeters =
+      row.distanceMeters + alignment.orientationPenaltyMeters;
+    const effectiveDurationSeconds =
+      row.durationSeconds + alignment.orientationPenaltySeconds;
     rankedDrivers.push({
       driver,
-      durationSeconds: row.durationSeconds,
-      etaMinutes: row.etaMinutes,
+      durationSeconds: effectiveDurationSeconds,
+      etaMinutes: Math.max(1, Math.round(effectiveDurationSeconds / 60)),
       distanceMeters: row.distanceMeters,
       distanceKm: row.distanceKm,
+      effectiveDistanceMeters,
+      bearingToPickupDeg: alignment.bearingToPickupDeg,
+      orientationDeltaDeg: alignment.orientationDeltaDeg,
+      isHeadingTowardPickup: alignment.isHeadingTowardPickup,
       source: row.source,
     });
-    if (rankedDrivers.length >= maxDrivers) break;
   }
 
-  // Final guarantee: strict nearest-neighbor order (shortest distanceMeters first)
+  // Nearest-neighbor + orientation/rotation alignment ranking
   rankedDrivers.sort(
     (a, b) =>
+      a.effectiveDistanceMeters - b.effectiveDistanceMeters ||
       a.distanceMeters - b.distanceMeters ||
       haversineKm(target, { lat: a.driver.lat, lng: a.driver.lng }) -
         haversineKm(target, { lat: b.driver.lat, lng: b.driver.lng }) ||
       a.durationSeconds - b.durationSeconds
   );
 
+  const trimmed = rankedDrivers.slice(0, maxDrivers);
+
   return {
-    nearestDriver: rankedDrivers[0] ?? null,
-    rankedDrivers,
+    nearestDriver: trimmed[0] ?? null,
+    rankedDrivers: trimmed,
     source,
     computedAt: Date.now(),
   };

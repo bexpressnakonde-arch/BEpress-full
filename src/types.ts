@@ -159,6 +159,7 @@ export interface DriverPublic {
   lat: number;
   lng: number;
   heading: number;
+  rotationDeg?: number;
   ratingAvg: number;
   ratingCount: number;
   totalRides: number;

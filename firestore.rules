@@ -1101,9 +1101,13 @@ service cloud.firestore {
               existing().status in ['accepted', 'arriving', 'in_progress'] &&
               incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'endedLat', 'endedLng', 'endedLocationName', 'updatedAt']) &&
               incoming().status == 'completed') ||
-            // Action: Offered Driver accepts ride
+            // Action: Offered Approved Driver accepts ride
             (existing().status == 'offered' &&
               existing().currentOfferDriverId == request.auth.uid &&
+              exists(/databases/$(database)/documents/drivers/$(request.auth.uid)) &&
+              get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.status == 'active' &&
+              get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.subscriptionStatus == 'active' &&
+              get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.subscriptionEndDate > request.time.toMillis() &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'driverId', 'driverName', 'driverPhone', 'driverMomo',
                 'driverVehicleType', 'driverCar', 'driverPlate', 'driverPhoto', 'currentOfferDriverId', 'updatedAt'

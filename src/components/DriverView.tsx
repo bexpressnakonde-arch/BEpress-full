@@ -95,6 +95,7 @@ import {
 import {
   speakDriverRideAccepted,
   speakNavigationEnd,
+  speakPickupStarted,
   startDriverRideRingtone,
   stopDriverRideRingtone,
   stopVoiceNavigation,
@@ -126,6 +127,7 @@ export function DriverView({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [tripActionBusy, setTripActionBusy] = useState(false);
   const activeTripIdRef = useRef<string | null>(null);
+  const activeOfferNotificationRef = useRef<Notification | null>(null);
 
   // Signup / Vehicle state
   const [vehicleType, setVehicleType] = useState<VehicleType>(() =>
@@ -366,10 +368,25 @@ export function DriverView({
     ? isSubscriptionCurrentlyActive(driver.subscriptionStatus, driver.subscriptionEndDate, nowMs)
     : false;
 
-  // Listen for incoming ride offers for any online, active, subscribed, non-busy driver
-  // (works whether parked OR rounding/moving nearby!)
+  // Helper to immediately silence ringtone & close any OS/browser ride notification banner
+  const dismissIncomingOfferAlerts = useCallback(() => {
+    stopDriverRideRingtone();
+    if (activeOfferNotificationRef.current) {
+      try {
+        activeOfferNotificationRef.current.close();
+      } catch {
+        // Non-fatal
+      }
+      activeOfferNotificationRef.current = null;
+    }
+  }, []);
+
+  // Listen for incoming ride offers ONLY for Admin-approved, subscribed, online, non-busy drivers.
+  // The instant a customer cancels (or the offer switches to another driver), the snapshot becomes empty
+  // and all ringing & notifications stop immediately.
   useEffect(() => {
     if (!user || !driver || driver.status !== 'active' || !subActive || !driver.isOnline) {
+      dismissIncomingOfferAlerts();
       setIncomingOffer(null);
       return;
     }
@@ -383,14 +400,23 @@ export function DriverView({
       q,
       (snap) => {
         if (snap.empty) {
+          dismissIncomingOfferAlerts();
           setIncomingOffer(null);
           return;
         }
         const d = snap.docs[0];
         const offer = { id: d.id, ...(d.data() as Omit<RideRecord, 'id'>) };
 
+        // Ignore already-expired offers immediately
+        if (offer.offerExpiresAt > 0 && offer.offerExpiresAt <= Date.now()) {
+          dismissIncomingOfferAlerts();
+          setIncomingOffer(null);
+          return;
+        }
+
         // Only bounce if the driver is already busy on another active trip
         if (activeTrip || driver.isBusy) {
+          dismissIncomingOfferAlerts();
           setIncomingOffer(null);
           updateDoc(doc(db, 'rides', offer.id), {
             status: 'searching',
@@ -404,15 +430,46 @@ export function DriverView({
         setRingMuted(false);
         setIncomingOffer(offer);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'rides')
+      (err) => {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (!msg.includes('permission')) {
+          handleFirestoreError(err, OperationType.LIST, 'rides');
+        }
+      }
     );
     return unsub;
-  }, [user, driver, subActive, activeTrip]);
+  }, [user, driver, subActive, activeTrip, dismissIncomingOfferAlerts]);
 
-  // Ring the driver's phone loudly & vibrate whenever a ride request pops on top of the screen
+  // Enforce the 1-minute (60s) countdown on the driver's device:
+  // If the driver has not picked up/accepted by 0s, immediately stop ringing & hand off to the next nearest driver.
   useEffect(() => {
-    if (!incomingOffer || activeTrip || driver?.isBusy) {
-      stopDriverRideRingtone();
+    if (!incomingOffer) return;
+    if (incomingOffer.offerExpiresAt > 0 && nowMs >= incomingOffer.offerExpiresAt) {
+      const expiredOffer = incomingOffer;
+      dismissIncomingOfferAlerts();
+      setIncomingOffer(null);
+      setGpsNotice('1-minute ride offer timed out · Searching next nearest approved driver.');
+      updateDoc(doc(db, 'rides', expiredOffer.id), {
+        status: 'searching',
+        currentOfferDriverId: '',
+        offeredDriverIds: expiredOffer.offeredDriverIds || [],
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  }, [incomingOffer, nowMs, dismissIncomingOfferAlerts]);
+
+  // Ring the approved driver's phone & show notification banner whenever an active ride request arrives;
+  // immediately silence & dismiss the notification if cancelled, expired, or accepted.
+  useEffect(() => {
+    if (
+      !incomingOffer ||
+      activeTrip ||
+      driver?.isBusy ||
+      driver?.status !== 'active' ||
+      !driver?.isOnline ||
+      !subActive
+    ) {
+      dismissIncomingOfferAlerts();
       return;
     }
     if (!ringMuted) {
@@ -428,20 +485,36 @@ export function DriverView({
       Notification.permission === 'granted'
     ) {
       try {
-        new Notification(`Incoming Ride: ${incomingOffer.customerName}`, {
-          body: `K${incomingOffer.priceZmw} · Pickup: ${incomingOffer.pickupName} → ${incomingOffer.dropoffName}`,
-          icon: incomingOffer.customerPhoto || undefined,
-          tag: `bexpress-ride-${incomingOffer.id}`,
-        });
+        if (activeOfferNotificationRef.current) {
+          activeOfferNotificationRef.current.close();
+          activeOfferNotificationRef.current = null;
+        }
+        activeOfferNotificationRef.current = new Notification(
+          `Incoming Ride (60s): ${incomingOffer.customerName}`,
+          {
+            body: `K${incomingOffer.priceZmw} · Pickup: ${incomingOffer.pickupName} → ${incomingOffer.dropoffName}`,
+            icon: incomingOffer.customerPhoto || undefined,
+            tag: `bexpress-ride-${incomingOffer.id}`,
+          }
+        );
       } catch {
         // Non-fatal
       }
     }
 
     return () => {
-      stopDriverRideRingtone();
+      dismissIncomingOfferAlerts();
     };
-  }, [incomingOffer?.id, activeTrip?.id, driver?.isBusy, ringMuted]);
+  }, [
+    incomingOffer?.id,
+    activeTrip?.id,
+    driver?.isBusy,
+    driver?.status,
+    driver?.isOnline,
+    subActive,
+    ringMuted,
+    dismissIncomingOfferAlerts,
+  ]);
 
   // Keep activeTripRef updated so GPS sync runs at higher precision during active pickup/trips
   useEffect(() => {
@@ -1619,23 +1692,44 @@ export function DriverView({
   };
 
   const handleAcceptOffer = async () => {
-    if (!user || !driver || !incomingOffer || activeTrip || driver.isBusy || acceptingOfferBusy) return;
+    if (
+      !user ||
+      !driver ||
+      driver.status !== 'active' ||
+      !subActive ||
+      !driver.isOnline ||
+      !incomingOffer ||
+      activeTrip ||
+      driver.isBusy ||
+      acceptingOfferBusy
+    ) {
+      return;
+    }
     unlockVoiceNavigationAudio();
-    stopDriverRideRingtone();
+    dismissIncomingOfferAlerts();
     setAcceptingOfferBusy(true);
     const acceptedOffer = incomingOffer;
+
+    const safeDriverName = String(driver.name || user.displayName || 'B-Express Driver').slice(0, 100);
+    const safeDriverPhone = String(driver.phone || 'Not provided').slice(0, 32);
+    const safeDriverMomo = String(driver.momoNumber || driver.phone || '').slice(0, 32);
+    const safeDriverCar = String(driver.carModel || 'Vehicle').slice(0, 80);
+    const safeDriverPlate = String(driver.carPlate || '').slice(0, 24);
+    const rawPhoto = driver.driverPhoto || DEFAULT_DRIVER_PHOTO;
+    const safeDriverPhoto = rawPhoto.length <= 200000 ? rawPhoto : '';
+
     try {
       const batch = writeBatch(db);
       batch.update(doc(db, 'rides', acceptedOffer.id), {
         status: 'accepted',
         driverId: user.uid,
-        driverName: driver.name,
-        driverPhone: driver.phone,
-        driverMomo: driver.momoNumber,
+        driverName: safeDriverName,
+        driverPhone: safeDriverPhone,
+        driverMomo: safeDriverMomo,
         driverVehicleType: driver.vehicleType || 'car',
-        driverCar: driver.carModel,
-        driverPlate: driver.carPlate,
-        driverPhoto: driver.driverPhoto || DEFAULT_DRIVER_PHOTO,
+        driverCar: safeDriverCar,
+        driverPlate: safeDriverPlate,
+        driverPhoto: safeDriverPhoto,
         currentOfferDriverId: '',
         updatedAt: serverTimestamp(),
       });
@@ -1649,14 +1743,24 @@ export function DriverView({
       });
       await batch.commit();
 
-      // Immediately announce acceptance, connect driver to passenger, and kick off pickup voice navigation!
+      // Immediately announce acceptance, connect driver to passenger, and kick off live pickup navigation!
       setIncomingOffer(null);
       setActiveTab('dispatch');
       setVoiceNavActive(true);
       setNavStartSignal((prev) => prev + 1);
+      setGpsNotice(`Ride accepted! Navigating live to ${acceptedOffer.customerName} at ${acceptedOffer.pickupName}.`);
       speakDriverRideAccepted(acceptedOffer.customerName, acceptedOffer.pickupName, true);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `rides/${acceptedOffer.id}`);
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (msg.includes('permission') || msg.includes('not-found')) {
+        // Offer was cancelled by customer or already switched after 1-minute timeout — handle gracefully
+        dismissIncomingOfferAlerts();
+        setIncomingOffer(null);
+        setGpsNotice('This ride request was cancelled by the passenger or switched to another driver.');
+      } else {
+        console.error('Accept offer failed:', err);
+        setGpsNotice('Could not accept ride right now. Please check your connection and try again.');
+      }
     } finally {
       setAcceptingOfferBusy(false);
     }
@@ -1664,18 +1768,22 @@ export function DriverView({
 
   const handleRejectOffer = async () => {
     if (!incomingOffer) return;
-    stopDriverRideRingtone();
+    dismissIncomingOfferAlerts();
     const declinedOffer = incomingOffer;
+    setIncomingOffer(null);
     try {
       await updateDoc(doc(db, 'rides', declinedOffer.id), {
         status: 'searching',
         currentOfferDriverId: '',
-        offeredDriverIds: declinedOffer.offeredDriverIds,
+        offeredDriverIds: declinedOffer.offeredDriverIds || [],
         updatedAt: serverTimestamp(),
       });
-      setIncomingOffer(null);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `rides/${declinedOffer.id}`);
+      // Gracefully ignore if customer already cancelled or offer expired
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (!msg.includes('permission') && !msg.includes('not-found')) {
+        console.warn('Reject offer failed:', err);
+      }
     }
   };
 
@@ -1780,14 +1888,36 @@ export function DriverView({
           updatedAt: serverTimestamp(),
         });
         if (nextStatus === 'in_progress') {
+          const vehicleLabel =
+            driver?.vehicleType === 'truck'
+              ? 'ride truck'
+              : driver?.vehicleType === 'motorcycle'
+                ? 'motorbike'
+                : 'taxi car';
+          setVoiceNavActive(true);
           setNavStartSignal((prev) => prev + 1);
+          setGpsNotice(
+            `Passenger picked up! Live Green Navigation started to ${activeTrip.dropoffName}.`
+          );
+          speakPickupStarted(vehicleLabel, activeTrip.dropoffName, routeMetrics?.steps?.[0], true);
         }
       }
     } catch (err) {
-      if (nextStatus === 'completed') {
-        activeTripIdRef.current = activeTrip.id;
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (msg.includes('permission') || msg.includes('not-found')) {
+        // Ride was already cancelled or completed concurrently — release driver cleanly
+        activeTripIdRef.current = null;
+        stopVoiceNavigation();
+        setVoiceNavActive(false);
+        setActiveTrip(null);
+        setGpsNotice('This ride was already cancelled or closed. Back online for new rides.');
+      } else {
+        if (nextStatus === 'completed') {
+          activeTripIdRef.current = activeTrip.id;
+        }
+        console.error('Advance trip failed:', err);
+        setGpsNotice('Could not update trip status right now. Please try again.');
       }
-      handleFirestoreError(err, OperationType.UPDATE, `rides/${activeTrip.id}`);
     } finally {
       setTripActionBusy(false);
     }
@@ -1803,26 +1933,34 @@ export function DriverView({
       driverMetaRef.current.isOnline = canGoOnline;
       stopVoiceNavigation();
       setVoiceNavActive(false);
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'rides', rideId), {
-        status: 'cancelled',
-        updatedAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'drivers', user.uid), {
+      const restoreDriverState = {
         isOnline: canGoOnline,
         isBusy: false,
         isMoving: false,
         speedKmh: 0,
         updatedAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'drivers_public', user.uid), {
-        isOnline: canGoOnline,
-        isBusy: false,
-        isMoving: false,
-        speedKmh: 0,
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
+      };
+      try {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'rides', rideId), {
+          status: 'cancelled',
+          updatedAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'drivers', user.uid), restoreDriverState);
+        batch.update(doc(db, 'drivers_public', user.uid), restoreDriverState);
+        await batch.commit();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (msg.includes('permission') || msg.includes('not-found')) {
+          // Ride already cancelled/deleted — still restore driver back online & free
+          const restoreOnly = writeBatch(db);
+          restoreOnly.update(doc(db, 'drivers', user.uid), restoreDriverState);
+          restoreOnly.update(doc(db, 'drivers_public', user.uid), restoreDriverState);
+          await restoreOnly.commit().catch(() => {});
+        } else {
+          throw err;
+        }
+      }
       setActiveTrip(null);
       setActiveTab('dispatch');
       setDriverIsMoving(false);
@@ -1834,7 +1972,8 @@ export function DriverView({
       onReturnHome?.();
     } catch (err) {
       activeTripIdRef.current = rideId;
-      handleFirestoreError(err, OperationType.UPDATE, `rides/${rideId}`);
+      console.error('Cancel active trip failed:', err);
+      setGpsNotice('Could not cancel the ride right now. Please tap cancel again.');
     } finally {
       setTripActionBusy(false);
     }
@@ -2614,15 +2753,22 @@ export function DriverView({
     lng: driver.lng,
   };
 
-  // Real-time merged online fleet for Driver map (SSE coordinates overlaid onto Firestore fleet)
+  // Real-time merged online fleet for Driver map (SSE/DB coordinates, orientation & rotation overlaid onto Firestore fleet)
   const liveOnlineFleetDrivers: DriverPublic[] = onlineFleetDrivers.map((d) => {
     const live = liveBackendLocations[d.uid];
     if (!live || live.role !== 'driver' || nowMs - live.updatedAt > 90_000) return d;
+    const liveHeading = Number.isFinite(live.heading) ? live.heading : d.heading;
+    const liveRotation = Number.isFinite(live.rotationDeg)
+      ? live.rotationDeg
+      : typeof d.rotationDeg === 'number' && Number.isFinite(d.rotationDeg)
+        ? d.rotationDeg
+        : liveHeading;
     return {
       ...d,
       lat: Number.isFinite(live.lat) ? live.lat : d.lat,
       lng: Number.isFinite(live.lng) ? live.lng : d.lng,
-      heading: Number.isFinite(live.heading) ? live.heading : d.heading,
+      heading: liveHeading,
+      rotationDeg: liveRotation,
       speedKmh: Number.isFinite(live.speedKmh) ? live.speedKmh : d.speedKmh,
       isMoving: Boolean(live.isMoving),
     };
@@ -2855,15 +3001,21 @@ export function DriverView({
           {activeTab === 'dispatch' && (
             <>
               {/* Incoming Ride Offer inline backup card (full ringing popup also shows on top of screen) */}
-              {incomingOffer && !activeTrip && !driver.isBusy && (
+              {incomingOffer && !activeTrip && !driver.isBusy && driver.status === 'active' && subActive && driver.isOnline && (
                 <div className="border-2 border-emerald-600 bg-emerald-50/70 rounded-2xl p-4 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-extrabold uppercase tracking-wider text-emerald-900">
-                      Ringing · New Ride Request
+                      Ringing · New Ride Request (1 Min)
                     </span>
                     <span className="px-2.5 py-1 bg-blue-700 text-white rounded-lg font-mono font-bold text-xs tabular-nums">
-                      {offerSecondsLeft > 0 ? `${offerSecondsLeft}s` : 'LIVE'}
+                      {offerSecondsLeft > 0 ? `${offerSecondsLeft}s / 60s` : 'SWITCHING'}
                     </span>
+                  </div>
+                  <div className="w-full h-1.5 bg-emerald-200 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-600 transition-all duration-700 rounded-full"
+                      style={{ width: `${Math.min(100, Math.max(0, Math.round((offerSecondsLeft / 60) * 100)))}%` }}
+                    />
                   </div>
 
                   <div className="flex items-center justify-between gap-3 bg-white border border-blue-200 rounded-xl p-2.5">
@@ -3067,7 +3219,7 @@ export function DriverView({
                       destinationCoords={
                         isTripStarted
                           ? { lat: activeTrip.dropoffLat, lng: activeTrip.dropoffLng }
-                          : { lat: activeTrip.pickupLat, lng: activeTrip.pickupLng }
+                          : livePassengerCoords ?? { lat: activeTrip.pickupLat, lng: activeTrip.pickupLng }
                       }
                       userLocation={liveDriverCoords ?? { lat: driver.lat, lng: driver.lng }}
                       steps={routeMetrics?.steps ?? []}
@@ -3631,7 +3783,7 @@ export function DriverView({
             userSpeedKmh={driverSpeedKmh}
             userHeading={driverHeading}
             userRotationDeg={driverRotationDeg}
-            followPhoneGps={voiceNavActive || Boolean(isTripStarted) || liveTrackingLocked}
+            followPhoneGps={voiceNavActive || Boolean(activeTrip) || liveTrackingLocked}
             onRequestPhoneGps={() => {
               void requestDeviceOrientationAccess();
               latestPhoneFixRef.current = null;
@@ -3735,8 +3887,8 @@ export function DriverView({
       </div>
     </div>
 
-    {/* TOP-OF-SCREEN RINGING RIDE REQUEST OVERLAY WITH PASSENGER'S FACE (Accept / Deny) */}
-    {incomingOffer && !activeTrip && !driver.isBusy && (
+    {/* TOP-OF-SCREEN RINGING RIDE REQUEST OVERLAY WITH PASSENGER'S FACE (Accept / Deny · 1 Min Countdown) */}
+    {incomingOffer && !activeTrip && !driver.isBusy && driver.status === 'active' && subActive && driver.isOnline && (
       <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4">
         <div className="w-full max-w-md bg-white rounded-3xl border-2 border-emerald-500 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
           {/* Ringing Header */}
@@ -3748,10 +3900,10 @@ export function DriverView({
               </span>
               <div className="min-w-0">
                 <div className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-100">
-                  Incoming Ride Request · Ringing
+                  Incoming Ride Request · 1-Min Countdown
                 </div>
                 <div className="text-sm font-extrabold truncate">
-                  Nearest Online Driver Match
+                  Nearest Approved Driver Match
                 </div>
               </div>
             </div>
@@ -3764,9 +3916,15 @@ export function DriverView({
                 {ringMuted ? 'Unmute' : 'Mute Ring'}
               </button>
               <span className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 font-mono font-extrabold text-xs tabular-nums">
-                {offerSecondsLeft > 0 ? `${offerSecondsLeft}s` : 'LIVE'}
+                {offerSecondsLeft > 0 ? `${offerSecondsLeft}s / 60s` : '0s'}
               </span>
             </div>
+          </div>
+          <div className="w-full h-1.5 bg-emerald-100 overflow-hidden">
+            <div
+              className="h-full bg-amber-400 transition-all duration-700"
+              style={{ width: `${Math.min(100, Math.max(0, Math.round((offerSecondsLeft / 60) * 100)))}%` }}
+            />
           </div>
 
           {/* Passenger Face Portrait + Details */}

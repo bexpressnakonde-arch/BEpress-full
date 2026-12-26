@@ -74,6 +74,8 @@ import {
 } from '../utils/phoneLocation';
 import {
   allocateNearestDriverByTravelTime,
+  computeDriverOrientationAlignment,
+  isApprovedAvailableDriver,
   type DriverProximityMatch,
   type ProximityAllocationResult,
 } from '../utils/proximityAllocation';
@@ -117,6 +119,8 @@ const POPULAR_NAKONDE_IDS = [
   'nakonde-railway-station',
 ];
 
+const DRIVER_OFFER_COUNTDOWN_MS = 60_000; // 1-minute countdown per approved driver before switching to next nearest
+
 export function CustomerView({
   user,
   pricing,
@@ -144,9 +148,11 @@ export function CustomerView({
   const [voiceNavActive, setVoiceNavActive] = useState(false);
   const [rideActionBusy, setRideActionBusy] = useState(false);
   const activeRideIdRef = useRef<string | null>(null);
+  const cancelledRideIdsRef = useRef<Set<string>>(new Set());
   const [customerNavStartSignal, setCustomerNavStartSignal] = useState(0);
   const [customerNavEndSignal, setCustomerNavEndSignal] = useState(0);
   const [arrivalCongratulation, setArrivalCongratulation] = useState<string | null>(null);
+  const [rideAcceptedNotice, setRideAcceptedNotice] = useState<string | null>(null);
   const stopGpsWatchRef = useRef<(() => void) | null>(null);
   const latestPhoneFixRef = useRef<PhoneLocationFix | null>(null);
   const lastCustomerMoveMsRef = useRef<number>(0);
@@ -159,6 +165,8 @@ export function CustomerView({
   const livePickupSyncedRef = useRef(false);
   const activeRideRef = useRef<RideRecord | null>(null);
   const prevRideStatusRef = useRef<string | null>(null);
+  const liveOnlineDriversRef = useRef<DriverPublic[]>([]);
+  const freeStationaryDriversRef = useRef<DriverPublic[]>([]);
   const pickupInputRef = useRef<HTMLInputElement | null>(null);
   const dropoffInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -721,13 +729,16 @@ export function CustomerView({
     return unsub;
   }, [user, onReturnHome]);
 
-  // Automatically react on Customer interface when Motorbike/Car/Truck starts approaching, picks up, OR reaches destination!
+  // Automatically react on Customer interface when Motorbike/Car/Truck accepts, picks up, OR reaches destination!
   useEffect(() => {
     const currentStatus = activeRide?.status ?? null;
     const prevStatus = prevRideStatusRef.current;
     prevRideStatusRef.current = currentStatus;
 
-    if (!activeRide || !currentStatus) return;
+    if (!activeRide || !currentStatus) {
+      setRideAcceptedNotice(null);
+      return;
+    }
 
     const vehicleLabel =
       activeRide.driverVehicleType === 'truck'
@@ -736,14 +747,15 @@ export function CustomerView({
           ? 'motorbike'
           : 'taxi car';
 
-    // 0. Driver accepted and started approaching the customer -> announce ETA for pickup!
+    // 0. Driver accepted -> show clear "Ride Accepted · Driver Coming Soon" notice & auto-initiate pickup navigation map!
     if (
       (currentStatus === 'accepted' || currentStatus === 'arriving') &&
-      prevStatus !== null &&
       prevStatus !== 'accepted' &&
       prevStatus !== 'arriving'
     ) {
-      const driverPos = onlineDrivers.find((d) => d.uid === activeRide.driverId);
+      const driverPos =
+        liveOnlineDriversRef.current.find((d) => d.uid === activeRide.driverId) ||
+        onlineDrivers.find((d) => d.uid === activeRide.driverId);
       const distKm = driverPos
         ? haversineKm(
             { lat: driverPos.lat, lng: driverPos.lng },
@@ -757,19 +769,29 @@ export function CustomerView({
             ? 4.4
             : 3.4;
       const etaMins = Math.max(1, Math.round(distKm * speedFactor));
-      speakApproachingDriver(vehicleLabel, activeRide.driverName, etaMins, true);
+      const driverLabel = activeRide.driverName || 'Your driver';
+      setRideAcceptedNotice(
+        `Your ride has been accepted! ${driverLabel} (${activeRide.driverPlate || vehicleLabel}) is coming soon (~${etaMins} min${etaMins === 1 ? '' : 's'}). Live pickup navigation started.`
+      );
+      setVoiceNavActive(true);
+      setCustomerNavStartSignal((prev) => prev + 1);
+      if (prevStatus !== null) {
+        speakApproachingDriver(vehicleLabel, driverLabel, etaMins, true);
+      }
     }
 
-    // 1. Motorbike / Car / Truck has picked up the customer -> switch to Live GREEN Trip Navigation & speak!
+    // 1. Motorbike / Car / Truck has picked up the customer -> switch to Live GREEN Destination Navigation & speak!
     if (
       currentStatus === 'in_progress' &&
-      prevStatus !== null &&
       prevStatus !== 'in_progress'
     ) {
+      setRideAcceptedNotice(null);
       setVoiceNavActive(true);
       setArrivalCongratulation(null);
       setCustomerNavStartSignal((prev) => prev + 1);
-      speakPickupStarted(vehicleLabel, activeRide.dropoffName, routeMetrics?.steps?.[0], true);
+      if (prevStatus !== null) {
+        speakPickupStarted(vehicleLabel, activeRide.dropoffName, routeMetrics?.steps?.[0], true);
+      }
     }
 
     // 2. Customer reached destination -> play celebratory Congratulations Arrival Song + Voice Note & show banner!
@@ -778,6 +800,7 @@ export function CustomerView({
       prevStatus !== null &&
       prevStatus !== 'completed'
     ) {
+      setRideAcceptedNotice(null);
       setVoiceNavActive(false);
       setCustomerNavEndSignal((prev) => prev + 1);
       setArrivalCongratulation(activeRide.dropoffName);
@@ -961,37 +984,44 @@ export function CustomerView({
     });
   }, [user]);
 
-  // Real-time merged online driver fleet: overlays freshest SSE coordinates/heading/speed onto Firestore drivers_public
+  // Real-time merged online driver fleet: overlays freshest SSE/DB coordinates, orientation & rotation onto Firestore drivers_public
   const liveOnlineDrivers = useMemo(() => {
     const now = Date.now();
     return onlineDrivers.map((d) => {
       const live = liveBackendLocations[d.uid];
       if (!live || live.role !== 'driver' || now - live.updatedAt > 90_000) return d;
+      const liveHeading = Number.isFinite(live.heading) ? live.heading : d.heading;
+      const liveRotation = Number.isFinite(live.rotationDeg)
+        ? live.rotationDeg
+        : typeof d.rotationDeg === 'number' && Number.isFinite(d.rotationDeg)
+          ? d.rotationDeg
+          : liveHeading;
       return {
         ...d,
         lat: Number.isFinite(live.lat) ? live.lat : d.lat,
         lng: Number.isFinite(live.lng) ? live.lng : d.lng,
-        heading: Number.isFinite(live.heading) ? live.heading : d.heading,
+        heading: liveHeading,
+        rotationDeg: liveRotation,
         speedKmh: Number.isFinite(live.speedKmh) ? live.speedKmh : d.speedKmh,
         isMoving: Boolean(live.isMoving),
       };
     });
   }, [onlineDrivers, liveBackendLocations]);
 
-  // All free (not currently on another trip), Admin-approved online drivers in the app
-  // enriched with their freshest coordinates from the live backend location stream
+  useEffect(() => {
+    liveOnlineDriversRef.current = liveOnlineDrivers;
+  }, [liveOnlineDrivers]);
+
+  // Strictly Admin-approved, online, active-subscription, non-busy drivers
+  // enriched with their freshest live GPS + orientation/rotation stream
   const freeStationaryDrivers = useMemo(() => {
     const now = Date.now();
-    return liveOnlineDrivers.filter(
-      (d) =>
-        d.status === 'active' &&
-        d.isOnline === true &&
-        d.isBusy !== true &&
-        Number.isFinite(d.lat) &&
-        Number.isFinite(d.lng) &&
-        isSubscriptionCurrentlyActive(d.subscriptionStatus, d.subscriptionEndDate, now)
-    );
+    return liveOnlineDrivers.filter((d) => isApprovedAvailableDriver(d, now));
   }, [liveOnlineDrivers]);
+
+  useEffect(() => {
+    freeStationaryDriversRef.current = freeStationaryDrivers;
+  }, [freeStationaryDrivers]);
 
   const [proximityAllocation, setProximityAllocation] = useState<ProximityAllocationResult | null>(
     null
@@ -1093,9 +1123,9 @@ export function CustomerView({
     return map;
   }, [proximityAllocation]);
 
-  // Strict Nearest-Neighbor Dispatch Algorithm:
-  // Always ranks available online vehicles strictly by shortest live distance to the pickup point
-  // (using verified road distance matrix when aligned with the same pickup, otherwise live geodesic distance).
+  // Nearest-Neighbor + Orientation/Rotation Dispatch Algorithm:
+  // Ranks approved, online, available drivers by shortest live distance combined with live vehicle
+  // orientation & rotation bearing alignment toward the customer's live pickup coordinates.
   const rankEligibleDrivers = useCallback(
     (
       pickupPoint: LatLngLiteral,
@@ -1105,10 +1135,8 @@ export function CustomerView({
       maxDrivers = 5
     ) => {
       const now = Date.now();
-      const basePool = freeStationaryDrivers.filter((d) => {
-        if (!isSubscriptionCurrentlyActive(d.subscriptionStatus, d.subscriptionEndDate, now)) {
-          return false;
-        }
+      const basePool = freeStationaryDriversRef.current.filter((d) => {
+        if (!isApprovedAvailableDriver(d, now)) return false;
         const drvType: VehicleType = d.vehicleType || 'car';
         if (reqType !== 'any' && drvType !== reqType) return false;
         return true;
@@ -1125,30 +1153,37 @@ export function CustomerView({
         .map((d) => {
           const straightKm = haversineKm(pickupPoint, { lat: d.lat, lng: d.lng });
           const matrixMatch = matrixMatchesPickup ? travelTimeByDriverId.get(d.uid) : undefined;
+          const alignment = computeDriverOrientationAlignment(pickupPoint, d);
           const distanceMeters = matrixMatch
             ? matrixMatch.distanceMeters
             : Math.round(straightKm * 1240);
+          const effectiveDistanceMeters = distanceMeters + alignment.orientationPenaltyMeters;
           const distKm = matrixMatch ? matrixMatch.distanceKm : Number(straightKm.toFixed(3));
-          const durationSeconds = matrixMatch
+          const baseDurationSeconds = matrixMatch
             ? matrixMatch.durationSeconds
             : Math.max(30, Math.round(((straightKm * 1.24) / 30) * 3600));
-          const etaMinutes = matrixMatch
-            ? matrixMatch.etaMinutes
-            : Math.max(1, Math.round(durationSeconds / 60));
+          const durationSeconds = baseDurationSeconds + alignment.orientationPenaltySeconds;
+          const etaMinutes = Math.max(1, Math.round(durationSeconds / 60));
           const score = computeDriverMatchScore(distKm, d.ratingAvg || 5, d.ratingCount || 0);
           return {
             driver: d,
             straightKm,
             distanceMeters,
+            effectiveDistanceMeters,
             distKm,
             durationSeconds,
             etaMinutes,
+            orientationDeltaDeg: alignment.orientationDeltaDeg,
+            isHeadingTowardPickup: alignment.isHeadingTowardPickup,
             score,
             matrixSource: matrixMatch?.source ?? ('estimated' as const),
           };
         })
         .sort((a, b) => {
-          // Strict Nearest-Neighbor: always dispatch the closest available vehicle first
+          // Nearest-Neighbor weighted by vehicle orientation/rotation alignment toward the passenger
+          if (a.effectiveDistanceMeters !== b.effectiveDistanceMeters) {
+            return a.effectiveDistanceMeters - b.effectiveDistanceMeters;
+          }
           if (a.distanceMeters !== b.distanceMeters) {
             return a.distanceMeters - b.distanceMeters;
           }
@@ -1161,36 +1196,68 @@ export function CustomerView({
 
       return topNearestPool.filter((entry) => !excludeIds.has(entry.driver.uid));
     },
-    [freeStationaryDrivers, proximityTarget, travelTimeByDriverId]
+    [proximityTarget, travelTimeByDriverId]
   );
 
-  // Continuous 1-to-5 nearest online driver switcher:
-  // Grabs the nearest online driver first and automatically switches across drivers 1 -> 2 -> 3 -> 4 -> 5
-  // if a driver denies or does not answer within 20 seconds (purely by live app locations, not map bounds).
+  const rankEligibleDriversRef = useRef(rankEligibleDrivers);
+  useEffect(() => {
+    rankEligibleDriversRef.current = rankEligibleDrivers;
+  }, [rankEligibleDrivers]);
+
+  // Immediate failover check when the currently-offered driver goes offline or becomes busy
+  const activeOfferDriverAvailable = useMemo(() => {
+    if (!activeRide || activeRide.status !== 'offered' || !activeRide.currentOfferDriverId) {
+      return true;
+    }
+    return freeStationaryDrivers.some((d) => d.uid === activeRide.currentOfferDriverId);
+  }, [activeRide, freeStationaryDrivers]);
+
+  // Continuous 1-to-5 nearest approved online driver switcher:
+  // Reaches out to the nearest approved driver with a 1-minute (60s) countdown.
+  // If unanswered after 1 minute, denied, or driver goes offline, automatically switches to the next nearest approved driver.
+  // Stops immediately the moment the customer cancels the ride.
   useEffect(() => {
     if (!user || !activeRide) return;
     if (activeRide.status !== 'offered' && activeRide.status !== 'searching') return;
+    if (cancelledRideIdsRef.current.has(activeRide.id)) return;
 
+    const rideId = activeRide.id;
     const pickupPoint = { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
     const reqType: RequestedVehicleType = activeRide.requestedVehicleType || 'any';
+    const currentOfferedIds = activeRide.offeredDriverIds || [];
+    let cancelledEffect = false;
 
     const dispatchNext = async (allowCycleReset = false) => {
       // Never re-offer or update a ride that was already cancelled or cleared
-      if (activeRideIdRef.current !== activeRide.id) return;
+      if (
+        cancelledEffect ||
+        cancelledRideIdsRef.current.has(rideId) ||
+        activeRideIdRef.current !== rideId
+      ) {
+        return;
+      }
       const now = Date.now();
-      const tried = new Set(activeRide.offeredDriverIds || []);
-      let candidates = rankEligibleDrivers(pickupPoint, reqType, tried, user.uid, 5);
-      let nextOfferedIds = activeRide.offeredDriverIds || [];
+      const tried = new Set(currentOfferedIds);
+      let candidates = rankEligibleDriversRef.current(pickupPoint, reqType, tried, user.uid, 5);
+      let nextOfferedIds = currentOfferedIds;
 
-      // If all 1–5 nearest online drivers were tried without response, start a fresh round across the latest top 5
-      if (candidates.length === 0 && allowCycleReset && (activeRide.offeredDriverIds || []).length > 0) {
-        candidates = rankEligibleDrivers(pickupPoint, reqType, new Set(), user.uid, 5);
+      // If all 1–5 nearest approved online drivers were tried without response, start a fresh round across the latest top 5
+      if (candidates.length === 0 && allowCycleReset && currentOfferedIds.length > 0) {
+        candidates = rankEligibleDriversRef.current(pickupPoint, reqType, new Set(), user.uid, 5);
         nextOfferedIds = [];
       }
 
-      const rideRef = doc(db, 'rides', activeRide.id);
+      if (
+        cancelledEffect ||
+        cancelledRideIdsRef.current.has(rideId) ||
+        activeRideIdRef.current !== rideId
+      ) {
+        return;
+      }
+
+      const rideRef = doc(db, 'rides', rideId);
       if (candidates.length === 0) {
-        // Keep scanning for online drivers in the app (never auto-cancel booking)
+        // Keep scanning for approved online drivers in the app (never auto-cancel booking)
         if (activeRide.status === 'offered' || activeRide.currentOfferDriverId) {
           try {
             await updateDoc(rideRef, {
@@ -1201,7 +1268,11 @@ export function CustomerView({
               updatedAt: serverTimestamp(),
             });
           } catch (err) {
-            handleFirestoreError(err, OperationType.UPDATE, `rides/${activeRide.id}`);
+            // Gracefully ignore stale race conditions if ride was just cancelled or accepted
+            const msg = err instanceof Error ? err.message.toLowerCase() : '';
+            if (!msg.includes('permission') && !msg.includes('not-found')) {
+              console.warn('Ride searching fallback skipped:', err);
+            }
           }
         }
         return;
@@ -1212,50 +1283,72 @@ export function CustomerView({
         await updateDoc(rideRef, {
           status: 'offered',
           currentOfferDriverId: nextDriver.uid,
-          offerExpiresAt: now + 20000,
+          offerExpiresAt: now + DRIVER_OFFER_COUNTDOWN_MS,
           offeredDriverIds: [...nextOfferedIds, nextDriver.uid].slice(0, 20),
           updatedAt: serverTimestamp(),
         });
       } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `rides/${activeRide.id}`);
+        // Gracefully ignore stale race conditions if customer cancelled or driver accepted concurrently
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (!msg.includes('permission') && !msg.includes('not-found')) {
+          console.warn('Ride offer switch skipped:', err);
+        }
       }
     };
 
     if (activeRide.status === 'searching') {
-      // Immediately advance to the next nearest driver (1..5); if none online yet, re-check every 3.5s
-      const untriedNow = rankEligibleDrivers(
+      const untriedNow = rankEligibleDriversRef.current(
         pickupPoint,
         reqType,
-        new Set(activeRide.offeredDriverIds || []),
+        new Set(currentOfferedIds),
         user.uid,
         5
       );
       if (untriedNow.length > 0) {
         void dispatchNext(false);
-        return;
+        return () => {
+          cancelledEffect = true;
+        };
       }
       const rescanTimer = window.setTimeout(() => {
         void dispatchNext(true);
       }, 3500);
-      return () => window.clearTimeout(rescanTimer);
+      return () => {
+        cancelledEffect = true;
+        window.clearTimeout(rescanTimer);
+      };
     }
 
-    // While 'offered': if the ringing driver goes offline or accepts another trip, switch to next nearest immediately!
-    const offeredDriverStillAvailable = freeStationaryDrivers.some(
-      (d) => d.uid === activeRide.currentOfferDriverId
-    );
-    if (activeRide.currentOfferDriverId && !offeredDriverStillAvailable) {
+    // While 'offered': if the ringing driver goes offline, gets unapproved, or becomes busy, switch immediately!
+    if (activeRide.currentOfferDriverId && !activeOfferDriverAvailable) {
       void dispatchNext(false);
-      return;
+      return () => {
+        cancelledEffect = true;
+      };
     }
 
+    // Wait until the 1-minute (60s) countdown expires, then automatically switch to the next nearest approved driver
     const remainingMs = Math.max(0, activeRide.offerExpiresAt - Date.now());
     const timer = window.setTimeout(() => {
       void dispatchNext(true);
     }, remainingMs + 250);
 
-    return () => window.clearTimeout(timer);
-  }, [user, activeRide, freeStationaryDrivers, rankEligibleDrivers]);
+    return () => {
+      cancelledEffect = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    user,
+    activeRide?.id,
+    activeRide?.status,
+    activeRide?.currentOfferDriverId,
+    activeRide?.offerExpiresAt,
+    activeRide?.pickupLat,
+    activeRide?.pickupLng,
+    activeRide?.requestedVehicleType,
+    activeOfferDriverAvailable,
+    freeStationaryDrivers.length,
+  ]);
 
   const handleApplyPromoCode = async () => {
     const cleanCode = sanitizePromoCode(promoInput);
@@ -1534,11 +1627,28 @@ export function CustomerView({
           ? DEFAULT_DRIVER_PHOTO
           : '';
 
+    if (!isValidGeoCoord({ lat: pickup.lat, lng: pickup.lng }) || !isValidGeoCoord({ lat: dropoff.lat, lng: dropoff.lng })) {
+      setActionError('Invalid pickup or destination coordinates. Please re-select your location on the map.');
+      setRequestBusy(false);
+      return;
+    }
+
+    const safeDistanceKm = Math.max(0, Math.min(500, Number(estimatedMetrics.distanceKm) || 0));
+    const safeDurationMins = Math.max(0, Math.min(720, Math.round(Number(estimatedMetrics.durationMins) || 0)));
+    const safePriceZmw = Math.max(0, Math.min(10000, Math.round(Number(promoAdjusted.finalPriceZmw) || 0)));
+    const safePromoDiscountZmw = Math.max(0, Math.min(5000, Math.round(Number(promoAdjusted.discountZmw) || 0)));
+    const safePromoCommissionZmw = Math.max(0, Math.min(1000, Math.round(Number(activePromo?.commissionPerRideZmw || 0))));
+    const safePeakSurchargeZmw = Math.max(0, Math.min(2000, Math.round(Number(matchedFare.peakSurchargeZmw || 0))));
+    const safePickupName = (pickup.name || 'Live GPS Pickup').trim().slice(0, 160) || 'Live GPS Pickup';
+    const safeDropoffName = (dropoff.name || 'Destination').trim().slice(0, 160) || 'Destination';
+    const safeCustomerName = (user.displayName || 'Nakonde Rider').trim().slice(0, 100) || 'Nakonde Rider';
+    const safeCustomerPhone = (customerPhone.trim() || user.phoneNumber || 'Not provided').slice(0, 32);
+
     try {
       await addDoc(collection(db, 'rides'), {
         customerId: user.uid,
-        customerName: (user.displayName || 'Nakonde Rider').slice(0, 100),
-        customerPhone: (customerPhone.trim() || user.phoneNumber || 'Not provided').slice(0, 32),
+        customerName: safeCustomerName,
+        customerPhone: safeCustomerPhone,
         customerPhoto: safeCustomerPhoto,
         requestedVehicleType: effectiveChoice,
         rideCategory: effectiveCategory,
@@ -1550,26 +1660,26 @@ export function CustomerView({
         driverCar: '',
         driverPlate: '',
         driverPhoto: '',
-        pickupName: pickup.name.slice(0, 160),
-        pickupLat: pickup.lat,
-        pickupLng: pickup.lng,
-        dropoffName: dropoff.name.slice(0, 160),
-        dropoffLat: dropoff.lat,
-        dropoffLng: dropoff.lng,
-        distanceKm: estimatedMetrics.distanceKm,
-        durationMins: estimatedMetrics.durationMins,
-        priceZmw: promoAdjusted.finalPriceZmw,
-        peakHourApplied: matchedFare.peakHourApplied,
-        peakSurchargeZmw: matchedFare.peakSurchargeZmw,
+        pickupName: safePickupName,
+        pickupLat: Number(pickup.lat),
+        pickupLng: Number(pickup.lng),
+        dropoffName: safeDropoffName,
+        dropoffLat: Number(dropoff.lat),
+        dropoffLng: Number(dropoff.lng),
+        distanceKm: safeDistanceKm,
+        durationMins: safeDurationMins,
+        priceZmw: safePriceZmw,
+        peakHourApplied: Boolean(matchedFare.peakHourApplied),
+        peakSurchargeZmw: safePeakSurchargeZmw,
         firstTimePromoApplied: Boolean(activePromo && isFirstTimePromoRider),
-        promoCode: activePromo?.code || '',
-        promoOwnerUid: activePromo?.ownerUid || '',
-        promoDiscountZmw: promoAdjusted.discountZmw,
-        promoCommissionZmw: activePromo?.commissionPerRideZmw || 0,
+        promoCode: (activePromo?.code || '').slice(0, 24),
+        promoOwnerUid: (activePromo?.ownerUid || '').slice(0, 128),
+        promoDiscountZmw: safePromoDiscountZmw,
+        promoCommissionZmw: safePromoCommissionZmw,
         status: nearestDriver ? 'offered' : 'searching',
         pickedUpAt: 0,
         currentOfferDriverId: nearestDriver ? nearestDriver.uid : '',
-        offerExpiresAt: nearestDriver ? now + 20000 : 0,
+        offerExpiresAt: nearestDriver ? now + DRIVER_OFFER_COUNTDOWN_MS : 0,
         offeredDriverIds: nearestDriver ? [nearestDriver.uid] : [],
         paymentMethod: 'pending',
         paidMarkedByDriver: false,
@@ -1579,7 +1689,10 @@ export function CustomerView({
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'rides');
+      console.error('Ride request failed:', err);
+      setActionError(
+        'Could not send your ride request right now. Please check your connection and try again.'
+      );
     } finally {
       setRequestBusy(false);
     }
@@ -1588,7 +1701,9 @@ export function CustomerView({
   const handleCancelRide = useCallback(async () => {
     if (!activeRide || rideActionBusy) return;
     setRideActionBusy(true);
+    setActionError(null);
     const rideId = activeRide.id;
+    cancelledRideIdsRef.current.add(rideId);
     const assignedDriverSnapshot = activeRide.driverId
       ? {
           id: activeRide.id,
@@ -1609,12 +1724,21 @@ export function CustomerView({
       activeRideIdRef.current = null;
       stopVoiceNavigation();
       setVoiceNavActive(false);
-      await updateDoc(doc(db, 'rides', rideId), {
-        status: 'cancelled',
-        currentOfferDriverId: '',
-        offerExpiresAt: 0,
-        updatedAt: serverTimestamp(),
-      });
+      setRideAcceptedNotice(null);
+      try {
+        await updateDoc(doc(db, 'rides', rideId), {
+          status: 'cancelled',
+          currentOfferDriverId: '',
+          offerExpiresAt: 0,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        // If ride was already cancelled, completed, or deleted on the server, continue cleaning up cleanly
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (!msg.includes('permission') && !msg.includes('not-found')) {
+          throw err;
+        }
+      }
       setActiveRide(null);
       setDropoff(null);
       setRouteMetrics(null);
@@ -1630,8 +1754,10 @@ export function CustomerView({
         onReturnHome?.();
       }
     } catch (err) {
+      cancelledRideIdsRef.current.delete(rideId);
       activeRideIdRef.current = rideId;
-      handleFirestoreError(err, OperationType.UPDATE, `rides/${rideId}`);
+      console.error('Cancel ride failed:', err);
+      setActionError('Could not cancel the ride right now. Please tap cancel again.');
     } finally {
       setRideActionBusy(false);
     }
@@ -1756,6 +1882,7 @@ export function CustomerView({
       lat,
       lng,
       heading: found?.heading ?? 0,
+      rotationDeg: found?.rotationDeg ?? found?.heading ?? 0,
       isMoving: Boolean(found?.isMoving),
       speedKmh: found?.speedKmh ?? 0,
       distKm: Number(distToPickup.toFixed(2)),
@@ -1764,6 +1891,20 @@ export function CustomerView({
   }, [activeRide, liveOnlineDrivers]);
 
   const isTripStarted = activeRide?.status === 'in_progress';
+
+  // Live customer pickup coordinates: follows customer's live GPS while waiting for pickup
+  const liveActivePickupCoords = useMemo<LatLngLiteral | null>(() => {
+    if (!activeRide) return null;
+    const bookedPickup = { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
+    if (
+      userLocation &&
+      isValidGeoCoord(userLocation) &&
+      haversineKm(bookedPickup, userLocation) <= 5
+    ) {
+      return userLocation;
+    }
+    return bookedPickup;
+  }, [activeRide, userLocation]);
 
   const approachingInfo = useMemo(() => {
     if (
@@ -1792,7 +1933,7 @@ export function CustomerView({
       if ((activeRide.status === 'accepted' || activeRide.status === 'arriving') && assignedDriverLive) {
         return { lat: assignedDriverLive.lat, lng: assignedDriverLive.lng };
       }
-      // Once motorbike/car picks up customer, route live from driver/customer current location to destination (GREEN)
+      // Once driver picks up passenger, route live from driver/customer current GPS directly to destination (GREEN)
       if (activeRide.status === 'in_progress') {
         if (assignedDriverLive) {
           return { lat: assignedDriverLive.lat, lng: assignedDriverLive.lng };
@@ -1801,10 +1942,10 @@ export function CustomerView({
           return userLocation;
         }
       }
-      return { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
+      return liveActivePickupCoords ?? { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
     }
     return pickup ? { lat: pickup.lat, lng: pickup.lng } : null;
-  }, [activeRide, offeredDriverLive, assignedDriverLive, userLocation, pickup]);
+  }, [activeRide, offeredDriverLive, assignedDriverLive, userLocation, liveActivePickupCoords, pickup]);
 
   const mapRouteDestination = useMemo(() => {
     if (activeRide) {
@@ -1813,12 +1954,12 @@ export function CustomerView({
         activeRide.status === 'accepted' ||
         activeRide.status === 'arriving'
       ) {
-        return { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
+        return liveActivePickupCoords ?? { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
       }
       return { lat: activeRide.dropoffLat, lng: activeRide.dropoffLng };
     }
     return dropoff ? { lat: dropoff.lat, lng: dropoff.lng } : null;
-  }, [activeRide, offeredDriverLive, dropoff]);
+  }, [activeRide, offeredDriverLive, liveActivePickupCoords, dropoff]);
 
   const popularDestinations = useMemo(
     () => NAKONDE_PLACES.filter((p) => POPULAR_NAKONDE_IDS.includes(p.id)),
@@ -2083,8 +2224,8 @@ export function CustomerView({
                                 }...`}
                           </h3>
                           <p className="text-xs text-slate-600 mt-1">
-                            Matching directly by live app distance (not map view). Automatically switches across up to 5 nearest online drivers
-                            {switchSecsLeft > 0 ? ` · Next driver in ${switchSecsLeft}s if unanswered.` : '.'}
+                            Matching nearest approved online drivers by live GPS location, orientation &amp; rotation. 1-minute countdown per driver
+                            {switchSecsLeft > 0 ? ` · Switching to next nearest driver in ${switchSecsLeft}s if unanswered.` : '.'}
                           </p>
                         </div>
 
@@ -2140,16 +2281,30 @@ export function CustomerView({
                                 lat: offeredDriver.lat,
                                 lng: offeredDriver.lng,
                               }).toFixed(2)}{' '}
-                              km · Ringing{switchSecsLeft > 0 ? ` ${switchSecsLeft}s` : ''}
+                              km · {switchSecsLeft > 0 ? `${switchSecsLeft}s / 60s` : 'Switching...'}
                             </span>
                           </div>
                         )}
                       </div>
                     );
                   })()}
-                  <div className="w-full h-2 bg-blue-100 rounded-full overflow-hidden">
-                    <div className="h-full bg-blue-600 w-2/3 animate-pulse rounded-full" />
-                  </div>
+                  {(() => {
+                    const secs =
+                      activeRide.status === 'offered' && activeRide.offerExpiresAt > nowMs
+                        ? Math.min(60, Math.max(0, Math.ceil((activeRide.offerExpiresAt - nowMs) / 1000)))
+                        : 0;
+                    const pct = activeRide.status === 'offered' ? Math.max(4, Math.round((secs / 60) * 100)) : 65;
+                    return (
+                      <div className="w-full h-2 bg-blue-100 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full bg-blue-600 rounded-full transition-all duration-700 ${
+                            activeRide.status === 'searching' ? 'animate-pulse' : ''
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    );
+                  })()}
                   <div className="text-xs text-slate-700 space-y-1 pt-1 border-t border-blue-200">
                     <div>
                       <span className="font-bold text-blue-700">Pickup:</span> {activeRide.pickupName}
@@ -2193,7 +2348,7 @@ export function CustomerView({
                       }`}
                     >
                       {activeRide.status === 'accepted' &&
-                        `${formatVehicleTypeLabel(activeRide.driverVehicleType)} Accepted · Coming to You`}
+                        `Ride Accepted · ${formatVehicleTypeLabel(activeRide.driverVehicleType)} Coming Soon`}
                       {activeRide.status === 'arriving' &&
                         `${formatVehicleTypeLabel(activeRide.driverVehicleType)} Reached Pickup`}
                       {activeRide.status === 'in_progress' &&
@@ -2220,8 +2375,23 @@ export function CustomerView({
                     </div>
                   </div>
 
-                  {/* Live Pickup-to-Navigation Status Banner */}
-                  {isTripStarted && (
+                  {/* Driver Accepted & Coming Soon Banner (Blue) -> Live Destination Navigation Banner (Green) */}
+                  {!isTripStarted ? (
+                    <div className="bg-blue-700 text-white rounded-xl px-3.5 py-3 flex items-center gap-2.5 shadow-xs">
+                      <Navigation className="w-5 h-5 shrink-0 fill-white" />
+                      <div className="text-xs leading-snug">
+                        <div className="font-extrabold">
+                          {activeRide.status === 'arriving'
+                            ? `${activeRide.driverName} has arrived at your pickup!`
+                            : `Ride Accepted! ${activeRide.driverName} is coming soon`}
+                        </div>
+                        <div className="text-blue-100">
+                          {rideAcceptedNotice ||
+                            `Live pickup navigation is active, tracking both your GPS and ${activeRide.driverName}'s live vehicle location.`}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
                     <div className="bg-emerald-600 text-white rounded-xl px-3.5 py-2.5 flex items-center gap-2.5 shadow-xs">
                       <Navigation className="w-5 h-5 shrink-0 fill-white" />
                       <div className="text-xs leading-snug">
@@ -3474,6 +3644,8 @@ export function CustomerView({
               followPhoneGps={
                 voiceNavActive ||
                 Boolean(isTripStarted) ||
+                activeRide?.status === 'accepted' ||
+                activeRide?.status === 'arriving' ||
                 (livePickupSynced && gpsStatus === 'active' && !dropoff)
               }
               onRequestPhoneGps={() => {
@@ -3520,8 +3692,24 @@ export function CustomerView({
                   });
                 }
               }}
-              pickup={pickup}
-              dropoff={dropoff}
+              pickup={
+                activeRide
+                  ? {
+                      name: activeRide.pickupName,
+                      lat: liveActivePickupCoords?.lat ?? activeRide.pickupLat,
+                      lng: liveActivePickupCoords?.lng ?? activeRide.pickupLng,
+                    }
+                  : pickup
+              }
+              dropoff={
+                activeRide
+                  ? {
+                      name: activeRide.dropoffName,
+                      lat: activeRide.dropoffLat,
+                      lng: activeRide.dropoffLng,
+                    }
+                  : dropoff
+              }
               routeOrigin={mapRouteOrigin}
               routeDestination={mapRouteDestination}
               isTripStarted={Boolean(isTripStarted)}
