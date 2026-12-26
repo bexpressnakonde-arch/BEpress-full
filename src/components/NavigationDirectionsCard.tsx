@@ -494,7 +494,9 @@ export function NavigationDirectionsCard({
             <button
               type="button"
               disabled={actionBusy}
-              onClick={() => {
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
                 stopVoiceNavigation();
                 setNavActive(false);
                 onNavigationStateChange?.(false);

@@ -3143,7 +3143,11 @@ export function DriverView({
                     <button
                       type="button"
                       disabled={tripActionBusy}
-                      onClick={() => void handleCancelActiveTrip()}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void handleCancelActiveTrip();
+                      }}
                       className="w-full min-h-[44px] bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs sm:text-sm rounded-xl transition-colors disabled:opacity-60"
                     >
                       {tripActionBusy ? 'Cancelling Ride...' : 'Cancel Ride'}

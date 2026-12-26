@@ -2160,10 +2160,15 @@ export function CustomerView({
                   </div>
                   <button
                     type="button"
-                    onClick={handleCancelRide}
-                    className="w-full min-h-[44px] border border-blue-300 bg-white hover:bg-blue-50 text-blue-900 font-bold text-sm rounded-xl transition-colors"
+                    disabled={rideActionBusy}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void handleCancelRide();
+                    }}
+                    className="w-full min-h-[44px] border border-blue-300 bg-white hover:bg-blue-50 text-blue-900 font-bold text-sm rounded-xl transition-colors disabled:opacity-60"
                   >
-                    Cancel Ride Request
+                    {rideActionBusy ? 'Cancelling...' : 'Cancel Ride Request'}
                   </button>
                 </div>
               )}
@@ -2380,7 +2385,11 @@ export function CustomerView({
                     <button
                       type="button"
                       disabled={rideActionBusy}
-                      onClick={() => void handleCancelRide()}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void handleCancelRide();
+                      }}
                       className={`w-full min-h-[46px] bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs sm:text-sm rounded-xl flex items-center justify-center gap-2 transition-colors disabled:opacity-60 ${
                         activeRide.status === 'accepted' ? 'sm:col-span-2' : ''
                       }`}

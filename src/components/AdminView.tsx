@@ -4275,7 +4275,11 @@ export function AdminView({
                           <button
                             type="button"
                             disabled={isCancelling}
-                            onClick={() => void handleAdminCancelRide(ride)}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              void handleAdminCancelRide(ride);
+                            }}
                             title="Admin: Cancel this ride & release driver"
                             className={`px-2.5 flex items-center gap-1 text-[11px] font-extrabold border-l transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap ${
                               isSelected
@@ -7109,7 +7113,11 @@ export function AdminView({
                                 <button
                                   type="button"
                                   disabled={cancellingRideId === r.id}
-                                  onClick={() => void handleAdminCancelRide(r)}
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    void handleAdminCancelRide(r);
+                                  }}
                                   className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-600 hover:bg-red-600 text-white rounded text-[11px] font-extrabold whitespace-nowrap shadow-xs transition-colors disabled:opacity-60"
                                   title="Cancel active ride and release driver"
                                 >
