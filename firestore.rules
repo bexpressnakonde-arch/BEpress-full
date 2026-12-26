@@ -803,7 +803,7 @@ service cloud.firestore {
             ))) ||
           (driverId == request.auth.uid && (
             // Action: Go Online/Offline, Update Nakonde GPS location & Stationary/Moving telemetry
-            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
               (!incoming().isOnline || (
                 existing().status == 'active' &&
                 existing().subscriptionStatus == 'active' &&
@@ -906,7 +906,7 @@ service cloud.firestore {
             ))) ||
           (driverId == request.auth.uid && (
             // Action: Go Online/Offline, Update GPS & Stationary/Moving telemetry
-            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
               (!incoming().isOnline || (
                 existing().status == 'active' &&
                 existing().subscriptionStatus == 'active' &&

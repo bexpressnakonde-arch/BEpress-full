@@ -58,6 +58,7 @@ import {
   requestDeviceOrientationAccess,
 } from '../utils/deviceOrientationTracker';
 import { ImperativeMarkerRegistry } from '../utils/imperativeMapMarker';
+import { computeEmbeddedRoadRoute } from '../utils/embeddedRoadRouter';
 import {
   IndependentNakondeCanvas,
   type IndependentMapTheme,
@@ -296,69 +297,8 @@ function detectMotionLabel(
   return null;
 }
 
-/**
- * Builds a realistic multi-waypoint corridor polyline along Nakonde's road geometry
- * between two coordinates so active trip lines hug the highway/town corridors cleanly.
- */
-function buildCorridorRoutePoints(origin: LatLngLiteral, destination: LatLngLiteral): LatLngLiteral[] {
-  const directDistKm = haversineKm(origin, destination);
-  if (directDistKm < 0.18) {
-    return [origin, destination];
-  }
-
-  // Spine nodes along Great North Road (T2 / T1)
-  const spine: LatLngLiteral[] = [
-    { lat: -9.3735, lng: 32.7525 },
-    { lat: -9.3658, lng: 32.7536 },
-    { lat: -9.3545, lng: 32.761 },
-    { lat: -9.3462, lng: 32.7642 },
-    { lat: -9.3414, lng: 32.7648 },
-    { lat: -9.3375, lng: 32.7684 },
-    { lat: -9.3348, lng: 32.7704 },
-    { lat: -9.3278, lng: 32.7715 },
-    { lat: -9.3212, lng: 32.7758 },
-    { lat: -9.3132, lng: 32.781 },
-  ];
-
-  const findNearestSpine = (p: LatLngLiteral) => {
-    let bestIdx = 0;
-    let bestDist = Infinity;
-    for (let i = 0; i < spine.length; i += 1) {
-      const d = haversineKm(p, spine[i]);
-      if (d < bestDist) {
-        bestDist = d;
-        bestIdx = i;
-      }
-    }
-    return { idx: bestIdx, dist: bestDist };
-  };
-
-  const startSpine = findNearestSpine(origin);
-  const endSpine = findNearestSpine(destination);
-
-  if (
-    startSpine.dist <= 2.4 &&
-    endSpine.dist <= 2.4 &&
-    Math.abs(startSpine.idx - endSpine.idx) >= 1
-  ) {
-    const pts: LatLngLiteral[] = [origin];
-    const step = startSpine.idx <= endSpine.idx ? 1 : -1;
-    for (let i = startSpine.idx; i !== endSpine.idx + step; i += step) {
-      pts.push(spine[i]);
-    }
-    pts.push(destination);
-    return pts;
-  }
-
-  // Gentle mid-bend for off-spine local streets
-  const midLat = (origin.lat + destination.lat) / 2;
-  const midLng = (origin.lng + destination.lng) / 2;
-  return [
-    origin,
-    { lat: midLat + (destination.lng - origin.lng) * 0.08, lng: midLng },
-    destination,
-  ];
-}
+// Route polyline calculation now uses `computeEmbeddedRoadRoute` against live `cartography.roads`
+// so routes strictly trace the actual embedded and Admin-updated roads on the map.
 
 export function NakondeMap({
   userLocation,
@@ -852,65 +792,83 @@ export function NakondeMap({
     return null;
   }, [routeDestination, dropoff]);
 
-  const fallbackCorridorPoints = useMemo(() => {
-    if (!activeRouteStart || !activeRouteEnd) return [];
-    return buildCorridorRoutePoints(activeRouteStart, activeRouteEnd);
-  }, [activeRouteStart, activeRouteEnd]);
+  const activeRouteDestinationLabel = isTripStarted
+    ? dropoff?.name || 'destination'
+    : routeDestination && pickup
+      ? pickup.name
+      : dropoff?.name || 'destination';
+
+  // Signature of active embedded roads (including Admin-added/edited roads and excluding deleted wrong roads)
+  const embeddedRoadsSignature = useMemo(() => {
+    return cartography.roads
+      .map((r) => `${r.id}:${r.points.length}:${r.points[0]?.[0]?.toFixed(4) ?? 0}`)
+      .join('|');
+  }, [cartography.roads]);
+
+  const embeddedRoadRoute = useMemo(() => {
+    if (!activeRouteStart || !activeRouteEnd) return null;
+    return computeEmbeddedRoadRoute(activeRouteStart, activeRouteEnd, cartography.roads, {
+      vehicleType: assignedDriver?.vehicleType,
+      destinationName: activeRouteDestinationLabel,
+    });
+  }, [
+    activeRouteStart,
+    activeRouteEnd,
+    cartography.roads,
+    assignedDriver?.vehicleType,
+    activeRouteDestinationLabel,
+  ]);
 
   const routePoints = useMemo(() => {
     if (!activeRouteStart || !activeRouteEnd) return [];
+    // When both endpoints snap cleanly onto the embedded + Admin-updated map roads,
+    // strictly trace the visible embedded roads on the map (zero off-road or deleted-road drift).
+    if (embeddedRoadRoute?.snappedToEmbeddedNetwork && embeddedRoadRoute.polylinePoints.length >= 2) {
+      return embeddedRoadRoute.polylinePoints;
+    }
     if (googleRoutePolyline && googleRoutePolyline.length >= 2) {
       return googleRoutePolyline;
     }
-    return fallbackCorridorPoints;
-  }, [activeRouteStart, activeRouteEnd, googleRoutePolyline, fallbackCorridorPoints]);
+    return embeddedRoadRoute?.polylinePoints ?? [activeRouteStart, activeRouteEnd];
+  }, [activeRouteStart, activeRouteEnd, embeddedRoadRoute, googleRoutePolyline]);
 
-  // Compute route via our server-side Google Routes API v2 proxy (/api/google-route)
-  // with instant local corridor fallback, strict deduplication, and halt-on-error quota defense.
+  // Compute real road-following route & metrics:
+  // 1) Inside Nakonde's embedded & Admin-updated road network: routes directly over `cartography.roads`
+  //    so all routes follow real current streets & recently added roads/places and avoid deleted/wrong roads.
+  // 2) Outside Nakonde's embedded street grid: upgrades via server-side Google Routes API v2 (/api/google-route).
   const lastRouteKeyRef = useRef<string>('');
   const haltedGoogleRouteKeyRef = useRef<string>('');
   useEffect(() => {
-    if (!activeRouteStart || !activeRouteEnd) {
+    if (!activeRouteStart || !activeRouteEnd || !embeddedRoadRoute) {
       setGoogleRoutePolyline(null);
       setLatestRouteMetrics(null);
       lastRouteKeyRef.current = '';
       return;
     }
 
-    const key = `${activeRouteStart.lat.toFixed(4)},${activeRouteStart.lng.toFixed(4)}|${activeRouteEnd.lat.toFixed(4)},${activeRouteEnd.lng.toFixed(4)}`;
+    const key = `${activeRouteStart.lat.toFixed(4)},${activeRouteStart.lng.toFixed(4)}|${activeRouteEnd.lat.toFixed(4)},${activeRouteEnd.lng.toFixed(4)}|${assignedDriver?.vehicleType || 'car'}|${embeddedRoadsSignature.length}`;
     if (key === lastRouteKeyRef.current) return;
     lastRouteKeyRef.current = key;
 
-    // 1. Deliver immediate local corridor estimate so UI has zero-latency feedback
-    let totalKm = 0;
-    for (let i = 1; i < fallbackCorridorPoints.length; i += 1) {
-      totalKm += haversineKm(fallbackCorridorPoints[i - 1], fallbackCorridorPoints[i]);
-    }
-    const estDistanceKm = Number(Math.max(0.2, totalKm * 1.12).toFixed(2));
-    const estDurationMins = Math.max(2, Math.round((estDistanceKm / 26) * 60));
-
-    const fallbackMetrics: RouteMetrics = {
-      distanceKm: estDistanceKm,
-      durationMins: estDurationMins,
-      source: 'direct_estimate',
-      steps: [
-        {
-          instruction: `Head toward ${dropoff?.name || 'destination'} along Nakonde corridor`,
-          distanceText: `${estDistanceKm} km`,
-          distanceMeters: Math.round(estDistanceKm * 1000),
-          maneuver: 'straight',
-          startLat: activeRouteStart.lat,
-          startLng: activeRouteStart.lng,
-          endLat: activeRouteEnd.lat,
-          endLng: activeRouteEnd.lng,
-        },
-      ],
+    const embeddedMetrics: RouteMetrics = {
+      distanceKm: embeddedRoadRoute.distanceKm,
+      durationMins: embeddedRoadRoute.durationMins,
+      source: embeddedRoadRoute.snappedToEmbeddedNetwork ? 'google_routes' : 'direct_estimate',
+      steps: embeddedRoadRoute.steps,
     };
-    setGoogleRoutePolyline(null);
-    setLatestRouteMetrics(fallbackMetrics);
-    onRouteComputed?.(fallbackMetrics);
 
-    // 2. Upgrade asynchronously with real Google Routes API v2 road geometry, distance & steps
+    if (embeddedRoadRoute.snappedToEmbeddedNetwork) {
+      setGoogleRoutePolyline(null);
+      setLatestRouteMetrics(embeddedMetrics);
+      onRouteComputed?.(embeddedMetrics);
+      return;
+    }
+
+    setGoogleRoutePolyline(null);
+    setLatestRouteMetrics(embeddedMetrics);
+    onRouteComputed?.(embeddedMetrics);
+
+    // Outside embedded Nakonde road network: fetch real road geometry via Google Routes API v2 proxy
     if (haltedGoogleRouteKeyRef.current === key) return;
     const controller = new AbortController();
     const travelMode = assignedDriver?.vehicleType === 'motorcycle' ? 'TWO_WHEELER' : 'DRIVE';
@@ -952,19 +910,19 @@ export function NakondeMap({
           }
           const googleMetrics: RouteMetrics = {
             distanceKm: data.distanceKm,
-            durationMins: Math.max(1, data.durationMins || estDurationMins),
+            durationMins: Math.max(1, data.durationMins || embeddedMetrics.durationMins),
             source: 'google_routes',
             steps:
               Array.isArray(data.steps) && data.steps.length > 0
                 ? data.steps
-                : fallbackMetrics.steps,
+                : embeddedMetrics.steps,
           };
           setLatestRouteMetrics(googleMetrics);
           onRouteComputed?.(googleMetrics);
         }
       )
       .catch(() => {
-        // Keep local corridor estimate smoothly
+        // Keep embedded road estimate smoothly
       });
 
     return () => {
@@ -973,8 +931,8 @@ export function NakondeMap({
   }, [
     activeRouteStart,
     activeRouteEnd,
-    fallbackCorridorPoints,
-    dropoff?.name,
+    embeddedRoadRoute,
+    embeddedRoadsSignature,
     assignedDriver?.vehicleType,
     onRouteComputed,
   ]);
@@ -1316,13 +1274,36 @@ export function NakondeMap({
     if (onMapClickSelect && pickOnMapMode) {
       setPickingBusy(true);
       try {
-        const rev = await reverseGeocodeCoords(clickedCoords.lat, clickedCoords.lng);
-        onMapClickSelect(clickedCoords, {
-          name: rev?.shortName || `${clickedCoords.lat.toFixed(5)}, ${clickedCoords.lng.toFixed(5)}`,
-          lat: clickedCoords.lat,
-          lng: clickedCoords.lng,
-          address: rev?.fullAddress,
-        });
+        // Check resolved cartography places (includes all recently added Admin & custom places!) first
+        let nearestPlace: NakondePlace | null = null;
+        let nearestKm = Infinity;
+        for (const pl of cartography.places) {
+          const dKm = haversineKm(clickedCoords, { lat: pl.lat, lng: pl.lng });
+          if (dKm < nearestKm) {
+            nearestKm = dKm;
+            nearestPlace = pl;
+          }
+        }
+        if (nearestPlace && nearestKm <= 0.14) {
+          onMapClickSelect(clickedCoords, {
+            name: nearestPlace.name,
+            lat: clickedCoords.lat,
+            lng: clickedCoords.lng,
+            category: nearestPlace.category,
+          });
+        } else {
+          const rev = await reverseGeocodeCoords(clickedCoords.lat, clickedCoords.lng);
+          onMapClickSelect(clickedCoords, {
+            name:
+              rev?.shortName ||
+              (nearestPlace && nearestKm <= 2.5
+                ? `Near ${nearestPlace.name}`
+                : `${clickedCoords.lat.toFixed(5)}, ${clickedCoords.lng.toFixed(5)}`),
+            lat: clickedCoords.lat,
+            lng: clickedCoords.lng,
+            address: rev?.fullAddress,
+          });
+        }
         setPickOnMapMode(false);
       } finally {
         setPickingBusy(false);

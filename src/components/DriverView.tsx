@@ -108,6 +108,8 @@ import {
   getDispatchRideState,
   type DispatchDecision,
 } from '../utils/rideDispatchController';
+import { useResolvedMapCartography } from '../hooks/useMapCartography';
+import { computeEmbeddedRoadRoute } from '../utils/embeddedRoadRouter';
 
 interface DriverViewProps {
   user: User | null;
@@ -128,12 +130,16 @@ export function DriverView({
   onSubscriptionRequested,
   onReturnHome,
 }: DriverViewProps) {
+  const cartography = useResolvedMapCartography();
   const [driver, setDriver] = useState<DriverProfile | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(true);
   const [activeTab, setActiveTab] = useState<DriverTab>('dispatch');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [tripActionBusy, setTripActionBusy] = useState(false);
   const activeTripIdRef = useRef<string | null>(null);
+  const [trackedActiveTripId, setTrackedActiveTripId] = useState<string | null>(null);
+  const trackedActiveTripIdRef = useRef<string | null>(null);
+  const offerLocalDeadlineRef = useRef<{ offerId: string; expiresAt: number } | null>(null);
   const activeOfferNotificationRef = useRef<Notification | null>(null);
   const driverMapSectionRef = useRef<HTMLDivElement | null>(null);
 
@@ -389,12 +395,50 @@ export function DriverView({
     }
   }, []);
 
-  // Listen for incoming ride offers ONLY for Admin-approved, subscribed, online, non-busy drivers.
-  // The instant a customer cancels (or the offer switches to another driver), the snapshot becomes empty
-  // and all ringing & notifications stop immediately.
+  const clearTrackedTripSession = useCallback((uid?: string) => {
+    setTrackedActiveTripId(null);
+    trackedActiveTripIdRef.current = null;
+    const targetUid = uid || user?.uid;
+    if (targetUid) {
+      try {
+        window.sessionStorage.removeItem(`bexpress_driver_active_trip_${targetUid}`);
+      } catch {
+        // Non-fatal
+      }
+    }
+  }, [user?.uid]);
+
   useEffect(() => {
-    if (!user || !driver || driver.status !== 'active' || !subActive || !driver.isOnline) {
+    trackedActiveTripIdRef.current = trackedActiveTripId;
+  }, [trackedActiveTripId]);
+
+  useEffect(() => {
+    if (!user) {
+      setTrackedActiveTripId(null);
+      return;
+    }
+    try {
+      const saved = window.sessionStorage.getItem(`bexpress_driver_active_trip_${user.uid}`);
+      if (saved) {
+        setTrackedActiveTripId(saved);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [user]);
+
+  const driverUid = driver?.uid ?? null;
+  const driverStatus = driver?.status ?? null;
+  const driverIsOnline = Boolean(driver?.isOnline);
+  const activeTripId = activeTrip?.id ?? null;
+
+  // Listen for incoming ride offers ONLY for Admin-approved, subscribed, online drivers.
+  // Uses primitive deps (never the whole driver object) so GPS fixes never tear down the listener.
+  // Computes a clock-skew-safe local 60s deadline so device clock differences never silently drop offers.
+  useEffect(() => {
+    if (!user || !driverUid || driverStatus !== 'active' || !subActive || !driverIsOnline) {
       dismissIncomingOfferAlerts();
+      offerLocalDeadlineRef.current = null;
       setIncomingOffer(null);
       return;
     }
@@ -409,22 +453,35 @@ export function DriverView({
       (snap) => {
         if (snap.empty) {
           dismissIncomingOfferAlerts();
+          offerLocalDeadlineRef.current = null;
           setIncomingOffer(null);
           return;
         }
         const d = snap.docs[0];
         const offer = { id: d.id, ...(d.data() as Omit<RideRecord, 'id'>) };
 
-        // Ignore already-expired offers immediately
-        if (offer.offerExpiresAt > 0 && offer.offerExpiresAt <= Date.now()) {
+        // Compute a clock-skew-safe local deadline on first receipt of this offer
+        let localDeadline =
+          offerLocalDeadlineRef.current?.offerId === offer.id
+            ? offerLocalDeadlineRef.current.expiresAt
+            : 0;
+        if (!localDeadline) {
+          const now = Date.now();
+          const raw = Number(offer.offerExpiresAt) || now + 60_000;
+          localDeadline = Math.max(now + 55_000, Math.min(now + 65_000, raw));
+          offerLocalDeadlineRef.current = { offerId: offer.id, expiresAt: localDeadline };
+        }
+
+        if (localDeadline <= Date.now()) {
           dismissIncomingOfferAlerts();
           setIncomingOffer(null);
           return;
         }
 
-        // Only bounce if the driver is already busy on another active trip
-        if (activeTrip || driver.isBusy) {
+        // Only bounce if the driver is ACTUALLY on another active trip right now
+        if (activeTripRef.current) {
           dismissIncomingOfferAlerts();
+          offerLocalDeadlineRef.current = null;
           setIncomingOffer(null);
           updateDoc(doc(db, 'rides', offer.id), {
             status: 'searching',
@@ -446,16 +503,21 @@ export function DriverView({
       }
     );
     return unsub;
-  }, [user, driver, subActive, activeTrip, dismissIncomingOfferAlerts]);
+  }, [user, driverUid, driverStatus, subActive, driverIsOnline, activeTripId, dismissIncomingOfferAlerts]);
 
-  // Enforce the 1-minute (60s) countdown on the driver's device:
+  // Enforce the 1-minute (60s) countdown on the driver's device using the clock-skew-safe local deadline:
   // Any non-'accept' event (including timeout) strictly evaluates to 'Reassigning' and hands off to the next nearest driver.
   useEffect(() => {
     if (!incomingOffer) return;
-    if (incomingOffer.offerExpiresAt > 0 && nowMs >= incomingOffer.offerExpiresAt) {
+    const effectiveExpiresAt =
+      offerLocalDeadlineRef.current?.offerId === incomingOffer.id
+        ? offerLocalDeadlineRef.current.expiresAt
+        : incomingOffer.offerExpiresAt;
+    if (effectiveExpiresAt > 0 && nowMs >= effectiveExpiresAt) {
       const expiredOffer = incomingOffer;
       const decision: DispatchDecision = evaluateDriverDispatchResponse('timeout');
       dismissIncomingOfferAlerts();
+      offerLocalDeadlineRef.current = null;
       setIncomingOffer(null);
       setGpsNotice(`${decision} · 1-minute countdown expired, switching to next nearest approved driver.`);
       updateDoc(doc(db, 'rides', expiredOffer.id), {
@@ -472,10 +534,9 @@ export function DriverView({
   useEffect(() => {
     if (
       !incomingOffer ||
-      activeTrip ||
-      driver?.isBusy ||
-      driver?.status !== 'active' ||
-      !driver?.isOnline ||
+      activeTripId ||
+      driverStatus !== 'active' ||
+      !driverIsOnline ||
       !subActive
     ) {
       dismissIncomingOfferAlerts();
@@ -516,10 +577,9 @@ export function DriverView({
     };
   }, [
     incomingOffer?.id,
-    activeTrip?.id,
-    driver?.isBusy,
-    driver?.status,
-    driver?.isOnline,
+    activeTripId,
+    driverStatus,
+    driverIsOnline,
     subActive,
     ringMuted,
     dismissIncomingOfferAlerts,
@@ -530,9 +590,92 @@ export function DriverView({
     activeTripRef.current = activeTrip;
   }, [activeTrip]);
 
-  // Listen for driver's assigned rides
+  const handleTripCleared = useCallback(
+    (endedStatus?: string) => {
+      activeTripIdRef.current = null;
+      clearTrackedTripSession(user?.uid);
+      stopVoiceNavigation();
+      setVoiceNavActive(false);
+      setActiveTab('dispatch');
+      const activeDrv = driverRef.current;
+      const canGoOnline = Boolean(
+        activeDrv && activeDrv.status === 'active' && driverMetaRef.current.subActive
+      );
+      driverMetaRef.current.isOnline = canGoOnline;
+      setDriverIsMoving(false);
+      setDriverSpeedKmh(0);
+      if (user && activeDrv && activeDrv.status === 'active') {
+        const restorePayload = {
+          isOnline: canGoOnline,
+          isBusy: false,
+          isMoving: false,
+          speedKmh: 0,
+          updatedAt: serverTimestamp(),
+        };
+        void Promise.allSettled([
+          updateDoc(doc(db, 'drivers', user.uid), restorePayload),
+          updateDoc(doc(db, 'drivers_public', user.uid), restorePayload),
+        ]);
+      }
+      prevGpsRef.current = null;
+      latestPhoneFixRef.current = null;
+      scanDriverGpsRef.current?.(true);
+      setGpsNotice(
+        endedStatus === 'completed'
+          ? 'Trip completed · Back Online & GPS synchronized for the next nearest ride'
+          : 'Ride cancelled · Back Online & GPS synchronized for the next nearest ride'
+      );
+      onReturnHome?.();
+    },
+    [user, clearTrackedTripSession, onReturnHome]
+  );
+
+  // Direct authoritative listener on the driver's currently accepted/active trip document
+  // so accepted trips NEVER drop past list query limits or sorting latency.
   useEffect(() => {
-    if (!user || !driver) {
+    if (!user || !trackedActiveTripId) return;
+    const tripDocRef = doc(db, 'rides', trackedActiveTripId);
+    const activeStatuses = new Set(['accepted', 'arriving', 'in_progress']);
+    const unsub = onSnapshot(
+      tripDocRef,
+      (snap) => {
+        if (!snap.exists()) {
+          const prevId = activeTripIdRef.current;
+          setActiveTrip(null);
+          if (prevId === trackedActiveTripId) {
+            handleTripCleared('cancelled');
+          } else {
+            clearTrackedTripSession(user.uid);
+          }
+          return;
+        }
+        const trip: RideRecord = {
+          id: snap.id,
+          ...(snap.data() as Omit<RideRecord, 'id'>),
+        };
+        if (trip.driverId === user.uid && activeStatuses.has(trip.status)) {
+          activeTripIdRef.current = trip.id;
+          setActiveTrip(trip);
+        } else {
+          const prevId = activeTripIdRef.current;
+          setActiveTrip(null);
+          if (prevId === trip.id) {
+            handleTripCleared(trip.status);
+          } else {
+            clearTrackedTripSession(user.uid);
+          }
+        }
+      },
+      () => {
+        // Non-fatal; fallback list listener stays active
+      }
+    );
+    return unsub;
+  }, [user, trackedActiveTripId, handleTripCleared, clearTrackedTripSession]);
+
+  // Listen for driver's assigned rides (uses primitive driverUid dep so GPS updates never reset the listener)
+  useEffect(() => {
+    if (!user || !driverUid) {
       setActiveTrip(null);
       setDriverTrips([]);
       return;
@@ -540,7 +683,7 @@ export function DriverView({
     const q = query(
       collection(db, 'rides'),
       where('driverId', '==', user.uid),
-      limit(50)
+      limit(200)
     );
     const unsub = onSnapshot(
       q,
@@ -569,51 +712,35 @@ export function DriverView({
         if (current) {
           activeTripIdRef.current = current.id;
           setActiveTrip(current);
+          if (trackedActiveTripIdRef.current !== current.id) {
+            trackedActiveTripIdRef.current = current.id;
+            setTrackedActiveTripId(current.id);
+            try {
+              window.sessionStorage.setItem(
+                `bexpress_driver_active_trip_${user.uid}`,
+                current.id
+              );
+            } catch {
+              // Non-fatal
+            }
+          }
         } else {
+          // If a directly-tracked accepted trip isn't in this list snapshot yet, defer to the direct doc listener
+          const trackedId = trackedActiveTripIdRef.current;
+          if (trackedId && !list.some((r) => r.id === trackedId)) {
+            return;
+          }
           setActiveTrip(null);
           if (prevId) {
             const endedTrip = list.find((r) => r.id === prevId);
-            activeTripIdRef.current = null;
-            stopVoiceNavigation();
-            setVoiceNavActive(false);
-            setActiveTab('dispatch');
-            const activeDrv = driverRef.current;
-            const canGoOnline = Boolean(
-              activeDrv && activeDrv.status === 'active' && driverMetaRef.current.subActive
-            );
-            driverMetaRef.current.isOnline = canGoOnline;
-            setDriverIsMoving(false);
-            setDriverSpeedKmh(0);
-            // Automatically restore driver back Online & free in Firestore and re-synchronize live GPS
-            if (user && activeDrv && activeDrv.status === 'active') {
-              const restorePayload = {
-                isOnline: canGoOnline,
-                isBusy: false,
-                isMoving: false,
-                speedKmh: 0,
-                updatedAt: serverTimestamp(),
-              };
-              const restoreBatch = writeBatch(db);
-              restoreBatch.update(doc(db, 'drivers', user.uid), restorePayload);
-              restoreBatch.update(doc(db, 'drivers_public', user.uid), restorePayload);
-              restoreBatch.commit().catch(() => {});
-            }
-            prevGpsRef.current = null;
-            latestPhoneFixRef.current = null;
-            scanDriverGpsRef.current?.(true);
-            setGpsNotice(
-              endedTrip?.status === 'completed'
-                ? 'Trip completed · Back Online & GPS synchronized for the next nearest ride'
-                : 'Ride cancelled · Back Online & GPS synchronized for the next nearest ride'
-            );
-            onReturnHome?.();
+            handleTripCleared(endedTrip?.status);
           }
         }
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'rides')
     );
     return unsub;
-  }, [user, driver, onReturnHome]);
+  }, [user, driverUid, handleTripCleared]);
 
   // Keep driver's public & private mission-busy lock (isBusy) strictly synchronized with activeTrip
   useEffect(() => {
@@ -1502,31 +1629,31 @@ export function DriverView({
     const nextOnline = !driver.isOnline;
     const liveLat = latestPhoneFixRef.current?.lat ?? liveDriverCoords?.lat ?? driver.lat;
     const liveLng = latestPhoneFixRef.current?.lng ?? liveDriverCoords?.lng ?? driver.lng;
-    const liveHeading = driverHeading ?? driver.heading ?? 0;
+    const rawHeading = Number(driverHeading ?? driver.heading ?? 0);
+    const liveHeading = Number.isFinite(rawHeading) ? ((rawHeading % 360) + 360) % 360 : 0;
     const liveRotation = driverRotationDegRef.current ?? liveHeading;
+    const nextBusy = nextOnline ? Boolean(activeTripRef.current) : false;
 
     driverMetaRef.current.isOnline = nextOnline;
+    const onlinePayload = {
+      isOnline: nextOnline,
+      isBusy: nextBusy,
+      lat: liveLat,
+      lng: liveLng,
+      heading: liveHeading,
+      isMoving: false,
+      speedKmh: 0,
+      updatedAt: serverTimestamp(),
+    };
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'drivers', user.uid), {
-        isOnline: nextOnline,
-        lat: liveLat,
-        lng: liveLng,
-        heading: liveHeading,
-        isMoving: false,
-        speedKmh: 0,
-        updatedAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'drivers_public', user.uid), {
-        isOnline: nextOnline,
-        lat: liveLat,
-        lng: liveLng,
-        heading: liveHeading,
-        isMoving: false,
-        speedKmh: 0,
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
+      const results = await Promise.allSettled([
+        updateDoc(doc(db, 'drivers', user.uid), onlinePayload),
+        updateDoc(doc(db, 'drivers_public', user.uid), onlinePayload),
+      ]);
+      const rejected = results.find((r) => r.status === 'rejected');
+      if (rejected && results.every((r) => r.status === 'rejected')) {
+        throw (rejected as PromiseRejectedResult).reason;
+      }
       if (nextOnline) {
         // Immediately broadcast live coordinates to Passenger, Driver, and Admin maps
         void publishDriverLocationToBackend({
@@ -1734,7 +1861,6 @@ export function DriverView({
       !driver.isOnline ||
       !incomingOffer ||
       activeTrip ||
-      driver.isBusy ||
       acceptingOfferBusy
     ) {
       return 'Reassigning';
@@ -1751,54 +1877,86 @@ export function DriverView({
     const safeDriverPlate = String(driver.carPlate || '').slice(0, 24);
     const rawPhoto = driver.driverPhoto || DEFAULT_DRIVER_PHOTO;
     const safeDriverPhoto = rawPhoto.length <= 200000 ? rawPhoto : '';
+    const resolvedDriverVehicleType: VehicleType = driver.vehicleType || 'car';
 
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'rides', acceptedOffer.id), {
+      // Commit the ride acceptance directly first so any unrelated driver doc validation mismatch
+      // can never abort accepting the passenger's booking!
+      await updateDoc(doc(db, 'rides', acceptedOffer.id), {
         status: 'accepted',
         driverId: user.uid,
         driverName: safeDriverName,
         driverPhone: safeDriverPhone,
         driverMomo: safeDriverMomo,
-        driverVehicleType: driver.vehicleType || 'car',
+        driverVehicleType: resolvedDriverVehicleType,
         driverCar: safeDriverCar,
         driverPlate: safeDriverPlate,
         driverPhoto: safeDriverPhoto,
         currentOfferDriverId: '',
         updatedAt: serverTimestamp(),
       });
-      batch.update(doc(db, 'drivers', user.uid), {
-        isBusy: true,
-        updatedAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'drivers_public', user.uid), {
-        isBusy: true,
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
 
-      // Immediately transition state to En Route to Pickup, compute live minutes away, speak driver cue & jump into direct pickup navigation!
+      // Mark driver busy in the background (non-blocking)
+      void Promise.allSettled([
+        updateDoc(doc(db, 'drivers', user.uid), {
+          isBusy: true,
+          updatedAt: serverTimestamp(),
+        }),
+        updateDoc(doc(db, 'drivers_public', user.uid), {
+          isBusy: true,
+          updatedAt: serverTimestamp(),
+        }),
+      ]);
+
+      // Optimistically set activeTrip & direct doc tracking so pickup navigation starts in 0ms!
+      const optimisticAcceptedTrip: RideRecord = {
+        ...acceptedOffer,
+        status: 'accepted',
+        driverId: user.uid,
+        driverName: safeDriverName,
+        driverPhone: safeDriverPhone,
+        driverMomo: safeDriverMomo,
+        driverVehicleType: resolvedDriverVehicleType,
+        driverCar: safeDriverCar,
+        driverPlate: safeDriverPlate,
+        driverPhoto: safeDriverPhoto,
+        currentOfferDriverId: '',
+      };
+      activeTripIdRef.current = acceptedOffer.id;
+      trackedActiveTripIdRef.current = acceptedOffer.id;
+      setTrackedActiveTripId(acceptedOffer.id);
+      try {
+        window.sessionStorage.setItem(
+          `bexpress_driver_active_trip_${user.uid}`,
+          acceptedOffer.id
+        );
+      } catch {
+        // Non-fatal
+      }
+      offerLocalDeadlineRef.current = null;
+      setIncomingOffer(null);
+      setActiveTrip(optimisticAcceptedTrip);
+
+      // Compute exact road-based pickup ETA along the embedded + Admin-updated map roads
       const driverPosNow =
         liveDriverCoords && isValidGeoCoord(liveDriverCoords)
           ? liveDriverCoords
           : { lat: driver.lat, lng: driver.lng };
-      const distToPickupKm = haversineKm(driverPosNow, {
-        lat: acceptedOffer.pickupLat,
-        lng: acceptedOffer.pickupLng,
-      });
-      const vSpeedFactor =
-        driver.vehicleType === 'motorcycle'
-          ? 2.6
-          : driver.vehicleType === 'truck'
-            ? 4.4
-            : 3.4;
-      const pickupEtaMins = Math.max(1, Math.round(distToPickupKm * vSpeedFactor));
+      const pickupRoad = computeEmbeddedRoadRoute(
+        driverPosNow,
+        { lat: acceptedOffer.pickupLat, lng: acceptedOffer.pickupLng },
+        cartography.roads,
+        {
+          vehicleType: resolvedDriverVehicleType,
+          destinationName: acceptedOffer.pickupName,
+        }
+      );
+      const pickupEtaMins = Math.max(1, Math.round(pickupRoad.durationMins));
       const acceptTransition = buildAcceptDispatchTransition({
         driverName: safeDriverName,
         pickupName: acceptedOffer.pickupName,
         etaMins: pickupEtaMins,
       });
-      setIncomingOffer(null);
       setActiveTab('dispatch');
       setVoiceNavActive(acceptTransition.navigationEnabled);
       setNavStartSignal((prev) => prev + 1);
@@ -1820,6 +1978,7 @@ export function DriverView({
       if (msg.includes('permission') || msg.includes('not-found')) {
         // Offer was cancelled by customer or already switched after 1-minute timeout — handle gracefully
         dismissIncomingOfferAlerts();
+        offerLocalDeadlineRef.current = null;
         setIncomingOffer(null);
         setGpsNotice('Reassigning · This ride request was cancelled or switched to another driver.');
       } else {
@@ -1890,9 +2049,9 @@ export function DriverView({
     try {
       if (nextStatus === 'completed') {
         activeTripIdRef.current = null;
+        clearTrackedTripSession(user.uid);
         stopVoiceNavigation();
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'rides', activeTrip.id), {
+        await updateDoc(doc(db, 'rides', activeTrip.id), {
           status: 'completed',
           ...(completionEndPayload ? completionEndPayload : {}),
           paymentMethod: activeTrip.paymentMethod,
@@ -1901,21 +2060,17 @@ export function DriverView({
         });
         const canGoOnline = Boolean(driver && driver.status === 'active' && subActive);
         driverMetaRef.current.isOnline = canGoOnline;
-        batch.update(doc(db, 'drivers', user.uid), {
+        const restorePayload = {
           isOnline: canGoOnline,
           isBusy: false,
           isMoving: false,
           speedKmh: 0,
           updatedAt: serverTimestamp(),
-        });
-        batch.update(doc(db, 'drivers_public', user.uid), {
-          isOnline: canGoOnline,
-          isBusy: false,
-          isMoving: false,
-          speedKmh: 0,
-          updatedAt: serverTimestamp(),
-        });
-        await batch.commit();
+        };
+        await Promise.allSettled([
+          updateDoc(doc(db, 'drivers', user.uid), restorePayload),
+          updateDoc(doc(db, 'drivers_public', user.uid), restorePayload),
+        ]);
         setVoiceNavActive(false);
         setNavEndSignal((prev) => prev + 1);
         setActiveTrip(null);
@@ -1933,13 +2088,19 @@ export function DriverView({
         );
         onReturnHome?.();
       } else {
+        const pickedUpTimestamp = nextStatus === 'in_progress' ? Date.now() : activeTrip.pickedUpAt;
         await updateDoc(doc(db, 'rides', activeTrip.id), {
           status: nextStatus,
-          ...(nextStatus === 'in_progress' ? { pickedUpAt: Date.now() } : {}),
+          ...(nextStatus === 'in_progress' ? { pickedUpAt: pickedUpTimestamp } : {}),
           paymentMethod: activeTrip.paymentMethod,
           paidMarkedByDriver: activeTrip.paidMarkedByDriver,
           updatedAt: serverTimestamp(),
         });
+        setActiveTrip((prev) =>
+          prev && prev.id === activeTrip.id
+            ? { ...prev, status: nextStatus, pickedUpAt: pickedUpTimestamp }
+            : prev
+        );
         if (nextStatus === 'in_progress') {
           const vehicleLabel =
             driver?.vehicleType === 'truck'
@@ -1964,6 +2125,7 @@ export function DriverView({
       if (msg.includes('permission') || msg.includes('not-found')) {
         // Ride was already cancelled or completed concurrently — release driver cleanly
         activeTripIdRef.current = null;
+        clearTrackedTripSession(user.uid);
         stopVoiceNavigation();
         setVoiceNavActive(false);
         setActiveTrip(null);
@@ -1987,6 +2149,7 @@ export function DriverView({
     const canGoOnline = Boolean(driver && driver.status === 'active' && subActive);
     try {
       activeTripIdRef.current = null;
+      clearTrackedTripSession(user.uid);
       driverMetaRef.current.isOnline = canGoOnline;
       stopVoiceNavigation();
       setVoiceNavActive(false);
@@ -1998,26 +2161,20 @@ export function DriverView({
         updatedAt: serverTimestamp(),
       };
       try {
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'rides', rideId), {
+        await updateDoc(doc(db, 'rides', rideId), {
           status: 'cancelled',
           updatedAt: serverTimestamp(),
         });
-        batch.update(doc(db, 'drivers', user.uid), restoreDriverState);
-        batch.update(doc(db, 'drivers_public', user.uid), restoreDriverState);
-        await batch.commit();
       } catch (err) {
         const msg = err instanceof Error ? err.message.toLowerCase() : '';
-        if (msg.includes('permission') || msg.includes('not-found')) {
-          // Ride already cancelled/deleted — still restore driver back online & free
-          const restoreOnly = writeBatch(db);
-          restoreOnly.update(doc(db, 'drivers', user.uid), restoreDriverState);
-          restoreOnly.update(doc(db, 'drivers_public', user.uid), restoreDriverState);
-          await restoreOnly.commit().catch(() => {});
-        } else {
+        if (!msg.includes('permission') && !msg.includes('not-found')) {
           throw err;
         }
       }
+      await Promise.allSettled([
+        updateDoc(doc(db, 'drivers', user.uid), restoreDriverState),
+        updateDoc(doc(db, 'drivers_public', user.uid), restoreDriverState),
+      ]);
       setActiveTrip(null);
       setActiveTab('dispatch');
       setDriverIsMoving(false);
@@ -2799,9 +2956,13 @@ export function DriverView({
     );
   }
 
+  const effectiveOfferExpiresAt =
+    incomingOffer && offerLocalDeadlineRef.current?.offerId === incomingOffer.id
+      ? offerLocalDeadlineRef.current.expiresAt
+      : incomingOffer?.offerExpiresAt || 0;
   const offerSecondsLeft =
-    incomingOffer && incomingOffer.offerExpiresAt > nowMs
-      ? Math.ceil((incomingOffer.offerExpiresAt - nowMs) / 1000)
+    incomingOffer && effectiveOfferExpiresAt > nowMs
+      ? Math.min(60, Math.max(0, Math.ceil((effectiveOfferExpiresAt - nowMs) / 1000)))
       : 0;
 
   const isTripStarted = activeTrip?.status === 'in_progress';
@@ -2865,10 +3026,16 @@ export function DriverView({
     if (routeMetrics && Number.isFinite(routeMetrics.durationMins) && routeMetrics.durationMins > 0) {
       return Math.max(1, Math.round(routeMetrics.durationMins));
     }
-    const distKm = haversineKm(currentDriverCoords, livePassengerCoords);
-    const speedFactor =
-      driver.vehicleType === 'motorcycle' ? 2.6 : driver.vehicleType === 'truck' ? 4.4 : 3.4;
-    return Math.max(1, Math.round(distKm * speedFactor));
+    const roadRoute = computeEmbeddedRoadRoute(
+      currentDriverCoords,
+      livePassengerCoords,
+      cartography.roads,
+      {
+        vehicleType: driver.vehicleType || 'car',
+        destinationName: pickupTargetRide.pickupName,
+      }
+    );
+    return Math.max(1, Math.round(roadRoute.durationMins));
   })();
 
   // Dynamic Proximity Alert System for Driver's Map (Immediate <= 60m | Approaching 61-250m | Distant > 250m)
@@ -3069,7 +3236,7 @@ export function DriverView({
           {activeTab === 'dispatch' && (
             <>
               {/* Incoming Ride Offer inline backup card (full ringing popup also shows on top of screen) */}
-              {incomingOffer && !activeTrip && !driver.isBusy && driver.status === 'active' && subActive && driver.isOnline && (
+              {incomingOffer && !activeTrip && driver.status === 'active' && subActive && driver.isOnline && (
                 <div className="border-2 border-emerald-600 bg-emerald-50/70 rounded-2xl p-4 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-extrabold uppercase tracking-wider text-emerald-900">
@@ -3327,11 +3494,11 @@ export function DriverView({
                       type="button"
                       disabled={tripActionBusy}
                       onClick={() => void handleAdvanceTrip('in_progress')}
-                      className="w-full min-h-[48px] bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm rounded-xl transition-colors disabled:opacity-60 shadow-xs"
+                      className="w-full min-h-[50px] bg-blue-700 hover:bg-blue-800 text-white font-extrabold text-sm rounded-xl transition-colors disabled:opacity-60 shadow-sm"
                     >
                       {tripActionBusy
                         ? 'STARTING DESTINATION NAVIGATION...'
-                        : 'CONFIRM PICKUP · START NAVIGATION TO DESTINATION'}
+                        : 'PICK UP CUSTOMER · START DESTINATION NAVIGATION'}
                     </button>
                   )}
 
@@ -3946,7 +4113,7 @@ export function DriverView({
     </div>
 
     {/* TOP-OF-SCREEN RINGING RIDE REQUEST OVERLAY WITH PASSENGER'S FACE (Accept / Deny · 1 Min Countdown) */}
-    {incomingOffer && !activeTrip && !driver.isBusy && driver.status === 'active' && subActive && driver.isOnline && (
+    {incomingOffer && !activeTrip && driver.status === 'active' && subActive && driver.isOnline && (
       <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4">
         <div className="w-full max-w-md bg-white rounded-3xl border-2 border-emerald-500 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
           {/* Ringing Header */}

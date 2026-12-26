@@ -1,0 +1,620 @@
+import { haversineKm } from '../data/nakondePlaces';
+import type { LatLngLiteral, RouteStep, VehicleType } from '../types';
+import type { MapPolylineFeature } from './nakondeCartography';
+import { computeBearingDegrees } from './phoneLocation';
+
+export interface EmbeddedRoadRouteResult {
+  polylinePoints: LatLngLiteral[];
+  distanceKm: number;
+  durationMins: number;
+  steps: RouteStep[];
+  snappedToEmbeddedNetwork: boolean;
+  originSnapMeters: number;
+  destinationSnapMeters: number;
+  roadNamesUsed: string[];
+}
+
+const DRIVABLE_ROAD_KINDS = new Set<MapPolylineFeature['kind']>([
+  'highway',
+  'arterial',
+  'collector',
+  'local',
+  'track',
+]);
+
+const METERS_PER_DEG_LAT = 111320;
+
+interface GraphNode {
+  id: number;
+  lat: number;
+  lng: number;
+  roadIds: Set<string>;
+}
+
+interface GraphEdge {
+  to: number;
+  distanceMeters: number;
+  costSeconds: number;
+  roadName: string;
+  roadKind: MapPolylineFeature['kind'];
+}
+
+interface RoadSegment {
+  roadId: string;
+  roadName: string;
+  roadKind: MapPolylineFeature['kind'];
+  nodeA: number;
+  nodeB: number;
+  a: LatLngLiteral;
+  b: LatLngLiteral;
+}
+
+function speedKmhForRoadKind(
+  kind: MapPolylineFeature['kind'],
+  vehicleType?: VehicleType
+): number {
+  const base =
+    kind === 'highway'
+      ? 46
+      : kind === 'arterial'
+        ? 36
+        : kind === 'collector'
+          ? 28
+          : kind === 'local'
+            ? 22
+            : 15;
+  if (vehicleType === 'motorcycle') return base * 1.12;
+  if (vehicleType === 'truck') return base * 0.78;
+  return base;
+}
+
+function toLocalMeters(p: LatLngLiteral, refLat: number, refLng: number): { x: number; y: number } {
+  const cosLat = Math.max(0.2, Math.cos((refLat * Math.PI) / 180));
+  return {
+    x: (p.lng - refLng) * METERS_PER_DEG_LAT * cosLat,
+    y: (p.lat - refLat) * METERS_PER_DEG_LAT,
+  };
+}
+
+function fromLocalMeters(x: number, y: number, refLat: number, refLng: number): LatLngLiteral {
+  const cosLat = Math.max(0.2, Math.cos((refLat * Math.PI) / 180));
+  return {
+    lat: Number((refLat + y / METERS_PER_DEG_LAT).toFixed(6)),
+    lng: Number((refLng + x / (METERS_PER_DEG_LAT * cosLat)).toFixed(6)),
+  };
+}
+
+/**
+ * Projects point `p` onto segment `a -> b` in local metric coordinates.
+ * Returns the closest point on the segment, interpolation factor `t` in [0, 1], and distance in meters.
+ */
+function projectPointOntoSegment(
+  p: LatLngLiteral,
+  a: LatLngLiteral,
+  b: LatLngLiteral
+): { point: LatLngLiteral; t: number; distanceMeters: number } {
+  const refLat = (a.lat + b.lat) / 2;
+  const refLng = (a.lng + b.lng) / 2;
+  const pm = toLocalMeters(p, refLat, refLng);
+  const am = toLocalMeters(a, refLat, refLng);
+  const bm = toLocalMeters(b, refLat, refLng);
+
+  const dx = bm.x - am.x;
+  const dy = bm.y - am.y;
+  const lenSq = dx * dx + dy * dy;
+  const t = lenSq < 1e-6 ? 0 : Math.max(0, Math.min(1, ((pm.x - am.x) * dx + (pm.y - am.y) * dy) / lenSq));
+  const projX = am.x + t * dx;
+  const projY = am.y + t * dy;
+  const distM = Math.hypot(pm.x - projX, pm.y - projY);
+  return {
+    point: fromLocalMeters(projX, projY, refLat, refLng),
+    t,
+    distanceMeters: distM,
+  };
+}
+
+/**
+ * Computes segment-to-segment intersection point (if two road segments properly cross).
+ */
+function segmentIntersection(
+  a1: LatLngLiteral,
+  a2: LatLngLiteral,
+  b1: LatLngLiteral,
+  b2: LatLngLiteral
+): { point: LatLngLiteral; tA: number; tB: number } | null {
+  const refLat = (a1.lat + a2.lat) / 2;
+  const refLng = (a1.lng + a2.lng) / 2;
+  const p1 = toLocalMeters(a1, refLat, refLng);
+  const p2 = toLocalMeters(a2, refLat, refLng);
+  const p3 = toLocalMeters(b1, refLat, refLng);
+  const p4 = toLocalMeters(b2, refLat, refLng);
+
+  const denom = (p1.x - p2.x) * (p3.y - p4.y) - (p1.y - p2.y) * (p3.x - p4.x);
+  if (Math.abs(denom) < 1e-4) return null;
+
+  const tA = ((p1.x - p3.x) * (p3.y - p4.y) - (p1.y - p3.y) * (p3.x - p4.x)) / denom;
+  const tB = -(((p1.x - p2.x) * (p1.y - p3.y) - (p1.y - p2.y) * (p1.x - p3.x)) / denom);
+
+  if (tA >= 0.02 && tA <= 0.98 && tB >= 0.02 && tB <= 0.98) {
+    const ix = p1.x + tA * (p2.x - p1.x);
+    const iy = p1.y + tA * (p2.y - p1.y);
+    return { point: fromLocalMeters(ix, iy, refLat, refLng), tA, tB };
+  }
+  return null;
+}
+
+function compassHeadingWord(bearing: number): string {
+  const dirs = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest'];
+  return dirs[Math.round((((bearing % 360) + 360) % 360) / 45) % 8];
+}
+
+function formatDistanceText(meters: number): string {
+  if (meters >= 1000) {
+    return `${(meters / 1000).toFixed(1)} km`;
+  }
+  return `${Math.max(10, Math.round(meters / 10) * 10)} m`;
+}
+
+function classifyTurnManeuver(
+  prevBearing: number,
+  nextBearing: number
+): { maneuver: string; label: string } {
+  const diff = ((nextBearing - prevBearing + 540) % 360) - 180;
+  if (diff >= 35 && diff <= 135) return { maneuver: 'turn-right', label: 'Turn right onto' };
+  if (diff <= -35 && diff >= -135) return { maneuver: 'turn-left', label: 'Turn left onto' };
+  if (diff > 15 && diff < 35) return { maneuver: 'turn-slight-right', label: 'Keep right onto' };
+  if (diff < -15 && diff > -35) return { maneuver: 'turn-slight-left', label: 'Keep left onto' };
+  if (Math.abs(diff) > 135) return { maneuver: 'uturn-right', label: 'Turn around onto' };
+  return { maneuver: 'straight', label: 'Continue onto' };
+}
+
+/**
+ * Computes a real road-snapped route strictly along the embedded + Admin-updated roads on the map.
+ * Automatically links intersections & newly added roads, ignores deleted/wrong roads, and outputs
+ * exact polyline coordinates, real road distance (km), ETA (minutes), and turn-by-turn street steps.
+ */
+export function computeEmbeddedRoadRoute(
+  origin: LatLngLiteral,
+  destination: LatLngLiteral,
+  roads: MapPolylineFeature[],
+  options?: {
+    vehicleType?: VehicleType;
+    destinationName?: string;
+    maxSnapMeters?: number;
+  }
+): EmbeddedRoadRouteResult {
+  const vehicleType = options?.vehicleType ?? 'car';
+  const destinationName = options?.destinationName || 'destination';
+  const maxSnapMeters = options?.maxSnapMeters ?? 800;
+
+  const drivableRoads = roads.filter(
+    (r) => DRIVABLE_ROAD_KINDS.has(r.kind) && Array.isArray(r.points) && r.points.length >= 2
+  );
+
+  const directKm = haversineKm(origin, destination);
+  const fallbackDistKm = Number(Math.max(0.15, directKm * 1.18).toFixed(2));
+  const fallbackSpeed = vehicleType === 'motorcycle' ? 32 : vehicleType === 'truck' ? 21 : 26;
+  const fallbackDurationMins = Math.max(1, Math.round((fallbackDistKm / fallbackSpeed) * 60));
+
+  if (drivableRoads.length === 0 || directKm < 0.04) {
+    return {
+      polylinePoints: [origin, destination],
+      distanceKm: Number(Math.max(0.05, directKm).toFixed(2)),
+      durationMins: Math.max(1, fallbackDurationMins),
+      steps: [
+        {
+          instruction: `Proceed to ${destinationName}`,
+          distanceText: formatDistanceText(Math.max(20, directKm * 1000)),
+          distanceMeters: Math.round(directKm * 1000),
+          maneuver: 'straight',
+          startLat: origin.lat,
+          startLng: origin.lng,
+          endLat: destination.lat,
+          endLng: destination.lng,
+        },
+      ],
+      snappedToEmbeddedNetwork: false,
+      originSnapMeters: Infinity,
+      destinationSnapMeters: Infinity,
+      roadNamesUsed: [],
+    };
+  }
+
+  // 1. Build base graph nodes & edges from all drivable embedded + custom roads
+  const nodes: GraphNode[] = [];
+  const adj: GraphEdge[][] = [];
+  const segments: RoadSegment[] = [];
+
+  const addNode = (lat: number, lng: number, roadId: string): number => {
+    // Reuse an existing node if within ~10m so shared vertices automatically merge at junctions
+    for (let i = 0; i < nodes.length; i += 1) {
+      if (
+        Math.abs(nodes[i].lat - lat) < 0.0001 &&
+        Math.abs(nodes[i].lng - lng) < 0.0001 &&
+        haversineKm(nodes[i], { lat, lng }) * 1000 <= 12
+      ) {
+        nodes[i].roadIds.add(roadId);
+        return i;
+      }
+    }
+    const id = nodes.length;
+    nodes.push({ id, lat, lng, roadIds: new Set([roadId]) });
+    adj.push([]);
+    return id;
+  };
+
+  const addBidirectionalEdge = (
+    u: number,
+    v: number,
+    roadName: string,
+    roadKind: MapPolylineFeature['kind'],
+    penaltyMultiplier = 1
+  ) => {
+    if (u === v) return;
+    const distMeters = Math.max(1, haversineKm(nodes[u], nodes[v]) * 1000);
+    const speedMps = (speedKmhForRoadKind(roadKind, vehicleType) * 1000) / 3600;
+    const costSeconds = (distMeters / Math.max(2, speedMps)) * penaltyMultiplier;
+    adj[u].push({ to: v, distanceMeters: distMeters, costSeconds, roadName, roadKind });
+    adj[v].push({ to: u, distanceMeters: distMeters, costSeconds, roadName, roadKind });
+  };
+
+  for (const road of drivableRoads) {
+    const roadName = road.name?.trim() || (road.shield ? `Route ${road.shield}` : 'Local Road');
+    let prevNodeId: number | null = null;
+    for (const [lat, lng] of road.points) {
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      const nodeId = addNode(lat, lng, road.id);
+      if (prevNodeId !== null && prevNodeId !== nodeId) {
+        addBidirectionalEdge(prevNodeId, nodeId, roadName, road.kind);
+        segments.push({
+          roadId: road.id,
+          roadName,
+          roadKind: road.kind,
+          nodeA: prevNodeId,
+          nodeB: nodeId,
+          a: { lat: nodes[prevNodeId].lat, lng: nodes[prevNodeId].lng },
+          b: { lat: nodes[nodeId].lat, lng: nodes[nodeId].lng },
+        });
+      }
+      prevNodeId = nodeId;
+    }
+  }
+
+  // 2. Link true crossings & T-junctions between different roads so the street grid is fully navigable
+  // (Crucial so Admin-added roads & side streets connect cleanly into highways and arterials!)
+  const baseSegmentCount = segments.length;
+  for (let i = 0; i < baseSegmentCount; i += 1) {
+    const segA = segments[i];
+    for (let j = i + 1; j < baseSegmentCount; j += 1) {
+      const segB = segments[j];
+      if (segA.roadId === segB.roadId) continue;
+
+      // Fast bounding-box reject (~0.0008 deg ~ 90m)
+      const minLatA = Math.min(segA.a.lat, segA.b.lat) - 0.0007;
+      const maxLatA = Math.max(segA.a.lat, segA.b.lat) + 0.0007;
+      const minLngA = Math.min(segA.a.lng, segA.b.lng) - 0.0007;
+      const maxLngA = Math.max(segA.a.lng, segA.b.lng) + 0.0007;
+      if (
+        Math.max(segB.a.lat, segB.b.lat) < minLatA ||
+        Math.min(segB.a.lat, segB.b.lat) > maxLatA ||
+        Math.max(segB.a.lng, segB.b.lng) < minLngA ||
+        Math.min(segB.a.lng, segB.b.lng) > maxLngA
+      ) {
+        continue;
+      }
+
+      const crossing = segmentIntersection(segA.a, segA.b, segB.a, segB.b);
+      if (crossing) {
+        const jNode = addNode(crossing.point.lat, crossing.point.lng, segA.roadId);
+        nodes[jNode].roadIds.add(segB.roadId);
+        addBidirectionalEdge(jNode, segA.nodeA, segA.roadName, segA.roadKind);
+        addBidirectionalEdge(jNode, segA.nodeB, segA.roadName, segA.roadKind);
+        addBidirectionalEdge(jNode, segB.nodeA, segB.roadName, segB.roadKind);
+        addBidirectionalEdge(jNode, segB.nodeB, segB.roadName, segB.roadKind);
+      }
+    }
+  }
+
+  // Also link T-junction endpoints where a road endpoint meets another road's segment within 55m
+  const junctionNodeCount = nodes.length;
+  for (let nIdx = 0; nIdx < junctionNodeCount; nIdx += 1) {
+    const node = nodes[nIdx];
+    for (let sIdx = 0; sIdx < baseSegmentCount; sIdx += 1) {
+      const seg = segments[sIdx];
+      if (node.roadIds.has(seg.roadId)) continue;
+      if (
+        node.lat < Math.min(seg.a.lat, seg.b.lat) - 0.0007 ||
+        node.lat > Math.max(seg.a.lat, seg.b.lat) + 0.0007 ||
+        node.lng < Math.min(seg.a.lng, seg.b.lng) - 0.0007 ||
+        node.lng > Math.max(seg.a.lng, seg.b.lng) + 0.0007
+      ) {
+        continue;
+      }
+      const proj = projectPointOntoSegment(node, seg.a, seg.b);
+      if (proj.distanceMeters <= 55) {
+        const snapNode = addNode(proj.point.lat, proj.point.lng, seg.roadId);
+        addBidirectionalEdge(snapNode, seg.nodeA, seg.roadName, seg.roadKind);
+        addBidirectionalEdge(snapNode, seg.nodeB, seg.roadName, seg.roadKind);
+        if (snapNode !== nIdx) {
+          addBidirectionalEdge(nIdx, snapNode, seg.roadName, seg.roadKind, 1.05);
+        }
+      }
+    }
+  }
+
+  // 3. Snap origin & destination onto the nearest embedded road segment
+  const snapCoordinate = (
+    coord: LatLngLiteral,
+    tag: string
+  ): { nodeId: number; point: LatLngLiteral; distanceMeters: number; seg: RoadSegment } | null => {
+    let bestProj: { point: LatLngLiteral; t: number; distanceMeters: number } | null = null;
+    let bestSeg: RoadSegment | null = null;
+
+    for (const seg of segments) {
+      const proj = projectPointOntoSegment(coord, seg.a, seg.b);
+      if (!bestProj || proj.distanceMeters < bestProj.distanceMeters) {
+        bestProj = proj;
+        bestSeg = seg;
+      }
+    }
+    if (!bestProj || !bestSeg) return null;
+
+    const snapNodeId = nodes.length;
+    nodes.push({
+      id: snapNodeId,
+      lat: bestProj.point.lat,
+      lng: bestProj.point.lng,
+      roadIds: new Set([tag, bestSeg.roadId]),
+    });
+    adj.push([]);
+    addBidirectionalEdge(snapNodeId, bestSeg.nodeA, bestSeg.roadName, bestSeg.roadKind);
+    addBidirectionalEdge(snapNodeId, bestSeg.nodeB, bestSeg.roadName, bestSeg.roadKind);
+    return {
+      nodeId: snapNodeId,
+      point: bestProj.point,
+      distanceMeters: bestProj.distanceMeters,
+      seg: bestSeg,
+    };
+  };
+
+  const startSnap = snapCoordinate(origin, '__start__');
+  const endSnap = snapCoordinate(destination, '__end__');
+
+  if (
+    !startSnap ||
+    !endSnap ||
+    startSnap.distanceMeters > maxSnapMeters ||
+    endSnap.distanceMeters > maxSnapMeters
+  ) {
+    return {
+      polylinePoints: [origin, destination],
+      distanceKm: fallbackDistKm,
+      durationMins: fallbackDurationMins,
+      steps: [
+        {
+          instruction: `Head toward ${destinationName}`,
+          distanceText: `${fallbackDistKm} km`,
+          distanceMeters: Math.round(fallbackDistKm * 1000),
+          maneuver: 'straight',
+          startLat: origin.lat,
+          startLng: origin.lng,
+          endLat: destination.lat,
+          endLng: destination.lng,
+        },
+      ],
+      snappedToEmbeddedNetwork: false,
+      originSnapMeters: startSnap?.distanceMeters ?? Infinity,
+      destinationSnapMeters: endSnap?.distanceMeters ?? Infinity,
+      roadNamesUsed: [],
+    };
+  }
+
+  // If both endpoints snapped onto the exact same road segment, connect them directly along that road
+  if (
+    startSnap.seg.roadId === endSnap.seg.roadId &&
+    startSnap.seg.nodeA === endSnap.seg.nodeA &&
+    startSnap.seg.nodeB === endSnap.seg.nodeB
+  ) {
+    addBidirectionalEdge(
+      startSnap.nodeId,
+      endSnap.nodeId,
+      startSnap.seg.roadName,
+      startSnap.seg.roadKind
+    );
+  }
+
+  // 4. Dijkstra shortest path from startSnap.nodeId -> endSnap.nodeId
+  const n = nodes.length;
+  const dist = new Float64Array(n).fill(Infinity);
+  const prevNode = new Int32Array(n).fill(-1);
+  const prevEdge: Array<GraphEdge | null> = new Array(n).fill(null);
+  const visited = new Uint8Array(n);
+
+  dist[startSnap.nodeId] = 0;
+
+  for (let iter = 0; iter < n; iter += 1) {
+    let u = -1;
+    let best = Infinity;
+    for (let i = 0; i < n; i += 1) {
+      if (!visited[i] && dist[i] < best) {
+        best = dist[i];
+        u = i;
+      }
+    }
+    if (u === -1 || u === endSnap.nodeId) break;
+    visited[u] = 1;
+
+    for (const edge of adj[u]) {
+      if (visited[edge.to]) continue;
+      const alt = dist[u] + edge.costSeconds;
+      if (alt < dist[edge.to]) {
+        dist[edge.to] = alt;
+        prevNode[edge.to] = u;
+        prevEdge[edge.to] = edge;
+      }
+    }
+  }
+
+  if (!Number.isFinite(dist[endSnap.nodeId])) {
+    return {
+      polylinePoints: [origin, destination],
+      distanceKm: fallbackDistKm,
+      durationMins: fallbackDurationMins,
+      steps: [
+        {
+          instruction: `Head toward ${destinationName}`,
+          distanceText: `${fallbackDistKm} km`,
+          distanceMeters: Math.round(fallbackDistKm * 1000),
+          maneuver: 'straight',
+          startLat: origin.lat,
+          startLng: origin.lng,
+          endLat: destination.lat,
+          endLng: destination.lng,
+        },
+      ],
+      snappedToEmbeddedNetwork: false,
+      originSnapMeters: startSnap.distanceMeters,
+      destinationSnapMeters: endSnap.distanceMeters,
+      roadNamesUsed: [],
+    };
+  }
+
+  // 5. Reconstruct path nodes & traversed edges
+  const pathNodeIds: number[] = [];
+  const pathEdges: GraphEdge[] = [];
+  let cur = endSnap.nodeId;
+  while (cur !== -1) {
+    pathNodeIds.push(cur);
+    const e = prevEdge[cur];
+    if (e) pathEdges.push(e);
+    cur = prevNode[cur];
+  }
+  pathNodeIds.reverse();
+  pathEdges.reverse();
+
+  // Build final polyline points (include short connector from off-road pin to snapped road if > 15m)
+  const polylinePoints: LatLngLiteral[] = [];
+  if (startSnap.distanceMeters > 15) {
+    polylinePoints.push(origin);
+  }
+  for (const id of pathNodeIds) {
+    const pt = { lat: nodes[id].lat, lng: nodes[id].lng };
+    const last = polylinePoints[polylinePoints.length - 1];
+    if (!last || haversineKm(last, pt) * 1000 >= 2) {
+      polylinePoints.push(pt);
+    }
+  }
+  if (endSnap.distanceMeters > 15) {
+    polylinePoints.push(destination);
+  }
+  if (polylinePoints.length < 2) {
+    polylinePoints.push(destination);
+  }
+
+  // Compute accurate road distance & duration along the embedded road segments + short connectors
+  let totalMeters =
+    (startSnap.distanceMeters > 15 ? startSnap.distanceMeters : 0) +
+    (endSnap.distanceMeters > 15 ? endSnap.distanceMeters : 0);
+  let totalSeconds =
+    (startSnap.distanceMeters > 15 ? startSnap.distanceMeters / 4.5 : 0) +
+    (endSnap.distanceMeters > 15 ? endSnap.distanceMeters / 4.5 : 0);
+
+  for (const edge of pathEdges) {
+    totalMeters += edge.distanceMeters;
+    totalSeconds += edge.costSeconds;
+  }
+
+  const distanceKm = Number(Math.max(0.1, totalMeters / 1000).toFixed(2));
+  // Add modest realistic boarding/junction buffer (~30s)
+  const durationMins = Math.max(1, Math.round((totalSeconds + 30) / 60));
+
+  // 6. Group consecutive edges by road name to build factual turn-by-turn navigation steps
+  const steps: RouteStep[] = [];
+  const roadNamesUsed: string[] = [];
+
+  interface RoadRun {
+    roadName: string;
+    distanceMeters: number;
+    startPt: LatLngLiteral;
+    endPt: LatLngLiteral;
+    initialBearing: number;
+    finalBearing: number;
+  }
+
+  const runs: RoadRun[] = [];
+  for (let i = 0; i < pathEdges.length; i += 1) {
+    const edge = pathEdges[i];
+    const fromPt = { lat: nodes[pathNodeIds[i]].lat, lng: nodes[pathNodeIds[i]].lng };
+    const toPt = { lat: nodes[pathNodeIds[i + 1]].lat, lng: nodes[pathNodeIds[i + 1]].lng };
+    const segBearing = computeBearingDegrees(fromPt, toPt) ?? 0;
+
+    const prevRun = runs[runs.length - 1];
+    if (prevRun && prevRun.roadName === edge.roadName) {
+      prevRun.distanceMeters += edge.distanceMeters;
+      prevRun.endPt = toPt;
+      prevRun.finalBearing = segBearing;
+    } else {
+      runs.push({
+        roadName: edge.roadName,
+        distanceMeters: edge.distanceMeters,
+        startPt: fromPt,
+        endPt: toPt,
+        initialBearing: segBearing,
+        finalBearing: segBearing,
+      });
+      if (!roadNamesUsed.includes(edge.roadName)) {
+        roadNamesUsed.push(edge.roadName);
+      }
+    }
+  }
+
+  for (let i = 0; i < runs.length; i += 1) {
+    const run = runs[i];
+    if (i === 0) {
+      steps.push({
+        instruction: `Head ${compassHeadingWord(run.initialBearing)} on ${run.roadName}`,
+        distanceText: formatDistanceText(run.distanceMeters),
+        distanceMeters: Math.round(run.distanceMeters),
+        maneuver: 'straight',
+        startLat: run.startPt.lat,
+        startLng: run.startPt.lng,
+        endLat: run.endPt.lat,
+        endLng: run.endPt.lng,
+      });
+    } else {
+      const turn = classifyTurnManeuver(runs[i - 1].finalBearing, run.initialBearing);
+      steps.push({
+        instruction: `${turn.label} ${run.roadName}`,
+        distanceText: formatDistanceText(run.distanceMeters),
+        distanceMeters: Math.round(run.distanceMeters),
+        maneuver: turn.maneuver,
+        startLat: run.startPt.lat,
+        startLng: run.startPt.lng,
+        endLat: run.endPt.lat,
+        endLng: run.endPt.lng,
+      });
+    }
+  }
+
+  steps.push({
+    instruction: `Arrive at ${destinationName}`,
+    distanceText: endSnap.distanceMeters > 15 ? formatDistanceText(endSnap.distanceMeters) : '0 m',
+    distanceMeters: Math.round(endSnap.distanceMeters),
+    maneuver: 'arrive',
+    startLat: endSnap.point.lat,
+    startLng: endSnap.point.lng,
+    endLat: destination.lat,
+    endLng: destination.lng,
+  });
+
+  return {
+    polylinePoints,
+    distanceKm,
+    durationMins,
+    steps,
+    snappedToEmbeddedNetwork: true,
+    originSnapMeters: Math.round(startSnap.distanceMeters),
+    destinationSnapMeters: Math.round(endSnap.distanceMeters),
+    roadNamesUsed,
+  };
+}

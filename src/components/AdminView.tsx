@@ -589,162 +589,7 @@ export function AdminView({
     return rides.find((r) => r.id === adminVerifiedRideId) ?? null;
   }, [rides, adminVerifiedRideId]);
 
-  const [cancellingRideId, setCancellingRideId] = useState<string | null>(null);
-  const [cancellingAllActiveRides, setCancellingAllActiveRides] = useState(false);
-  const [confirmCancelAllActiveRides, setConfirmCancelAllActiveRides] = useState(false);
   const [deletingAllLocationReqs, setDeletingAllLocationReqs] = useState(false);
-
-  const handleAdminCancelRide = useCallback(
-    async (ride: RideRecord) => {
-      if (cancellingRideId || cancellingAllActiveRides) return;
-      setCancellingRideId(ride.id);
-      try {
-        // Hard permanent deletion from Firestore — no soft delete or status flag left behind
-        await deleteDoc(doc(db, 'rides', ride.id));
-
-        // Immediately release assigned driver back ONLINE & ready for the next nearest ride
-        if (ride.driverId) {
-          let drvRecord = drivers.find((d) => d.uid === ride.driverId);
-          if (!drvRecord) {
-            try {
-              const drvSnap = await getDoc(doc(db, 'drivers', ride.driverId));
-              if (drvSnap.exists()) {
-                drvRecord = drvSnap.data() as DriverProfile;
-              }
-            } catch {
-              // Fall back to releasing busy lock
-            }
-          }
-          const driverCanBeOnline = Boolean(
-            drvRecord &&
-              drvRecord.status === 'active' &&
-              isSubscriptionCurrentlyActive(
-                drvRecord.subscriptionStatus,
-                drvRecord.subscriptionEndDate,
-                Date.now()
-              )
-          );
-          const releasePayload = {
-            isOnline: driverCanBeOnline,
-            isBusy: false,
-            isMoving: false,
-            speedKmh: 0,
-            updatedAt: serverTimestamp(),
-          };
-          await Promise.allSettled([
-            updateDoc(doc(db, 'drivers', ride.driverId), releasePayload),
-            updateDoc(doc(db, 'drivers_public', ride.driverId), releasePayload),
-          ]);
-        }
-
-        setRides((prev) => prev.filter((r) => r.id !== ride.id));
-
-        if (adminVerifiedRideId === ride.id) {
-          setAdminVerifiedRideId(null);
-          setAdminVerifiedLocation(null);
-        }
-        setAdminActionMsg(
-          `Permanently deleted & cancelled ride for ${ride.customerName}${
-            ride.driverName ? ` and put driver ${ride.driverName} back Online` : ''
-          }.`
-        );
-      } catch (err) {
-        setAdminActionMsg(formatDeleteErrorMessage(err, `ride for ${ride.customerName}`));
-        console.error('Admin cancel/delete ride failed:', err);
-      } finally {
-        setCancellingRideId(null);
-      }
-    },
-    [cancellingRideId, cancellingAllActiveRides, adminVerifiedRideId, drivers]
-  );
-
-  const handleAdminCancelAllActiveRides = useCallback(async () => {
-    if (cancellingAllActiveRides) return;
-    setCancellingAllActiveRides(true);
-    try {
-      const activeStatuses = ['searching', 'offered', 'accepted', 'arriving', 'in_progress'];
-      let totalDeleted = 0;
-      const deletedRideIds = new Set<string>();
-      const releasedDriverIds = new Set<string>();
-
-      for (let round = 0; round < 5; round++) {
-        const snap = await getDocs(
-          query(collection(db, 'rides'), where('status', 'in', activeStatuses), limit(400))
-        );
-        if (snap.empty) break;
-
-        const refs: DocumentReference[] = [];
-        for (const d of snap.docs) {
-          const rideData = d.data() as Omit<RideRecord, 'id'>;
-          if (rideData.driverId) {
-            releasedDriverIds.add(rideData.driverId);
-          }
-          refs.push(doc(db, 'rides', d.id));
-          deletedRideIds.add(d.id);
-        }
-        const res = await commitDeletesInSafeChunks(refs);
-        totalDeleted += res.deletedCount;
-        if (res.deletedCount === 0 || snap.size < 400) break;
-      }
-
-      // Restore every released driver back ONLINE (when active & subscribed) and free for the next nearest ride
-      const now = Date.now();
-      for (const drvId of releasedDriverIds) {
-        let drvRecord = drivers.find((d) => d.uid === drvId);
-        if (!drvRecord) {
-          try {
-            const drvSnap = await getDoc(doc(db, 'drivers', drvId));
-            if (drvSnap.exists()) {
-              drvRecord = drvSnap.data() as DriverProfile;
-            }
-          } catch {
-            // Continue releasing other drivers
-          }
-        }
-        const driverCanBeOnline = Boolean(
-          drvRecord &&
-            drvRecord.status === 'active' &&
-            isSubscriptionCurrentlyActive(
-              drvRecord.subscriptionStatus,
-              drvRecord.subscriptionEndDate,
-              now
-            )
-        );
-        const releasePayload = {
-          isOnline: driverCanBeOnline,
-          isBusy: false,
-          isMoving: false,
-          speedKmh: 0,
-          updatedAt: serverTimestamp(),
-        };
-        await Promise.allSettled([
-          updateDoc(doc(db, 'drivers', drvId), releasePayload),
-          updateDoc(doc(db, 'drivers_public', drvId), releasePayload),
-        ]);
-      }
-
-      const activeSet = new Set(activeStatuses);
-      setRides((prev) => prev.filter((r) => !deletedRideIds.has(r.id) && !activeSet.has(r.status)));
-      setAdminVerifiedRideId(null);
-      setAdminVerifiedLocation(null);
-      setConfirmCancelAllActiveRides(false);
-      setAdminActionMsg(
-        totalDeleted > 0
-          ? `Permanently expunged all ${totalDeleted} active ride${totalDeleted === 1 ? '' : 's'}${
-              releasedDriverIds.size > 0
-                ? ` and put ${releasedDriverIds.size} driver${releasedDriverIds.size === 1 ? '' : 's'} back Online`
-                : ''
-            }.`
-          : 'No active rides remain in the system.'
-      );
-    } catch (err) {
-      setConfirmCancelAllActiveRides(false);
-      setAdminActionMsg(formatDeleteErrorMessage(err, 'active rides'));
-      console.error('Admin cancel all active rides failed:', err);
-    } finally {
-      setCancellingAllActiveRides(false);
-    }
-  }, [cancellingAllActiveRides, drivers]);
 
   const handleDismissLocationRequest = useCallback(
     async (req: LocationRequestRecord) => {
@@ -4130,41 +3975,6 @@ export function AdminView({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    {totalActiveRidesCount > 0 && (
-                      confirmCancelAllActiveRides ? (
-                        <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-300 rounded-xl px-2.5 py-1">
-                          <button
-                            type="button"
-                            disabled={cancellingAllActiveRides}
-                            onClick={() => void handleAdminCancelAllActiveRides()}
-                            className="px-2.5 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                          >
-                            <Ban className="w-3.5 h-3.5" />
-                            <span>
-                              {cancellingAllActiveRides
-                                ? 'Cancelling All...'
-                                : `Confirm Cancel All (${totalActiveRidesCount})`}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmCancelAllActiveRides(false)}
-                            className="px-2 py-1 text-[11px] font-bold text-slate-600 hover:text-slate-900 cursor-pointer"
-                          >
-                            No
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmCancelAllActiveRides(true)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-extrabold whitespace-nowrap cursor-pointer shadow-xs"
-                        >
-                          <Ban className="w-3.5 h-3.5" />
-                          <span>Cancel All Active Rides ({totalActiveRidesCount})</span>
-                        </button>
-                      )
-                    )}
                     {(selectedVerifiedRide || adminVerifiedLocation) && (
                       <button
                         type="button"
@@ -4185,7 +3995,6 @@ export function AdminView({
                   <div className="flex flex-wrap gap-2">
                     {activeCarRequestsForMap.map((ride) => {
                       const isSelected = selectedVerifiedRide?.id === ride.id;
-                      const isCancelling = cancellingRideId === ride.id;
                       const liveDriver = ride.driverId
                         ? onlineDriversPublic.find((d) => d.uid === ride.driverId)
                         : undefined;
@@ -4271,24 +4080,6 @@ export function AdminView({
                                   ? `Driver: ${ride.driverName}`
                                   : 'Matching nearest online driver...'}
                             </div>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isCancelling}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              void handleAdminCancelRide(ride);
-                            }}
-                            title="Admin: Cancel this ride & release driver"
-                            className={`px-2.5 flex items-center gap-1 text-[11px] font-extrabold border-l transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap ${
-                              isSelected
-                                ? 'border-white/20 bg-red-600 hover:bg-red-700 text-white'
-                                : 'border-slate-200 bg-red-50 hover:bg-red-600 text-red-700 hover:text-white'
-                            }`}
-                          >
-                            <X className="w-3.5 h-3.5" />
-                            <span>{isCancelling ? '...' : 'Cancel'}</span>
                           </button>
                         </div>
                       );
@@ -6417,40 +6208,6 @@ export function AdminView({
                     ))}
                   </div>
 
-                  {activeRidesCount > 0 && (
-                    confirmCancelAllActiveRides ? (
-                      <div className="inline-flex items-center gap-1.5 bg-amber-50 border border-amber-300 rounded-xl px-2.5 py-1">
-                        <button
-                          type="button"
-                          disabled={cancellingAllActiveRides}
-                          onClick={() => void handleAdminCancelAllActiveRides()}
-                          className="px-2.5 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded-lg text-xs font-extrabold inline-flex items-center gap-1 whitespace-nowrap"
-                        >
-                          <Ban className="w-3.5 h-3.5" />
-                          {cancellingAllActiveRides
-                            ? 'Cancelling All...'
-                            : `Confirm Cancel All (${activeRidesCount})`}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmCancelAllActiveRides(false)}
-                          className="px-2 py-1 text-xs font-bold text-slate-600 hover:text-slate-900"
-                        >
-                          No
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmCancelAllActiveRides(true)}
-                        className="px-3 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
-                      >
-                        <Ban className="w-3.5 h-3.5" />
-                        Cancel All Active ({activeRidesCount})
-                      </button>
-                    )
-                  )}
-
                   {cancelledRidesCount > 0 && (
                     confirmDeleteAllCancelled ? (
                       <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1">
@@ -7108,23 +6865,6 @@ export function AdminView({
                                 <Pencil className="w-3 h-3" />
                                 {isSelectedForEdit ? 'Editing' : 'Edit & Map'}
                               </button>
-
-                              {r.status !== 'completed' && r.status !== 'cancelled' && (
-                                <button
-                                  type="button"
-                                  disabled={cancellingRideId === r.id}
-                                  onClick={(e) => {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    void handleAdminCancelRide(r);
-                                  }}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-600 hover:bg-red-600 text-white rounded text-[11px] font-extrabold whitespace-nowrap shadow-xs transition-colors disabled:opacity-60"
-                                  title="Cancel active ride and release driver"
-                                >
-                                  <Ban className="w-3 h-3" />
-                                  {cancellingRideId === r.id ? 'Cancelling...' : 'Cancel Ride'}
-                                </button>
-                              )}
 
                               {confirmDeleteRideId === r.id ? (
                                 <div className="inline-flex items-center gap-1">
