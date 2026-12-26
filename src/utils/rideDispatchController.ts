@@ -76,10 +76,11 @@ export function buildAcceptDispatchTransition(params: {
 }): DispatchTransitionResult {
   const safeDriverName = (params.driverName || 'Your Driver').trim() || 'Your Driver';
   const safePickup = (params.pickupName || 'Pickup Location').trim() || 'Pickup Location';
-  const etaPart =
+  const safeMins =
     typeof params.etaMins === 'number' && Number.isFinite(params.etaMins) && params.etaMins > 0
-      ? ` (~${Math.round(params.etaMins)} min${Math.round(params.etaMins) === 1 ? '' : 's'})`
-      : '';
+      ? Math.max(1, Math.round(params.etaMins))
+      : 1;
+  const minsLabel = safeMins === 1 ? '1 minute' : `${safeMins} minutes`;
 
   return {
     dispatchState: 'En Route to Pickup',
@@ -87,8 +88,8 @@ export function buildAcceptDispatchTransition(params: {
     navigationEnabled: true,
     navigationTarget: 'pickup',
     passengerNotification: {
-      title: `En Route to Pickup · ${safeDriverName}`,
-      body: `${safeDriverName} accepted your ride and is En Route to Pickup at ${safePickup}${etaPart}. Live pickup navigation enabled.`,
+      title: `Congratulations! ${safeDriverName} is coming now`,
+      body: `Congratulations! Your driver ${safeDriverName} is coming now. Please wait about ${minsLabel} to be picked up at ${safePickup}.`,
       driverName: safeDriverName,
     },
   };

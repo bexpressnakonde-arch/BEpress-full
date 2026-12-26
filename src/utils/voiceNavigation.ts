@@ -472,15 +472,16 @@ export function speakNavigationStart(
 }
 
 export function speakApproachingDriver(
-  vehicleLabel: string,
+  _vehicleLabel: string,
   driverName: string,
   etaMins: number,
   enabled = true
 ): void {
-  const minsText = etaMins <= 1 ? '1 minute' : `${etaMins} minutes`;
+  const safeMins = Math.max(1, Math.round(Number.isFinite(etaMins) ? etaMins : 1));
+  const minsText = safeMins === 1 ? '1 minute' : `${safeMins} minutes`;
   const namePart = driverName.trim() ? `, ${driverName.trim()},` : '';
   speakNavigationText(
-    `Your ${vehicleLabel}${namePart} is approaching you now. About ${minsText} remaining for pickup.`,
+    `Congratulations! Your driver${namePart} is coming now. Please wait about ${minsText} for pickup.`,
     { enabled, chime: 'start', force: true }
   );
 }
@@ -631,17 +632,25 @@ export function stopDriverRideRingtone(): void {
 
 /**
  * Announced immediately to the driver upon tapping ACCEPT:
- * confirms acceptance, connects driver to passenger, and launches pickup navigation.
+ * confirms pickup ride is on, indicates minutes away, and launches direct pickup navigation.
  */
 export function speakDriverRideAccepted(
   passengerName: string,
   pickupName: string,
-  enabled = true
+  enabled = true,
+  etaMins?: number
 ): void {
   const passenger = passengerName.trim() || 'your passenger';
   const pickup = pickupName.trim() || 'the pickup point';
+  const safeMins =
+    typeof etaMins === 'number' && Number.isFinite(etaMins) && etaMins > 0
+      ? Math.max(1, Math.round(etaMins))
+      : null;
+  const minsCue = safeMins
+    ? ` About ${safeMins === 1 ? '1 minute' : `${safeMins} minutes`} away.`
+    : '';
   speakNavigationText(
-    `Ride accepted! Connecting you to ${passenger}. Navigation started to pickup at ${pickup}.`,
+    `Your pickup ride is on. Start moving to go and pick up ${passenger} at ${pickup}.${minsCue}`,
     { enabled, chime: 'start', force: true }
   );
 }

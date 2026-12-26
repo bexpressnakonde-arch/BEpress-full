@@ -135,6 +135,7 @@ export function DriverView({
   const [tripActionBusy, setTripActionBusy] = useState(false);
   const activeTripIdRef = useRef<string | null>(null);
   const activeOfferNotificationRef = useRef<Notification | null>(null);
+  const driverMapSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Signup / Vehicle state
   const [vehicleType, setVehicleType] = useState<VehicleType>(() =>
@@ -1776,19 +1777,43 @@ export function DriverView({
       });
       await batch.commit();
 
-      // Immediately transition state to En Route to Pickup & enable live pickup navigation!
+      // Immediately transition state to En Route to Pickup, compute live minutes away, speak driver cue & jump into direct pickup navigation!
+      const driverPosNow =
+        liveDriverCoords && isValidGeoCoord(liveDriverCoords)
+          ? liveDriverCoords
+          : { lat: driver.lat, lng: driver.lng };
+      const distToPickupKm = haversineKm(driverPosNow, {
+        lat: acceptedOffer.pickupLat,
+        lng: acceptedOffer.pickupLng,
+      });
+      const vSpeedFactor =
+        driver.vehicleType === 'motorcycle'
+          ? 2.6
+          : driver.vehicleType === 'truck'
+            ? 4.4
+            : 3.4;
+      const pickupEtaMins = Math.max(1, Math.round(distToPickupKm * vSpeedFactor));
       const acceptTransition = buildAcceptDispatchTransition({
         driverName: safeDriverName,
         pickupName: acceptedOffer.pickupName,
+        etaMins: pickupEtaMins,
       });
       setIncomingOffer(null);
       setActiveTab('dispatch');
       setVoiceNavActive(acceptTransition.navigationEnabled);
       setNavStartSignal((prev) => prev + 1);
       setGpsNotice(
-        `Confirmed · ${acceptTransition.dispatchState} (${acceptedOffer.customerName} at ${acceptedOffer.pickupName}). Pickup navigation enabled.`
+        `Your pickup ride is on! Start moving to ${acceptedOffer.customerName} at ${acceptedOffer.pickupName} (~${pickupEtaMins} ${pickupEtaMins === 1 ? 'min' : 'mins'} away).`
       );
-      speakDriverRideAccepted(acceptedOffer.customerName, acceptedOffer.pickupName, true);
+      speakDriverRideAccepted(
+        acceptedOffer.customerName,
+        acceptedOffer.pickupName,
+        true,
+        pickupEtaMins
+      );
+      window.setTimeout(() => {
+        driverMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 260);
       return 'Confirmed';
     } catch (err) {
       const msg = err instanceof Error ? err.message.toLowerCase() : '';
@@ -2835,6 +2860,17 @@ export function DriverView({
       ? { lat: activeTrip.dropoffLat, lng: activeTrip.dropoffLng }
       : livePassengerCoords;
 
+  const driverPickupEtaMins: number | null = (() => {
+    if (!pickupTargetRide || !livePassengerCoords || isTripStarted) return null;
+    if (routeMetrics && Number.isFinite(routeMetrics.durationMins) && routeMetrics.durationMins > 0) {
+      return Math.max(1, Math.round(routeMetrics.durationMins));
+    }
+    const distKm = haversineKm(currentDriverCoords, livePassengerCoords);
+    const speedFactor =
+      driver.vehicleType === 'motorcycle' ? 2.6 : driver.vehicleType === 'truck' ? 4.4 : 3.4;
+    return Math.max(1, Math.round(distKm * speedFactor));
+  })();
+
   // Dynamic Proximity Alert System for Driver's Map (Immediate <= 60m | Approaching 61-250m | Distant > 250m)
   const driverPassengerProximity = (() => {
     if (!pickupTargetRide || !livePassengerCoords || isTripStarted) return null;
@@ -3163,14 +3199,12 @@ export function DriverView({
                           )}
                           <span>
                             {isTripStarted
-                              ? 'Picked Up · Live Green Navigation to Destination'
+                              ? `En Route to Destination · ~${routeMetrics?.durationMins ?? activeTrip.durationMins} mins to drop-off`
                               : driverPassengerProximity?.status === 'immediate'
-                                ? `Passenger Immediately Nearby · ${driverPassengerProximity.distanceMeters}m away`
+                                ? `Your Pickup Ride Is On · Passenger Immediately Nearby (${driverPassengerProximity.distanceMeters}m · ~1 min)`
                                 : driverPassengerProximity?.status === 'approaching'
-                                  ? `Passenger Close By · ${driverPassengerProximity.distanceMeters}m away`
-                                  : activeTrip.status === 'arriving'
-                                    ? `Arrival Proximity Alert · Passenger at a distance (${((driverPassengerProximity?.distanceMeters ?? 0) / 1000).toFixed(2)} km)`
-                                    : `Blue Route to Passenger · ${((driverPassengerProximity?.distanceMeters ?? 0) / 1000).toFixed(2)} km away`}
+                                  ? `Your Pickup Ride Is On · Passenger Close By (${driverPassengerProximity.distanceMeters}m · ~${driverPickupEtaMins ?? 1} min)`
+                                  : `Your Pickup Ride Is On · Start Moving (~${driverPickupEtaMins ?? 2} ${(driverPickupEtaMins ?? 2) === 1 ? 'min' : 'mins'} · ${((driverPassengerProximity?.distanceMeters ?? 0) / 1000).toFixed(2)} km away)`}
                           </span>
                         </div>
                         <div
@@ -3233,19 +3267,19 @@ export function DriverView({
                     </a>
                   </div>
 
-                  {/* Blue (Pickup) -> Green (Start Navigation) B-Express Voice Navigation Directions Card */}
+                  {/* Blue (Pickup) -> Green (Destination) Automatic B-Express Voice Navigation Card */}
                   {activeTrip.status !== 'completed' && (
                     <NavigationDirectionsCard
                       isTripStarted={Boolean(isTripStarted)}
                       title={
                         isTripStarted
-                          ? 'Green Navigation Active · Heading to Destination'
-                          : 'Pick Up Ride · Live Directions to Passenger'
+                          ? 'En Route to Destination · Live Green Navigation'
+                          : 'Your Pickup Ride Is On · Direct Pickup Navigation'
                       }
                       subtitle={
                         isTripStarted
-                          ? `${activeTrip.dropoffName} · ${routeMetrics?.distanceKm ?? activeTrip.distanceKm} km`
-                          : `Exact Pickup: ${activeTrip.pickupName}`
+                          ? `${activeTrip.dropoffName} · ${routeMetrics?.distanceKm ?? activeTrip.distanceKm} km · ~${routeMetrics?.durationMins ?? activeTrip.durationMins} mins`
+                          : `~${driverPickupEtaMins ?? 2} ${(driverPickupEtaMins ?? 2) === 1 ? 'min' : 'mins'} away · ${activeTrip.pickupName}`
                       }
                       destinationName={isTripStarted ? activeTrip.dropoffName : activeTrip.pickupName}
                       destinationCoords={
@@ -3256,6 +3290,9 @@ export function DriverView({
                       userLocation={liveDriverCoords ?? { lat: driver.lat, lng: driver.lng }}
                       steps={routeMetrics?.steps ?? []}
                       routeSource={routeMetrics?.source}
+                      autoStartActive={true}
+                      suppressAutoStartSpeech={true}
+                      disableAutoArrivalEnd={!isTripStarted}
                       allowAutoVoice={true}
                       autoStartSignal={navStartSignal}
                       autoEndSignal={navEndSignal}
@@ -3274,41 +3311,27 @@ export function DriverView({
                   <div className="text-xs space-y-1 bg-slate-50 border border-blue-100 rounded-xl p-2.5">
                     <div>
                       <span className="font-bold text-blue-700">Passenger Pickup (Live):</span> {activeTrip.pickupName}
+                      {driverPickupEtaMins && !isTripStarted ? (
+                        <span className="ml-1.5 font-mono font-extrabold text-blue-900">
+                          (~{driverPickupEtaMins} {driverPickupEtaMins === 1 ? 'min' : 'mins'} away)
+                        </span>
+                      ) : null}
                     </div>
                     <div>
                       <span className="font-bold text-emerald-700">Destination (Green):</span> {activeTrip.dropoffName}
                     </div>
                   </div>
 
-                  {activeTrip.status === 'accepted' && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        disabled={tripActionBusy}
-                        onClick={() => void handleAdvanceTrip('arriving')}
-                        className="min-h-[46px] bg-blue-700 hover:bg-blue-800 text-white font-extrabold text-xs sm:text-sm rounded-xl transition-colors disabled:opacity-60"
-                      >
-                        ARRIVED AT PASSENGER
-                      </button>
-                      <button
-                        type="button"
-                        disabled={tripActionBusy}
-                        onClick={() => void handleAdvanceTrip('in_progress')}
-                        className="min-h-[46px] bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm rounded-xl transition-colors disabled:opacity-60 shadow-xs"
-                      >
-                        CONFIRM PICKUP · EN ROUTE TO DESTINATION
-                      </button>
-                    </div>
-                  )}
-
-                  {activeTrip.status === 'arriving' && (
+                  {(activeTrip.status === 'accepted' || activeTrip.status === 'arriving') && (
                     <button
                       type="button"
                       disabled={tripActionBusy}
                       onClick={() => void handleAdvanceTrip('in_progress')}
                       className="w-full min-h-[48px] bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm rounded-xl transition-colors disabled:opacity-60 shadow-xs"
                     >
-                      CONFIRM PICKUP · EN ROUTE TO DESTINATION
+                      {tripActionBusy
+                        ? 'STARTING DESTINATION NAVIGATION...'
+                        : 'CONFIRM PICKUP · START NAVIGATION TO DESTINATION'}
                     </button>
                   )}
 
@@ -3786,16 +3809,16 @@ export function DriverView({
       )}
 
       {/* Larger B-Express 3D Navigation Map Positioned BELOW Driver Controls */}
-      <div className="bg-white border border-blue-200 rounded-3xl overflow-hidden shadow-sm">
+      <div ref={driverMapSectionRef} className="bg-white border border-blue-200 rounded-3xl overflow-hidden shadow-sm">
         <div className="px-4 sm:px-5 py-3 border-b border-blue-100 flex items-center justify-between">
           <span className="text-xs font-extrabold text-blue-950">
             B-Express 3D Live Navigation & Stand Map
           </span>
           <span className="text-[11px] font-semibold text-blue-700">
             {isTripStarted
-              ? 'Active Trip · Green Directions'
+              ? `En Route to Destination · ~${routeMetrics?.durationMins ?? activeTrip?.durationMins ?? 2} mins`
               : activeTrip
-                ? 'Heading to Pickup · Blue Directions'
+                ? `Direct Pickup Navigation · ~${driverPickupEtaMins ?? 2} ${(driverPickupEtaMins ?? 2) === 1 ? 'min' : 'mins'} away`
                 : 'Tap map to set stand'}
           </span>
         </div>
@@ -3900,15 +3923,18 @@ export function DriverView({
                 isTripStarted={Boolean(isTripStarted)}
                 title={
                   isTripStarted
-                    ? 'Green Navigation · Heading to Destination'
-                    : 'Pick Up Ride · Follow Passenger Live'
+                    ? 'En Route to Destination · Green Navigation'
+                    : 'Your Pickup Ride Is On · Direct Pickup'
                 }
-                subtitle={`${routeMetrics.distanceKm} km · ~${routeMetrics.durationMins} mins`}
+                subtitle={`${routeMetrics.distanceKm} km · ~${isTripStarted ? routeMetrics.durationMins : driverPickupEtaMins ?? routeMetrics.durationMins} mins`}
                 destinationName={isTripStarted ? activeTrip.dropoffName : activeTrip.pickupName}
                 destinationCoords={navDest}
                 userLocation={liveDriverCoords ?? { lat: driver.lat, lng: driver.lng }}
                 steps={routeMetrics.steps}
                 routeSource={routeMetrics.source}
+                autoStartActive={true}
+                allowAutoVoice={false}
+                disableAutoArrivalEnd={!isTripStarted}
                 autoStartSignal={navStartSignal}
                 autoEndSignal={navEndSignal}
                 onNavigationStateChange={setVoiceNavActive}

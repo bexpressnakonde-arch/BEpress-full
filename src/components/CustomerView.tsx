@@ -696,11 +696,15 @@ export function CustomerView({
                 const aTs =
                   typeof (a.createdAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
                     ? (a.createdAt as { toMillis: () => number }).toMillis()
-                    : a.offerExpiresAt || 0;
+                    : a.createdAt === null
+                      ? Date.now() + 60_000
+                      : a.offerExpiresAt || 0;
                 const bTs =
                   typeof (b.createdAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
                     ? (b.createdAt as { toMillis: () => number }).toMillis()
-                    : b.offerExpiresAt || 0;
+                    : b.createdAt === null
+                      ? Date.now() + 60_000
+                      : b.offerExpiresAt || 0;
                 return bTs - aTs;
               });
 
@@ -1262,11 +1266,17 @@ export function CustomerView({
       const now = Date.now();
       const tried = new Set(currentOfferedIds);
       let candidates = rankEligibleDriversRef.current(pickupPoint, reqType, tried, user.uid, 5);
+      if (candidates.length === 0 && reqType !== 'any') {
+        candidates = rankEligibleDriversRef.current(pickupPoint, 'any', tried, user.uid, 5);
+      }
       let nextOfferedIds = currentOfferedIds;
 
       // If all 1–5 nearest approved online drivers were tried without response, start a fresh round across the latest top 5
       if (candidates.length === 0 && allowCycleReset && currentOfferedIds.length > 0) {
         candidates = rankEligibleDriversRef.current(pickupPoint, reqType, new Set(), user.uid, 5);
+        if (candidates.length === 0 && reqType !== 'any') {
+          candidates = rankEligibleDriversRef.current(pickupPoint, 'any', new Set(), user.uid, 5);
+        }
         nextOfferedIds = [];
       }
 
@@ -1617,6 +1627,18 @@ export function CustomerView({
       nearestDriver = eligible[0]?.driver ?? null;
     }
 
+    // If no driver of the specific requested vehicle type is online right now,
+    // immediately reach out to the nearest approved online driver of any available vehicle type
+    if (!nearestDriver) {
+      const anyEligible = rankEligibleDrivers(
+        { lat: pickup.lat, lng: pickup.lng },
+        'any',
+        new Set(),
+        user.uid
+      );
+      nearestDriver = anyEligible[0]?.driver ?? null;
+    }
+
     const matchedVehicleType: VehicleType =
       nearestDriver?.vehicleType ||
       (effectiveChoice === 'truck'
@@ -1659,8 +1681,8 @@ export function CustomerView({
     const safeDistanceKm = Math.max(0, Math.min(500, Number(estimatedMetrics.distanceKm) || 0));
     const safeDurationMins = Math.max(0, Math.min(720, Math.round(Number(estimatedMetrics.durationMins) || 0)));
     const safePriceZmw = Math.max(0, Math.min(10000, Math.round(Number(promoAdjusted.finalPriceZmw) || 0)));
-    const safePromoDiscountZmw = Math.max(0, Math.min(5000, Math.round(Number(promoAdjusted.discountZmw) || 0)));
-    const safePromoCommissionZmw = Math.max(0, Math.min(1000, Math.round(Number(activePromo?.commissionPerRideZmw || 0))));
+    const safePromoDiscountZmw = Math.max(0, Math.min(2000, Math.round(Number(promoAdjusted.discountZmw) || 0)));
+    const safePromoCommissionZmw = Math.max(0, Math.min(500, Math.round(Number(activePromo?.commissionPerRideZmw || 0))));
     const safePeakSurchargeZmw = Math.max(0, Math.min(2000, Math.round(Number(matchedFare.peakSurchargeZmw || 0))));
     const safePickupName = (pickup.name || 'Live GPS Pickup').trim().slice(0, 160) || 'Live GPS Pickup';
     const safeDropoffName = (dropoff.name || 'Destination').trim().slice(0, 160) || 'Destination';
@@ -2392,22 +2414,33 @@ export function CustomerView({
                     </div>
                   </div>
 
-                  {/* En Route to Pickup Passenger Notification (Blue) -> En Route to Destination Banner (Green) */}
+                  {/* Congratulations! Your Driver Is Coming Now + Calculated Wait Minutes (Blue) -> En Route to Destination (Green) */}
                   {!isTripStarted ? (
-                    <div className="bg-blue-700 text-white rounded-xl px-3.5 py-3 flex items-center gap-2.5 shadow-xs">
-                      <Navigation className="w-5 h-5 shrink-0 fill-white" />
-                      <div className="text-xs leading-snug">
-                        <div className="font-extrabold">
-                          {activeRide.status === 'arriving'
-                            ? `En Route to Pickup · ${activeRide.driverName} has arrived at your pickup!`
-                            : `En Route to Pickup · ${activeRide.driverName} is on the way`}
+                    (() => {
+                      const liveWaitMins = Math.max(
+                        1,
+                        Math.round(routeMetrics?.durationMins ?? assignedDriverLive?.etaMins ?? 2)
+                      );
+                      const liveWaitDist = routeMetrics?.distanceKm ?? assignedDriverLive?.distKm;
+                      return (
+                        <div className="bg-blue-700 text-white rounded-xl px-3.5 py-3 flex items-center gap-2.5 shadow-xs">
+                          <Navigation className="w-5 h-5 shrink-0 fill-white" />
+                          <div className="text-xs leading-snug">
+                            <div className="font-extrabold">
+                              Congratulations! Your driver {activeRide.driverName} is coming now
+                            </div>
+                            <div className="text-blue-100 mt-0.5">
+                              Please wait about{' '}
+                              <span className="font-extrabold text-amber-200">
+                                {liveWaitMins} {liveWaitMins === 1 ? 'minute' : 'minutes'}
+                              </span>
+                              {typeof liveWaitDist === 'number' ? ` (${liveWaitDist} km away)` : ''} to be
+                              picked up at {activeRide.pickupName}.
+                            </div>
+                          </div>
                         </div>
-                        <div className="text-blue-100">
-                          {rideAcceptedNotice ||
-                            `${activeRide.driverName} accepted your ride and is En Route to Pickup. Live pickup navigation is enabled.`}
-                        </div>
-                      </div>
-                    </div>
+                      );
+                    })()
                   ) : (
                     <div className="bg-emerald-600 text-white rounded-xl px-3.5 py-2.5 flex items-center gap-2.5 shadow-xs">
                       <Navigation className="w-5 h-5 shrink-0 fill-white" />
@@ -2510,13 +2543,13 @@ export function CustomerView({
                     isTripStarted={Boolean(isTripStarted)}
                     title={
                       isTripStarted
-                        ? 'B-Express Live Navigation · Picked Up & On Route'
-                        : 'B-Express Live Directions · Coming to Pickup'
+                        ? 'En Route to Destination · Live Green Navigation'
+                        : 'En Route to Pickup · Driver Coming Now'
                     }
                     subtitle={
                       isTripStarted
                         ? `${routeMetrics?.distanceKm ?? activeRide.distanceKm} km · ~${routeMetrics?.durationMins ?? activeRide.durationMins} mins`
-                        : `${activeRide.driverName} coming to ${activeRide.pickupName}`
+                        : `Wait ~${Math.max(1, Math.round(routeMetrics?.durationMins ?? assignedDriverLive?.etaMins ?? 2))} min · ${activeRide.driverName} heading to ${activeRide.pickupName}`
                     }
                     originLabel={
                       isTripStarted
@@ -2527,15 +2560,18 @@ export function CustomerView({
                     destinationCoords={
                       isTripStarted
                         ? { lat: activeRide.dropoffLat, lng: activeRide.dropoffLng }
-                        : { lat: activeRide.pickupLat, lng: activeRide.pickupLng }
+                        : liveActivePickupCoords ?? { lat: activeRide.pickupLat, lng: activeRide.pickupLng }
                     }
                     userLocation={
-                      isTripStarted && assignedDriverLive
+                      assignedDriverLive
                         ? { lat: assignedDriverLive.lat, lng: assignedDriverLive.lng }
                         : userLocation
                     }
                     steps={routeMetrics?.steps ?? []}
                     routeSource={routeMetrics?.source}
+                    autoStartActive={true}
+                    suppressAutoStartSpeech={true}
+                    disableAutoArrivalEnd={!isTripStarted}
                     autoStartSignal={customerNavStartSignal}
                     autoEndSignal={customerNavEndSignal}
                     allowAutoVoice={true}

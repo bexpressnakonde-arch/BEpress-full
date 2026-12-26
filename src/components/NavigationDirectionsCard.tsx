@@ -39,6 +39,9 @@ interface NavigationDirectionsCardProps {
   routeSource?: 'google_routes' | 'direct_estimate';
   autoStartSignal?: number;
   autoEndSignal?: number;
+  autoStartActive?: boolean;
+  suppressAutoStartSpeech?: boolean;
+  disableAutoArrivalEnd?: boolean;
   allowAutoVoice?: boolean;
   onArrived?: (destinationName: string) => void;
   onConfirmArrival?: () => void;
@@ -86,6 +89,9 @@ export function NavigationDirectionsCard({
   routeSource,
   autoStartSignal = 0,
   autoEndSignal = 0,
+  autoStartActive = false,
+  suppressAutoStartSpeech = false,
+  disableAutoArrivalEnd = false,
   allowAutoVoice = true,
   onArrived,
   onConfirmArrival,
@@ -95,7 +101,7 @@ export function NavigationDirectionsCard({
   className = '',
 }: NavigationDirectionsCardProps) {
   const [expanded, setExpanded] = useState(false);
-  const [navActive, setNavActive] = useState(false);
+  const [navActive, setNavActive] = useState(Boolean(autoStartActive));
   const [navEnded, setNavEnded] = useState(false);
   const [arrivedAtDest, setArrivedAtDest] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
@@ -103,7 +109,7 @@ export function NavigationDirectionsCard({
   const [liveDistanceToTurnMeters, setLiveDistanceToTurnMeters] = useState<number | null>(null);
 
   const announcedTurnKeysRef = useRef<Set<string>>(new Set());
-  const lastStartSignalRef = useRef(autoStartSignal);
+  const lastStartSignalRef = useRef(0);
   const lastEndSignalRef = useRef(autoEndSignal);
   const voiceSupported = useMemo(() => isVoiceSupported(), []);
 
@@ -169,17 +175,40 @@ export function NavigationDirectionsCard({
     [resolvedDestName, voiceEnabled, onNavigationStateChange, onArrived]
   );
 
-  // Auto-trigger voice start when parent signals trip start (e.g., motorbike/driver picks up customer)
+  // Auto-activate navigation immediately whenever autoStartActive is true or parent increments autoStartSignal
   useEffect(() => {
-    if (!allowAutoVoice) {
-      lastStartSignalRef.current = autoStartSignal;
-      return;
+    if (autoStartActive && !navActive && !navEnded) {
+      setNavActive(true);
+      onNavigationStateChange?.(true);
     }
-    if (autoStartSignal > lastStartSignalRef.current && steps.length > 0) {
+  }, [autoStartActive, navActive, navEnded, onNavigationStateChange]);
+
+  useEffect(() => {
+    if (autoStartSignal > lastStartSignalRef.current) {
       lastStartSignalRef.current = autoStartSignal;
-      handleStartNavigation();
+      announcedTurnKeysRef.current.clear();
+      setActiveStepIdx(0);
+      setNavEnded(false);
+      setArrivedAtDest(false);
+      setNavActive(true);
+      onNavigationStateChange?.(true);
+      if (allowAutoVoice && !suppressAutoStartSpeech && steps.length > 0) {
+        const firstStep = steps[0];
+        if (firstStep) {
+          announcedTurnKeysRef.current.add('step-0-start');
+        }
+        speakNavigationStart(resolvedDestName, firstStep, voiceEnabled);
+      }
     }
-  }, [autoStartSignal, allowAutoVoice, steps.length, handleStartNavigation]);
+  }, [
+    autoStartSignal,
+    allowAutoVoice,
+    suppressAutoStartSpeech,
+    steps,
+    resolvedDestName,
+    voiceEnabled,
+    onNavigationStateChange,
+  ]);
 
   // Auto-trigger arrival congratulations voice note when parent signals trip completion
   useEffect(() => {
@@ -198,18 +227,20 @@ export function NavigationDirectionsCard({
     if (!navActive || !userLocation || steps.length === 0) return;
 
     // 1. Check arrival at destination (within 45 meters -> automatic Congratulations voice note + message)
-    const finalStep = steps[steps.length - 1];
-    const destTarget: LatLngLiteral | null =
-      destinationCoords ??
-      (typeof finalStep?.endLat === 'number' && typeof finalStep?.endLng === 'number'
-        ? { lat: finalStep.endLat, lng: finalStep.endLng }
-        : null);
+    if (!disableAutoArrivalEnd) {
+      const finalStep = steps[steps.length - 1];
+      const destTarget: LatLngLiteral | null =
+        destinationCoords ??
+        (typeof finalStep?.endLat === 'number' && typeof finalStep?.endLng === 'number'
+          ? { lat: finalStep.endLat, lng: finalStep.endLng }
+          : null);
 
-    if (destTarget) {
-      const distToDestMeters = haversineKm(userLocation, destTarget) * 1000;
-      if (distToDestMeters <= 45) {
-        handleEndNavigation(true);
-        return;
+      if (destTarget) {
+        const distToDestMeters = haversineKm(userLocation, destTarget) * 1000;
+        if (distToDestMeters <= 45) {
+          handleEndNavigation(true);
+          return;
+        }
       }
     }
 
@@ -249,6 +280,7 @@ export function NavigationDirectionsCard({
     steps,
     activeStepIdx,
     destinationCoords,
+    disableAutoArrivalEnd,
     voiceEnabled,
     handleEndNavigation,
   ]);
