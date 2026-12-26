@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import nodemailer from 'nodemailer';
 import { GoogleGenAI } from '@google/genai';
+import { evaluateDriverDispatchResponse } from './src/utils/rideDispatchController';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1688,6 +1689,29 @@ Return strictly valid JSON matching the schema.`;
     req.on('close', () => {
       clearInterval(keepaliveTimer);
       sseSubscribers.delete(res);
+    });
+  });
+
+  // Automated ride dispatch response evaluator endpoint
+  // Strictly enforces: "accept" -> "Confirmed", "deny" -> "Reassigning", any other input -> "Reassigning"
+  app.post('/api/dispatch/respond', async (req: Request, res: Response) => {
+    const verified = await verifyFirebaseBearerToken(req.headers.authorization);
+    if (!verified) {
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return;
+    }
+
+    const rawInput =
+      req.body && typeof req.body === 'object'
+        ? (req.body as { input?: unknown; response?: unknown }).input ??
+          (req.body as { input?: unknown; response?: unknown }).response
+        : undefined;
+    const decision = evaluateDriverDispatchResponse(rawInput);
+
+    res.json({
+      ok: true,
+      output: decision,
+      decision,
     });
   });
 

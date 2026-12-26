@@ -101,6 +101,10 @@ import {
   stopVoiceNavigation,
   unlockVoiceNavigationAudio,
 } from '../utils/voiceNavigation';
+import {
+  evaluateDriverDispatchResponse,
+  type DispatchDecision,
+} from '../utils/rideDispatchController';
 
 interface DriverViewProps {
   user: User | null;
@@ -441,14 +445,15 @@ export function DriverView({
   }, [user, driver, subActive, activeTrip, dismissIncomingOfferAlerts]);
 
   // Enforce the 1-minute (60s) countdown on the driver's device:
-  // If the driver has not picked up/accepted by 0s, immediately stop ringing & hand off to the next nearest driver.
+  // Any non-'accept' event (including timeout) strictly evaluates to 'Reassigning' and hands off to the next nearest driver.
   useEffect(() => {
     if (!incomingOffer) return;
     if (incomingOffer.offerExpiresAt > 0 && nowMs >= incomingOffer.offerExpiresAt) {
       const expiredOffer = incomingOffer;
+      const decision: DispatchDecision = evaluateDriverDispatchResponse('timeout');
       dismissIncomingOfferAlerts();
       setIncomingOffer(null);
-      setGpsNotice('1-minute ride offer timed out · Searching next nearest approved driver.');
+      setGpsNotice(`${decision} · 1-minute countdown expired, switching to next nearest approved driver.`);
       updateDoc(doc(db, 'rides', expiredOffer.id), {
         status: 'searching',
         currentOfferDriverId: '',
@@ -1691,7 +1696,32 @@ export function DriverView({
     }
   };
 
-  const handleAcceptOffer = async () => {
+  const handleDriverOfferResponse = async (rawResponse: unknown): Promise<DispatchDecision> => {
+    const decision = evaluateDriverDispatchResponse(rawResponse);
+
+    if (decision !== 'Confirmed') {
+      if (!incomingOffer) return 'Reassigning';
+      dismissIncomingOfferAlerts();
+      const declinedOffer = incomingOffer;
+      setIncomingOffer(null);
+      setGpsNotice('Reassigning · Looking for the next nearest approved driver.');
+      try {
+        await updateDoc(doc(db, 'rides', declinedOffer.id), {
+          status: 'searching',
+          currentOfferDriverId: '',
+          offeredDriverIds: declinedOffer.offeredDriverIds || [],
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        // Gracefully ignore if customer already cancelled or offer expired
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (!msg.includes('permission') && !msg.includes('not-found')) {
+          console.warn('Reassign offer failed:', err);
+        }
+      }
+      return 'Reassigning';
+    }
+
     if (
       !user ||
       !driver ||
@@ -1703,7 +1733,7 @@ export function DriverView({
       driver.isBusy ||
       acceptingOfferBusy
     ) {
-      return;
+      return 'Reassigning';
     }
     unlockVoiceNavigationAudio();
     dismissIncomingOfferAlerts();
@@ -1743,48 +1773,37 @@ export function DriverView({
       });
       await batch.commit();
 
-      // Immediately announce acceptance, connect driver to passenger, and kick off live pickup navigation!
+      // Immediately announce Confirmed acceptance, connect driver to passenger, and kick off live pickup navigation!
       setIncomingOffer(null);
       setActiveTab('dispatch');
       setVoiceNavActive(true);
       setNavStartSignal((prev) => prev + 1);
-      setGpsNotice(`Ride accepted! Navigating live to ${acceptedOffer.customerName} at ${acceptedOffer.pickupName}.`);
+      setGpsNotice(`Confirmed · Navigating live to ${acceptedOffer.customerName} at ${acceptedOffer.pickupName}.`);
       speakDriverRideAccepted(acceptedOffer.customerName, acceptedOffer.pickupName, true);
+      return 'Confirmed';
     } catch (err) {
       const msg = err instanceof Error ? err.message.toLowerCase() : '';
       if (msg.includes('permission') || msg.includes('not-found')) {
         // Offer was cancelled by customer or already switched after 1-minute timeout — handle gracefully
         dismissIncomingOfferAlerts();
         setIncomingOffer(null);
-        setGpsNotice('This ride request was cancelled by the passenger or switched to another driver.');
+        setGpsNotice('Reassigning · This ride request was cancelled or switched to another driver.');
       } else {
         console.error('Accept offer failed:', err);
-        setGpsNotice('Could not accept ride right now. Please check your connection and try again.');
+        setGpsNotice('Reassigning · Could not confirm ride right now. Please try again.');
       }
+      return 'Reassigning';
     } finally {
       setAcceptingOfferBusy(false);
     }
   };
 
+  const handleAcceptOffer = async () => {
+    await handleDriverOfferResponse('accept');
+  };
+
   const handleRejectOffer = async () => {
-    if (!incomingOffer) return;
-    dismissIncomingOfferAlerts();
-    const declinedOffer = incomingOffer;
-    setIncomingOffer(null);
-    try {
-      await updateDoc(doc(db, 'rides', declinedOffer.id), {
-        status: 'searching',
-        currentOfferDriverId: '',
-        offeredDriverIds: declinedOffer.offeredDriverIds || [],
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      // Gracefully ignore if customer already cancelled or offer expired
-      const msg = err instanceof Error ? err.message.toLowerCase() : '';
-      if (!msg.includes('permission') && !msg.includes('not-found')) {
-        console.warn('Reject offer failed:', err);
-      }
-    }
+    await handleDriverOfferResponse('deny');
   };
 
   const handleAdvanceTrip = async (nextStatus: 'arriving' | 'in_progress' | 'completed') => {
