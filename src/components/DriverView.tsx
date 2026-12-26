@@ -102,7 +102,10 @@ import {
   unlockVoiceNavigationAudio,
 } from '../utils/voiceNavigation';
 import {
+  buildAcceptDispatchTransition,
+  buildPickupConfirmedTransition,
   evaluateDriverDispatchResponse,
+  getDispatchRideState,
   type DispatchDecision,
 } from '../utils/rideDispatchController';
 
@@ -1773,12 +1776,18 @@ export function DriverView({
       });
       await batch.commit();
 
-      // Immediately announce Confirmed acceptance, connect driver to passenger, and kick off live pickup navigation!
+      // Immediately transition state to En Route to Pickup & enable live pickup navigation!
+      const acceptTransition = buildAcceptDispatchTransition({
+        driverName: safeDriverName,
+        pickupName: acceptedOffer.pickupName,
+      });
       setIncomingOffer(null);
       setActiveTab('dispatch');
-      setVoiceNavActive(true);
+      setVoiceNavActive(acceptTransition.navigationEnabled);
       setNavStartSignal((prev) => prev + 1);
-      setGpsNotice(`Confirmed · Navigating live to ${acceptedOffer.customerName} at ${acceptedOffer.pickupName}.`);
+      setGpsNotice(
+        `Confirmed · ${acceptTransition.dispatchState} (${acceptedOffer.customerName} at ${acceptedOffer.pickupName}). Pickup navigation enabled.`
+      );
       speakDriverRideAccepted(acceptedOffer.customerName, acceptedOffer.pickupName, true);
       return 'Confirmed';
     } catch (err) {
@@ -1913,10 +1922,14 @@ export function DriverView({
               : driver?.vehicleType === 'motorcycle'
                 ? 'motorbike'
                 : 'taxi car';
-          setVoiceNavActive(true);
+          const pickupTransition = buildPickupConfirmedTransition({
+            driverName: driver?.name || user.displayName || 'Your Driver',
+            dropoffName: activeTrip.dropoffName,
+          });
+          setVoiceNavActive(pickupTransition.navigationEnabled);
           setNavStartSignal((prev) => prev + 1);
           setGpsNotice(
-            `Passenger picked up! Live Green Navigation started to ${activeTrip.dropoffName}.`
+            `${pickupTransition.dispatchState} · Navigation enabled to ${activeTrip.dropoffName}.`
           );
           speakPickupStarted(vehicleLabel, activeTrip.dropoffName, routeMetrics?.steps?.[0], true);
         }
@@ -3102,9 +3115,9 @@ export function DriverView({
                         isTripStarted ? 'bg-emerald-600' : 'bg-blue-700'
                       }`}
                     >
-                      {activeTrip.status === 'accepted' && 'Pick Up Ride · Follow Passenger Live'}
-                      {activeTrip.status === 'arriving' && 'At Passenger Pickup · Ready to Start'}
-                      {activeTrip.status === 'in_progress' && 'Navigation Started (Green) · En Route'}
+                      {activeTrip.status === 'accepted' && `${getDispatchRideState(activeTrip.status)} · Pickup Navigation`}
+                      {activeTrip.status === 'arriving' && `${getDispatchRideState(activeTrip.status)} · At Pickup`}
+                      {activeTrip.status === 'in_progress' && `${getDispatchRideState(activeTrip.status)} · Green Navigation`}
                       {activeTrip.status === 'completed' && 'Trip Ended · Confirm Payment'}
                     </span>
                     <div className="text-right shrink-0">
@@ -3283,7 +3296,7 @@ export function DriverView({
                         onClick={() => void handleAdvanceTrip('in_progress')}
                         className="min-h-[46px] bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm rounded-xl transition-colors disabled:opacity-60 shadow-xs"
                       >
-                        PICKED UP · START NAVIGATION
+                        CONFIRM PICKUP · EN ROUTE TO DESTINATION
                       </button>
                     </div>
                   )}
@@ -3295,7 +3308,7 @@ export function DriverView({
                       onClick={() => void handleAdvanceTrip('in_progress')}
                       className="w-full min-h-[48px] bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm rounded-xl transition-colors disabled:opacity-60 shadow-xs"
                     >
-                      PICKED UP PASSENGER · START NAVIGATION (GREEN)
+                      CONFIRM PICKUP · EN ROUTE TO DESTINATION
                     </button>
                   )}
 

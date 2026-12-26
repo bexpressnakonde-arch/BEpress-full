@@ -99,6 +99,12 @@ import {
   stopVoiceNavigation,
   unlockVoiceNavigationAudio,
 } from '../utils/voiceNavigation';
+import {
+  buildAcceptDispatchTransition,
+  buildPickupConfirmedTransition,
+  getDispatchRideState,
+  triggerPassengerBrowserNotification,
+} from '../utils/rideDispatchController';
 
 interface CustomerViewProps {
   user: User | null;
@@ -747,7 +753,7 @@ export function CustomerView({
           ? 'motorbike'
           : 'taxi car';
 
-    // 0. Driver accepted -> show clear "Ride Accepted · Driver Coming Soon" notice & auto-initiate pickup navigation map!
+    // 0. Driver clicked accept -> transition to "En Route to Pickup", trigger passenger notification with driver's name, and enable pickup navigation!
     if (
       (currentStatus === 'accepted' || currentStatus === 'arriving') &&
       prevStatus !== 'accepted' &&
@@ -770,26 +776,43 @@ export function CustomerView({
             : 3.4;
       const etaMins = Math.max(1, Math.round(distKm * speedFactor));
       const driverLabel = activeRide.driverName || 'Your driver';
-      setRideAcceptedNotice(
-        `Your ride has been accepted! ${driverLabel} (${activeRide.driverPlate || vehicleLabel}) is coming soon (~${etaMins} min${etaMins === 1 ? '' : 's'}). Live pickup navigation started.`
-      );
-      setVoiceNavActive(true);
+      const acceptTransition = buildAcceptDispatchTransition({
+        driverName: driverLabel,
+        pickupName: activeRide.pickupName,
+        etaMins,
+      });
+      setRideAcceptedNotice(acceptTransition.passengerNotification.body);
+      setVoiceNavActive(acceptTransition.navigationEnabled);
       setCustomerNavStartSignal((prev) => prev + 1);
       if (prevStatus !== null) {
+        triggerPassengerBrowserNotification(
+          acceptTransition.passengerNotification,
+          `bexpress-accepted-${activeRide.id}`,
+          activeRide.driverPhoto || undefined
+        );
         speakApproachingDriver(vehicleLabel, driverLabel, etaMins, true);
       }
     }
 
-    // 1. Motorbike / Car / Truck has picked up the customer -> switch to Live GREEN Destination Navigation & speak!
+    // 1. Driver confirmed pickup -> transition to "En Route to Destination" & enable drop-off navigation!
     if (
       currentStatus === 'in_progress' &&
       prevStatus !== 'in_progress'
     ) {
-      setRideAcceptedNotice(null);
-      setVoiceNavActive(true);
+      const pickupTransition = buildPickupConfirmedTransition({
+        driverName: activeRide.driverName || 'Your driver',
+        dropoffName: activeRide.dropoffName,
+      });
+      setRideAcceptedNotice(pickupTransition.passengerNotification.body);
+      setVoiceNavActive(pickupTransition.navigationEnabled);
       setArrivalCongratulation(null);
       setCustomerNavStartSignal((prev) => prev + 1);
       if (prevStatus !== null) {
+        triggerPassengerBrowserNotification(
+          pickupTransition.passengerNotification,
+          `bexpress-destination-${activeRide.id}`,
+          activeRide.driverPhoto || undefined
+        );
         speakPickupStarted(vehicleLabel, activeRide.dropoffName, routeMetrics?.steps?.[0], true);
       }
     }
@@ -2348,17 +2371,11 @@ export function CustomerView({
                       }`}
                     >
                       {activeRide.status === 'accepted' &&
-                        `Ride Accepted · ${formatVehicleTypeLabel(activeRide.driverVehicleType)} Coming Soon`}
+                        `${getDispatchRideState(activeRide.status)} · ${activeRide.driverName}`}
                       {activeRide.status === 'arriving' &&
-                        `${formatVehicleTypeLabel(activeRide.driverVehicleType)} Reached Pickup`}
+                        `${getDispatchRideState(activeRide.status)} · ${activeRide.driverName} Arrived`}
                       {activeRide.status === 'in_progress' &&
-                        `${
-                          activeRide.driverVehicleType === 'truck'
-                            ? 'Ride Truck Loaded & En Route'
-                            : activeRide.driverVehicleType === 'motorcycle'
-                              ? 'Motorbike Picked You Up'
-                              : 'Ride Started'
-                        } · Live Navigation`}
+                        `${getDispatchRideState(activeRide.status)} · Live Navigation`}
                     </span>
                     <div className="text-right">
                       <span className="text-lg font-extrabold font-mono tabular-nums text-blue-950">
@@ -2375,19 +2392,19 @@ export function CustomerView({
                     </div>
                   </div>
 
-                  {/* Driver Accepted & Coming Soon Banner (Blue) -> Live Destination Navigation Banner (Green) */}
+                  {/* En Route to Pickup Passenger Notification (Blue) -> En Route to Destination Banner (Green) */}
                   {!isTripStarted ? (
                     <div className="bg-blue-700 text-white rounded-xl px-3.5 py-3 flex items-center gap-2.5 shadow-xs">
                       <Navigation className="w-5 h-5 shrink-0 fill-white" />
                       <div className="text-xs leading-snug">
                         <div className="font-extrabold">
                           {activeRide.status === 'arriving'
-                            ? `${activeRide.driverName} has arrived at your pickup!`
-                            : `Ride Accepted! ${activeRide.driverName} is coming soon`}
+                            ? `En Route to Pickup · ${activeRide.driverName} has arrived at your pickup!`
+                            : `En Route to Pickup · ${activeRide.driverName} is on the way`}
                         </div>
                         <div className="text-blue-100">
                           {rideAcceptedNotice ||
-                            `Live pickup navigation is active, tracking both your GPS and ${activeRide.driverName}'s live vehicle location.`}
+                            `${activeRide.driverName} accepted your ride and is En Route to Pickup. Live pickup navigation is enabled.`}
                         </div>
                       </div>
                     </div>
@@ -2396,14 +2413,10 @@ export function CustomerView({
                       <Navigation className="w-5 h-5 shrink-0 fill-white" />
                       <div className="text-xs leading-snug">
                         <div className="font-extrabold">
-                          {activeRide.driverVehicleType === 'truck'
-                            ? 'Ride Truck Loaded · Live B-Express 3D Cargo Navigation Active'
-                            : activeRide.driverVehicleType === 'motorcycle'
-                              ? 'Motorbike Picked You Up · Live B-Express 3D Navigation Active'
-                              : 'Taxi Car Picked You Up · Live B-Express 3D Navigation Active'}
+                          En Route to Destination · Pickup Confirmed
                         </div>
                         <div className="text-emerald-100">
-                          Heading from {activeRide.pickupName} to {activeRide.dropoffName}
+                          Navigation enabled from {activeRide.pickupName} to {activeRide.dropoffName}
                         </div>
                       </div>
                     </div>
