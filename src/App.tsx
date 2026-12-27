@@ -104,6 +104,22 @@ function AppContent() {
   const [congratsDismissedLocal, setCongratsDismissedLocal] = useState(false);
   const [adminFocusSection, setAdminFocusSection] = useState<AdminTaskKey | undefined>(undefined);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+  const [pendingDriverOfferRideId, setPendingDriverOfferRideId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const id = new URLSearchParams(window.location.search).get('rideId')?.trim() || '';
+      return id || null;
+    } catch {
+      return null;
+    }
+  });
+  const [backgroundDriverOffer, setBackgroundDriverOffer] = useState<{
+    id: string;
+    customerName: string;
+    pickupName: string;
+    dropoffName: string;
+    priceZmw: number;
+  } | null>(null);
 
   useEffect(() => {
     const onQuotaExceeded = () => setGmpQuotaExceeded(true);
@@ -126,6 +142,55 @@ function AppContent() {
     }
     notifyParentWindow({ type: 'navigate', page: nextPage });
   }, []);
+
+  // If app was opened with ?rideId=<id> deep-link (e.g., from a ride alert), route directly to DriverView
+  useEffect(() => {
+    if (pendingDriverOfferRideId && page !== 'driver') {
+      navigateToPage('driver');
+    }
+  }, [pendingDriverOfferRideId, page, navigateToPage]);
+
+  // Lightweight listener for incoming driver offers when user is browsing another tab (Home/Customer/Promos)
+  // Shows a single non-looping top banner that opens the exact ride document directly in DriverView
+  useEffect(() => {
+    if (!user || page === 'driver') {
+      setBackgroundDriverOffer(null);
+      return;
+    }
+    const q = query(
+      collection(db, 'rides'),
+      where('status', '==', 'offered'),
+      where('currentOfferDriverId', '==', user.uid),
+      limit(1)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        if (snap.empty) {
+          setBackgroundDriverOffer(null);
+          return;
+        }
+        const d = snap.docs[0];
+        const data = d.data() as {
+          customerName?: string;
+          pickupName?: string;
+          dropoffName?: string;
+          priceZmw?: number;
+        };
+        setBackgroundDriverOffer({
+          id: d.id,
+          customerName: data.customerName || 'Passenger',
+          pickupName: data.pickupName || 'Pickup',
+          dropoffName: data.dropoffName || 'Destination',
+          priceZmw: Number(data.priceZmw) || 0,
+        });
+      },
+      () => {
+        setBackgroundDriverOffer(null);
+      }
+    );
+    return unsub;
+  }, [user, page]);
 
   useEffect(() => {
     notifyParentWindow({ type: 'ready', page });
@@ -673,6 +738,32 @@ function AppContent() {
         </header>
       )}
 
+      {/* One-Click Driver Incoming Offer Banner when viewing another tab */}
+      {backgroundDriverOffer && page !== 'driver' && (
+        <div className="bg-emerald-700 text-white px-3.5 py-2.5 flex items-center justify-between gap-2.5 shadow-md shrink-0 z-40">
+          <div className="min-w-0 text-xs leading-snug">
+            <div className="font-extrabold truncate">
+              Incoming Ride Request · {backgroundDriverOffer.customerName} (K{backgroundDriverOffer.priceZmw})
+            </div>
+            <div className="text-emerald-100 truncate">
+              {backgroundDriverOffer.pickupName} → {backgroundDriverOffer.dropoffName}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const targetId = backgroundDriverOffer.id;
+              setBackgroundDriverOffer(null);
+              setPendingDriverOfferRideId(targetId);
+              navigateToPage('driver');
+            }}
+            className="min-h-[38px] px-3.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-xs whitespace-nowrap shrink-0 shadow-xs transition-colors touch-manipulation"
+          >
+            Open &amp; Accept
+          </button>
+        </div>
+      )}
+
       {/* Active Page Viewport */}
       <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
         {page === 'intro' ? (
@@ -715,6 +806,8 @@ function AppContent() {
             user={user}
             pricing={pricing}
             appConfig={appConfig}
+            initialOfferRideId={pendingDriverOfferRideId}
+            onOfferRideConsumed={() => setPendingDriverOfferRideId(null)}
             onRequireAuth={() => setShowAuthModal(true)}
             onSubscriptionRequested={handleOptimisticSubCreated}
             onReturnHome={() => navigateToPage('driver')}
@@ -743,7 +836,7 @@ function AppContent() {
       </div>
 
       <OfflineIndicator />
-      {page !== 'intro' && <AndroidInstallBanner />}
+      {(page === 'home' || page === 'promos') && <AndroidInstallBanner />}
 
       {/* Congratulations Pop-up when an Assistant Admin is Approved by Main Admin */}
       {showAssistantCongratsModal && helperAdminProfile && (

@@ -36,6 +36,7 @@ import {
   computeCameraFit,
   computeScaleBar,
   latLngToWorldPoint,
+  metersPerPixelAtLat,
   panCameraByPixels,
   projectLatLngToPixel,
   unprojectPixelToLatLng,
@@ -58,7 +59,11 @@ import {
   requestDeviceOrientationAccess,
 } from '../utils/deviceOrientationTracker';
 import { ImperativeMarkerRegistry } from '../utils/imperativeMapMarker';
-import { computeEmbeddedRoadRoute } from '../utils/embeddedRoadRouter';
+import {
+  computeEmbeddedRoadRoute,
+  isWithinCustomMapBounds,
+  snapPointToEmbeddedRoad,
+} from '../utils/embeddedRoadRouter';
 import {
   IndependentNakondeCanvas,
   type IndependentMapTheme,
@@ -353,6 +358,8 @@ export function NakondeMap({
   const [mapTheme, setMapTheme] = useState<IndependentMapTheme>('replica');
   const [isFollowingUser, setIsFollowingUser] = useState<boolean>(followPhoneGps);
   const [isDragging, setIsDragging] = useState(false);
+  const [highlightedRoadId, setHighlightedRoadId] = useState<string | null>(null);
+  const highlightRoadTimerRef = useRef<number | null>(null);
   const [pickOnMapMode, setPickOnMapMode] = useState(false);
   const [pickingBusy, setPickingBusy] = useState(false);
   const [selectedDriverId, setSelectedDriverId] = useState<string | null>(null);
@@ -798,18 +805,40 @@ export function NakondeMap({
       ? pickup.name
       : dropoff?.name || 'destination';
 
-  // Signature of active embedded roads (including Admin-added/edited roads and excluding deleted wrong roads)
+  // Full-geometry hash of active embedded roads (including every Admin-added/edited vertex and excluding deleted wrong roads)
   const embeddedRoadsSignature = useMemo(() => {
-    return cartography.roads
-      .map((r) => `${r.id}:${r.points.length}:${r.points[0]?.[0]?.toFixed(4) ?? 0}`)
-      .join('|');
+    let h = 2166136261;
+    for (const r of cartography.roads) {
+      const token = `${r.id}|${r.kind}|${r.name || ''}|${r.points.length}`;
+      for (let i = 0; i < token.length; i += 1) {
+        h ^= token.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      for (const [lat, lng] of r.points) {
+        const pt = `${lat.toFixed(5)},${lng.toFixed(5)};`;
+        for (let i = 0; i < pt.length; i += 1) {
+          h ^= pt.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+      }
+    }
+    return `${cartography.roads.length}:${(h >>> 0).toString(36)}`;
   }, [cartography.roads]);
+
+  const bothInCustomMapBounds = useMemo(() => {
+    if (!activeRouteStart || !activeRouteEnd) return false;
+    return (
+      isWithinCustomMapBounds(activeRouteStart, cartography.roads) &&
+      isWithinCustomMapBounds(activeRouteEnd, cartography.roads)
+    );
+  }, [activeRouteStart, activeRouteEnd, cartography.roads]);
 
   const embeddedRoadRoute = useMemo(() => {
     if (!activeRouteStart || !activeRouteEnd) return null;
     return computeEmbeddedRoadRoute(activeRouteStart, activeRouteEnd, cartography.roads, {
       vehicleType: assignedDriver?.vehicleType,
       destinationName: activeRouteDestinationLabel,
+      maxSnapMeters: bothInCustomMapBounds ? 4500 : 1200,
     });
   }, [
     activeRouteStart,
@@ -817,25 +846,38 @@ export function NakondeMap({
     cartography.roads,
     assignedDriver?.vehicleType,
     activeRouteDestinationLabel,
+    bothInCustomMapBounds,
   ]);
 
   const routePoints = useMemo(() => {
     if (!activeRouteStart || !activeRouteEnd) return [];
-    // When both endpoints snap cleanly onto the embedded + Admin-updated map roads,
-    // strictly trace the visible embedded roads on the map (zero off-road or deleted-road drift).
-    if (embeddedRoadRoute?.snappedToEmbeddedNetwork && embeddedRoadRoute.polylinePoints.length >= 2) {
-      return embeddedRoadRoute.polylinePoints;
+    // Strictly trace the visible custom map roads (`cartography.roads`) directly on the canvas
+    // whenever snapped to our custom network or inside custom map bounds (zero external API drift).
+    if (embeddedRoadRoute?.snappedToEmbeddedNetwork && embeddedRoadRoute.roadPolylinePoints.length >= 2) {
+      return embeddedRoadRoute.roadPolylinePoints;
+    }
+    if (bothInCustomMapBounds) {
+      return embeddedRoadRoute?.roadPolylinePoints ?? [activeRouteStart, activeRouteEnd];
     }
     if (googleRoutePolyline && googleRoutePolyline.length >= 2) {
       return googleRoutePolyline;
     }
     return embeddedRoadRoute?.polylinePoints ?? [activeRouteStart, activeRouteEnd];
-  }, [activeRouteStart, activeRouteEnd, embeddedRoadRoute, googleRoutePolyline]);
+  }, [activeRouteStart, activeRouteEnd, embeddedRoadRoute, bothInCustomMapBounds, googleRoutePolyline]);
+
+  const routeConnectors = useMemo(() => {
+    if (!embeddedRoadRoute?.snappedToEmbeddedNetwork) return null;
+    if (!embeddedRoadRoute.startConnector && !embeddedRoadRoute.endConnector) return null;
+    return {
+      start: embeddedRoadRoute.startConnector,
+      end: embeddedRoadRoute.endConnector,
+    };
+  }, [embeddedRoadRoute]);
 
   // Compute real road-following route & metrics:
-  // 1) Inside Nakonde's embedded & Admin-updated road network: routes directly over `cartography.roads`
-  //    so all routes follow real current streets & recently added roads/places and avoid deleted/wrong roads.
-  // 2) Outside Nakonde's embedded street grid: upgrades via server-side Google Routes API v2 (/api/google-route).
+  // 1) Inside our custom map bounds: ALWAYS route directly over `cartography.roads`
+  //    so directions and polylines align 100% with the custom map layer & update smoothly on live GPS movement.
+  // 2) Outside custom map bounds (long intercity trips): optionally upgrade via /api/google-route.
   const lastRouteKeyRef = useRef<string>('');
   const haltedGoogleRouteKeyRef = useRef<string>('');
   useEffect(() => {
@@ -846,7 +888,7 @@ export function NakondeMap({
       return;
     }
 
-    const key = `${activeRouteStart.lat.toFixed(4)},${activeRouteStart.lng.toFixed(4)}|${activeRouteEnd.lat.toFixed(4)},${activeRouteEnd.lng.toFixed(4)}|${assignedDriver?.vehicleType || 'car'}|${embeddedRoadsSignature.length}`;
+    const key = `${activeRouteStart.lat.toFixed(5)},${activeRouteStart.lng.toFixed(5)}|${activeRouteEnd.lat.toFixed(5)},${activeRouteEnd.lng.toFixed(5)}|${assignedDriver?.vehicleType || 'car'}|${embeddedRoadsSignature}`;
     if (key === lastRouteKeyRef.current) return;
     lastRouteKeyRef.current = key;
 
@@ -857,7 +899,8 @@ export function NakondeMap({
       steps: embeddedRoadRoute.steps,
     };
 
-    if (embeddedRoadRoute.snappedToEmbeddedNetwork) {
+    // Never override with external routing APIs while inside our custom map's coordinate bounds
+    if (embeddedRoadRoute.snappedToEmbeddedNetwork || bothInCustomMapBounds) {
       setGoogleRoutePolyline(null);
       setLatestRouteMetrics(embeddedMetrics);
       onRouteComputed?.(embeddedMetrics);
@@ -868,7 +911,7 @@ export function NakondeMap({
     setLatestRouteMetrics(embeddedMetrics);
     onRouteComputed?.(embeddedMetrics);
 
-    // Outside embedded Nakonde road network: fetch real road geometry via Google Routes API v2 proxy
+    // Outside custom map bounds: fetch intercity road geometry via Google Routes API v2 proxy
     if (haltedGoogleRouteKeyRef.current === key) return;
     const controller = new AbortController();
     const travelMode = assignedDriver?.vehicleType === 'motorcycle' ? 'TWO_WHEELER' : 'DRIVE';
@@ -932,6 +975,7 @@ export function NakondeMap({
     activeRouteStart,
     activeRouteEnd,
     embeddedRoadRoute,
+    bothInCustomMapBounds,
     embeddedRoadsSignature,
     assignedDriver?.vehicleType,
     onRouteComputed,
@@ -1270,41 +1314,83 @@ export function NakondeMap({
       }
     }
 
-    // In Pick Point mode (or if clicking on map directly to set location/stand)
-    if (onMapClickSelect && pickOnMapMode) {
+    // Direct interactive tap on map roads & places (works both directly on tap AND in Pick Point mode)
+    if (onMapClickSelect) {
       setPickingBusy(true);
       try {
+        // Snap onto an active embedded road if tapped within ~16 screen pixels (excludes deleted/wrong roads)
+        const mpp = metersPerPixelAtLat(clickedCoords.lat, cameraRef.current.zoom);
+        const roadSnapToleranceMeters = Math.max(28, Math.min(110, mpp * 16));
+        const roadSnap = snapPointToEmbeddedRoad(
+          clickedCoords,
+          cartography.roads,
+          roadSnapToleranceMeters
+        );
+
+        if (roadSnap) {
+          setHighlightedRoadId(roadSnap.roadId);
+          if (highlightRoadTimerRef.current) {
+            window.clearTimeout(highlightRoadTimerRef.current);
+          }
+          highlightRoadTimerRef.current = window.setTimeout(() => {
+            setHighlightedRoadId(null);
+          }, 2600);
+        }
+
+        const effectiveCoords = roadSnap ? roadSnap.point : clickedCoords;
+
         // Check resolved cartography places (includes all recently added Admin & custom places!) first
         let nearestPlace: NakondePlace | null = null;
         let nearestKm = Infinity;
         for (const pl of cartography.places) {
-          const dKm = haversineKm(clickedCoords, { lat: pl.lat, lng: pl.lng });
+          const dKm = haversineKm(effectiveCoords, { lat: pl.lat, lng: pl.lng });
           if (dKm < nearestKm) {
             nearestKm = dKm;
             nearestPlace = pl;
           }
         }
+
         if (nearestPlace && nearestKm <= 0.14) {
-          onMapClickSelect(clickedCoords, {
-            name: nearestPlace.name,
-            lat: clickedCoords.lat,
-            lng: clickedCoords.lng,
+          const label =
+            roadSnap &&
+            roadSnap.roadName &&
+            roadSnap.roadName !== 'Nakonde Road' &&
+            !nearestPlace.name.toLowerCase().includes(roadSnap.roadName.toLowerCase())
+              ? `${nearestPlace.name} (${roadSnap.roadName})`
+              : nearestPlace.name;
+          onMapClickSelect(effectiveCoords, {
+            name: label,
+            lat: effectiveCoords.lat,
+            lng: effectiveCoords.lng,
             category: nearestPlace.category,
           });
+        } else if (roadSnap) {
+          const label =
+            nearestPlace && nearestKm <= 1.2
+              ? `${roadSnap.roadName} · Near ${nearestPlace.name}`
+              : roadSnap.roadName;
+          onMapClickSelect(effectiveCoords, {
+            name: label,
+            lat: effectiveCoords.lat,
+            lng: effectiveCoords.lng,
+            category: 'Road',
+          });
         } else {
-          const rev = await reverseGeocodeCoords(clickedCoords.lat, clickedCoords.lng);
-          onMapClickSelect(clickedCoords, {
+          const rev = await reverseGeocodeCoords(effectiveCoords.lat, effectiveCoords.lng);
+          onMapClickSelect(effectiveCoords, {
             name:
               rev?.shortName ||
               (nearestPlace && nearestKm <= 2.5
                 ? `Near ${nearestPlace.name}`
-                : `${clickedCoords.lat.toFixed(5)}, ${clickedCoords.lng.toFixed(5)}`),
-            lat: clickedCoords.lat,
-            lng: clickedCoords.lng,
+                : `${effectiveCoords.lat.toFixed(5)}, ${effectiveCoords.lng.toFixed(5)}`),
+            lat: effectiveCoords.lat,
+            lng: effectiveCoords.lng,
             address: rev?.fullAddress,
           });
         }
-        setPickOnMapMode(false);
+        if (pickOnMapMode) {
+          setPickOnMapMode(false);
+        }
       } finally {
         setPickingBusy(false);
       }
@@ -1436,9 +1522,11 @@ export function NakondeMap({
         gpsAccuracyMeters={gpsAccuracyMeters}
         movementTrail={userMovementTrail}
         routePoints={routePoints}
+        routeConnectors={routeConnectors}
         isTripStarted={isTripStarted}
         embeddedAreaPreview={embeddedAreaPreview}
         overlayPreview={canvasOverlayPreview}
+        highlightedRoadId={highlightedRoadId}
       />
 
       {/* Layer 2: Exact Pixel-Locked Live Markers (0.00px drift on pan & zoom) */}

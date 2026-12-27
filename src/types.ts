@@ -300,6 +300,8 @@ export interface RideRecord {
   currentOfferDriverId: string;
   offerExpiresAt: number;
   offeredDriverIds: string[];
+  notificationSent?: boolean;
+  notifiedDriverIds?: string[];
   paymentMethod: 'pending' | 'cash' | 'momo';
   paidMarkedByDriver: boolean;
   rating: number;

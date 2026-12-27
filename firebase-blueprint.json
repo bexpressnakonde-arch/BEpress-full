@@ -219,6 +219,8 @@
         "currentOfferDriverId": { "type": "string", "maxLength": 128 },
         "offerExpiresAt": { "type": "number" },
         "offeredDriverIds": { "type": "array" },
+        "notificationSent": { "type": "boolean" },
+        "notifiedDriverIds": { "type": "array" },
         "paymentMethod": { "type": "string", "enum": ["pending", "cash", "momo"] },
         "paidMarkedByDriver": { "type": "boolean" },
         "rating": { "type": "number" },

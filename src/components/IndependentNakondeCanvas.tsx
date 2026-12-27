@@ -75,6 +75,10 @@ interface IndependentNakondeCanvasProps {
   gpsAccuracyMeters?: number | null;
   movementTrail?: LatLngLiteral[];
   routePoints?: LatLngLiteral[];
+  routeConnectors?: {
+    start?: [LatLngLiteral, LatLngLiteral] | null;
+    end?: [LatLngLiteral, LatLngLiteral] | null;
+  } | null;
   isTripStarted?: boolean;
   embeddedAreaPreview?: {
     lat: number;
@@ -91,6 +95,7 @@ interface IndependentNakondeCanvasProps {
     heightKm: number;
     opacity: number;
   } | null;
+  highlightedRoadId?: string | null;
 }
 
 interface LabelBox {
@@ -183,9 +188,11 @@ export function IndependentNakondeCanvas({
   gpsAccuracyMeters,
   movementTrail = [],
   routePoints = [],
+  routeConnectors = null,
   isTripStarted = false,
   embeddedAreaPreview = null,
   overlayPreview = null,
+  highlightedRoadId = null,
 }: IndependentNakondeCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayImgRef = useRef<{ src: string; img: HTMLImageElement | null }>({
@@ -911,6 +918,27 @@ export function IndependentNakondeCanvas({
           ctx.stroke();
         }
       }
+
+      // Highlight interactively tapped embedded road with a clean blue outline
+      if (highlightedRoadId) {
+        const tappedRoad = visibleRoads.find((r) => r.id === highlightedRoadId);
+        if (tappedRoad && tappedRoad.points.length >= 2) {
+          const pts = tappedRoad.points.map(([lat, lng]) => project(lat, lng));
+          const spec = roadSpecs(tappedRoad.kind);
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i += 1) {
+            ctx.lineTo(pts[i].x, pts[i].y);
+          }
+          ctx.strokeStyle = 'rgba(37, 99, 235, 0.32)';
+          ctx.lineWidth = spec.outer + 8;
+          ctx.stroke();
+
+          ctx.strokeStyle = '#2563eb';
+          ctx.lineWidth = Math.max(3, spec.inner + 1.5);
+          ctx.stroke();
+        }
+      }
       ctx.restore();
 
       // International Border Line
@@ -1206,7 +1234,34 @@ export function IndependentNakondeCanvas({
       ctx.restore();
     }
 
-    // Active Navigation Route Polyline (fed from Google Routes API v2 or local corridor fallback)
+    // Off-road dashed connectors from origin/destination pins to snapped custom map road
+    if (routeConnectors) {
+      const connectorColor = isTripStarted ? '#16a34a' : '#1a73e8';
+      const drawConnector = (pair?: [LatLngLiteral, LatLngLiteral] | null) => {
+        if (!pair) return;
+        const a = project(pair[0].lat, pair[0].lng);
+        const b = project(pair[1].lat, pair[1].lng);
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+        ctx.lineWidth = 5;
+        ctx.setLineDash([5, 6]);
+        ctx.stroke();
+        ctx.strokeStyle = connectorColor;
+        ctx.lineWidth = 2.6;
+        ctx.setLineDash([5, 6]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      };
+      drawConnector(routeConnectors.start);
+      drawConnector(routeConnectors.end);
+    }
+
+    // Active Navigation Route Polyline (locked onto custom map roads with directional chevrons)
     if (routePoints.length >= 2) {
       const rPts = routePoints.map((p) => project(p.lat, p.lng));
       const outerColor = isTripStarted ? '#14532d' : '#1e3a8a';
@@ -1220,17 +1275,48 @@ export function IndependentNakondeCanvas({
       for (let i = 1; i < rPts.length; i += 1) {
         ctx.lineTo(rPts[i].x, rPts[i].y);
       }
-      ctx.strokeStyle = 'rgba(255,255,255,0.92)';
-      ctx.lineWidth = 10;
+      ctx.strokeStyle = 'rgba(255,255,255,0.94)';
+      ctx.lineWidth = 10.5;
       ctx.stroke();
 
       ctx.strokeStyle = outerColor;
-      ctx.lineWidth = 7;
+      ctx.lineWidth = 7.4;
       ctx.stroke();
 
       ctx.strokeStyle = innerColor;
-      ctx.lineWidth = 4.6;
+      ctx.lineWidth = 4.8;
       ctx.stroke();
+
+      // Draw crisp directional chevrons along the custom road route pointing toward destination
+      const spacingPx = 58;
+      let distAccum = spacingPx * 0.55;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.9;
+      for (let i = 0; i < rPts.length - 1; i += 1) {
+        const p1 = rPts[i];
+        const p2 = rPts[i + 1];
+        const dx = p2.x - p1.x;
+        const dy = p2.y - p1.y;
+        const segLen = Math.hypot(dx, dy);
+        if (segLen < 1) continue;
+        const angle = Math.atan2(dy, dx);
+        let d = distAccum;
+        while (d < segLen) {
+          const cx = p1.x + (dx * d) / segLen;
+          const cy = p1.y + (dy * d) / segLen;
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(angle);
+          ctx.beginPath();
+          ctx.moveTo(-3.2, -2.8);
+          ctx.lineTo(2.4, 0);
+          ctx.lineTo(-3.2, 2.8);
+          ctx.stroke();
+          ctx.restore();
+          d += spacingPx;
+        }
+        distAccum = d - segLen;
+      }
       ctx.restore();
     }
 
@@ -1328,9 +1414,11 @@ export function IndependentNakondeCanvas({
     gpsAccuracyMeters,
     movementTrail,
     routePoints,
+    routeConnectors,
     isTripStarted,
     embeddedAreaPreview,
     overlayPreview,
+    highlightedRoadId,
   ]);
 
   return (

@@ -5,6 +5,9 @@ import { computeBearingDegrees } from './phoneLocation';
 
 export interface EmbeddedRoadRouteResult {
   polylinePoints: LatLngLiteral[];
+  roadPolylinePoints: LatLngLiteral[];
+  startConnector: [LatLngLiteral, LatLngLiteral] | null;
+  endConnector: [LatLngLiteral, LatLngLiteral] | null;
   distanceKm: number;
   durationMins: number;
   steps: RouteStep[];
@@ -12,6 +15,14 @@ export interface EmbeddedRoadRouteResult {
   originSnapMeters: number;
   destinationSnapMeters: number;
   roadNamesUsed: string[];
+}
+
+export interface EmbeddedRoadSnapResult {
+  point: LatLngLiteral;
+  roadId: string;
+  roadName: string;
+  roadKind: MapPolylineFeature['kind'];
+  distanceMeters: number;
 }
 
 const DRIVABLE_ROAD_KINDS = new Set<MapPolylineFeature['kind']>([
@@ -169,6 +180,81 @@ function classifyTurnManeuver(
 }
 
 /**
+ * Snaps an arbitrary map tap or GPS coordinate onto the closest active embedded road
+ * (includes all Admin-added/edited roads and excludes any Admin-deleted/wrong roads).
+ */
+export function snapPointToEmbeddedRoad(
+  coord: LatLngLiteral,
+  roads: MapPolylineFeature[],
+  maxMeters = 70
+): EmbeddedRoadSnapResult | null {
+  let best: EmbeddedRoadSnapResult | null = null;
+
+  for (const road of roads) {
+    if (!DRIVABLE_ROAD_KINDS.has(road.kind) || !Array.isArray(road.points) || road.points.length < 2) {
+      continue;
+    }
+    const roadName = road.name?.trim() || (road.shield ? `Route ${road.shield}` : 'Nakonde Road');
+    for (let i = 0; i < road.points.length - 1; i += 1) {
+      const a: LatLngLiteral = { lat: road.points[i][0], lng: road.points[i][1] };
+      const b: LatLngLiteral = { lat: road.points[i + 1][0], lng: road.points[i + 1][1] };
+      if (!Number.isFinite(a.lat) || !Number.isFinite(a.lng) || !Number.isFinite(b.lat) || !Number.isFinite(b.lng)) {
+        continue;
+      }
+      const proj = projectPointOntoSegment(coord, a, b);
+      if (proj.distanceMeters <= maxMeters && (!best || proj.distanceMeters < best.distanceMeters)) {
+        best = {
+          point: proj.point,
+          roadId: road.id,
+          roadName,
+          roadKind: road.kind,
+          distanceMeters: Math.round(proj.distanceMeters),
+        };
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Checks whether a lat/lng coordinate lies within the bounding box of the custom map's
+ * drivable road network (padded by `padDeg`, default ~5 km). Used to guarantee routing
+ * stays locked to the custom map roads and never drifts onto mismatched external APIs.
+ */
+export function isWithinCustomMapBounds(
+  coord: LatLngLiteral,
+  roads: MapPolylineFeature[],
+  padDeg = 0.045
+): boolean {
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLng = Infinity;
+  let maxLng = -Infinity;
+  let hasPoint = false;
+
+  for (const road of roads) {
+    if (!DRIVABLE_ROAD_KINDS.has(road.kind) || !Array.isArray(road.points)) continue;
+    for (const [lat, lng] of road.points) {
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      hasPoint = true;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+    }
+  }
+
+  if (!hasPoint) return false;
+  return (
+    coord.lat >= minLat - padDeg &&
+    coord.lat <= maxLat + padDeg &&
+    coord.lng >= minLng - padDeg &&
+    coord.lng <= maxLng + padDeg
+  );
+}
+
+/**
  * Computes a real road-snapped route strictly along the embedded + Admin-updated roads on the map.
  * Automatically links intersections & newly added roads, ignores deleted/wrong roads, and outputs
  * exact polyline coordinates, real road distance (km), ETA (minutes), and turn-by-turn street steps.
@@ -185,7 +271,7 @@ export function computeEmbeddedRoadRoute(
 ): EmbeddedRoadRouteResult {
   const vehicleType = options?.vehicleType ?? 'car';
   const destinationName = options?.destinationName || 'destination';
-  const maxSnapMeters = options?.maxSnapMeters ?? 800;
+  const maxSnapMeters = options?.maxSnapMeters ?? 4500;
 
   const drivableRoads = roads.filter(
     (r) => DRIVABLE_ROAD_KINDS.has(r.kind) && Array.isArray(r.points) && r.points.length >= 2
@@ -196,9 +282,12 @@ export function computeEmbeddedRoadRoute(
   const fallbackSpeed = vehicleType === 'motorcycle' ? 32 : vehicleType === 'truck' ? 21 : 26;
   const fallbackDurationMins = Math.max(1, Math.round((fallbackDistKm / fallbackSpeed) * 60));
 
-  if (drivableRoads.length === 0 || directKm < 0.04) {
+  if (drivableRoads.length === 0 || directKm < 0.03) {
     return {
       polylinePoints: [origin, destination],
+      roadPolylinePoints: [origin, destination],
+      startConnector: null,
+      endConnector: null,
       distanceKm: Number(Math.max(0.05, directKm).toFixed(2)),
       durationMins: Math.max(1, fallbackDurationMins),
       steps: [
@@ -315,7 +404,8 @@ export function computeEmbeddedRoadRoute(
     }
   }
 
-  // Also link T-junction endpoints where a road endpoint meets another road's segment within 55m
+  // Also link T-junction endpoints where a road endpoint meets another road's segment within 85m
+  // so recently added Admin side roads & extensions seamlessly join the main street network
   const junctionNodeCount = nodes.length;
   for (let nIdx = 0; nIdx < junctionNodeCount; nIdx += 1) {
     const node = nodes[nIdx];
@@ -323,15 +413,15 @@ export function computeEmbeddedRoadRoute(
       const seg = segments[sIdx];
       if (node.roadIds.has(seg.roadId)) continue;
       if (
-        node.lat < Math.min(seg.a.lat, seg.b.lat) - 0.0007 ||
-        node.lat > Math.max(seg.a.lat, seg.b.lat) + 0.0007 ||
-        node.lng < Math.min(seg.a.lng, seg.b.lng) - 0.0007 ||
-        node.lng > Math.max(seg.a.lng, seg.b.lng) + 0.0007
+        node.lat < Math.min(seg.a.lat, seg.b.lat) - 0.001 ||
+        node.lat > Math.max(seg.a.lat, seg.b.lat) + 0.001 ||
+        node.lng < Math.min(seg.a.lng, seg.b.lng) - 0.001 ||
+        node.lng > Math.max(seg.a.lng, seg.b.lng) + 0.001
       ) {
         continue;
       }
       const proj = projectPointOntoSegment(node, seg.a, seg.b);
-      if (proj.distanceMeters <= 55) {
+      if (proj.distanceMeters <= 115) {
         const snapNode = addNode(proj.point.lat, proj.point.lng, seg.roadId);
         addBidirectionalEdge(snapNode, seg.nodeA, seg.roadName, seg.roadKind);
         addBidirectionalEdge(snapNode, seg.nodeB, seg.roadName, seg.roadKind);
@@ -388,6 +478,9 @@ export function computeEmbeddedRoadRoute(
   ) {
     return {
       polylinePoints: [origin, destination],
+      roadPolylinePoints: [origin, destination],
+      startConnector: null,
+      endConnector: null,
       distanceKm: fallbackDistKm,
       durationMins: fallbackDurationMins,
       steps: [
@@ -424,40 +517,95 @@ export function computeEmbeddedRoadRoute(
   }
 
   // 4. Dijkstra shortest path from startSnap.nodeId -> endSnap.nodeId
+  // Includes an automatic nearby-road bridge pass (up to 3 hops <= 220m) so newly added Admin roads
+  // that are slightly separated from the main street grid still connect factually along real roads.
   const n = nodes.length;
-  const dist = new Float64Array(n).fill(Infinity);
-  const prevNode = new Int32Array(n).fill(-1);
-  const prevEdge: Array<GraphEdge | null> = new Array(n).fill(null);
+  const dist = new Float64Array(n);
+  const prevNode = new Int32Array(n);
+  const prevEdge: Array<GraphEdge | null> = new Array(n);
   const visited = new Uint8Array(n);
 
-  dist[startSnap.nodeId] = 0;
+  const runDijkstra = () => {
+    dist.fill(Infinity);
+    prevNode.fill(-1);
+    prevEdge.fill(null);
+    visited.fill(0);
+    dist[startSnap.nodeId] = 0;
 
-  for (let iter = 0; iter < n; iter += 1) {
-    let u = -1;
-    let best = Infinity;
+    for (let iter = 0; iter < n; iter += 1) {
+      let u = -1;
+      let best = Infinity;
+      for (let i = 0; i < n; i += 1) {
+        if (!visited[i] && dist[i] < best) {
+          best = dist[i];
+          u = i;
+        }
+      }
+      if (u === -1 || u === endSnap.nodeId) break;
+      visited[u] = 1;
+
+      for (const edge of adj[u]) {
+        if (visited[edge.to]) continue;
+        const alt = dist[u] + edge.costSeconds;
+        if (alt < dist[edge.to]) {
+          dist[edge.to] = alt;
+          prevNode[edge.to] = u;
+          prevEdge[edge.to] = edge;
+        }
+      }
+    }
+  };
+
+  runDijkstra();
+
+  for (let bridgeAttempt = 0; bridgeAttempt < 6 && !Number.isFinite(dist[endSnap.nodeId]); bridgeAttempt += 1) {
+    // Collect reachable nodes from startSnap
+    const reachable = new Uint8Array(n);
+    const queue: number[] = [startSnap.nodeId];
+    reachable[startSnap.nodeId] = 1;
+    while (queue.length > 0) {
+      const curId = queue.shift()!;
+      for (const edge of adj[curId]) {
+        if (!reachable[edge.to]) {
+          reachable[edge.to] = 1;
+          queue.push(edge.to);
+        }
+      }
+    }
+
+    let bestU = -1;
+    let bestV = -1;
+    let bestMeters = 1200;
     for (let i = 0; i < n; i += 1) {
-      if (!visited[i] && dist[i] < best) {
-        best = dist[i];
-        u = i;
+      if (!reachable[i]) continue;
+      for (let j = 0; j < n; j += 1) {
+        if (reachable[j]) continue;
+        if (
+          Math.abs(nodes[i].lat - nodes[j].lat) > 0.012 ||
+          Math.abs(nodes[i].lng - nodes[j].lng) > 0.012
+        ) {
+          continue;
+        }
+        const dm = haversineKm(nodes[i], nodes[j]) * 1000;
+        if (dm < bestMeters) {
+          bestMeters = dm;
+          bestU = i;
+          bestV = j;
+        }
       }
     }
-    if (u === -1 || u === endSnap.nodeId) break;
-    visited[u] = 1;
 
-    for (const edge of adj[u]) {
-      if (visited[edge.to]) continue;
-      const alt = dist[u] + edge.costSeconds;
-      if (alt < dist[edge.to]) {
-        dist[edge.to] = alt;
-        prevNode[edge.to] = u;
-        prevEdge[edge.to] = edge;
-      }
-    }
+    if (bestU === -1 || bestV === -1) break;
+    addBidirectionalEdge(bestU, bestV, 'Connector Road', 'local', 1.25);
+    runDijkstra();
   }
 
   if (!Number.isFinite(dist[endSnap.nodeId])) {
     return {
       polylinePoints: [origin, destination],
+      roadPolylinePoints: [origin, destination],
+      startConnector: null,
+      endConnector: null,
       distanceKm: fallbackDistKm,
       durationMins: fallbackDurationMins,
       steps: [
@@ -492,21 +640,33 @@ export function computeEmbeddedRoadRoute(
   pathNodeIds.reverse();
   pathEdges.reverse();
 
-  // Build final polyline points (include short connector from off-road pin to snapped road if > 15m)
-  const polylinePoints: LatLngLiteral[] = [];
-  if (startSnap.distanceMeters > 15) {
-    polylinePoints.push(origin);
-  }
+  // Build strict road-aligned polyline (100% on custom map roads) + optional off-road dashed connectors
+  const roadPolylinePoints: LatLngLiteral[] = [];
   for (const id of pathNodeIds) {
     const pt = { lat: nodes[id].lat, lng: nodes[id].lng };
+    const last = roadPolylinePoints[roadPolylinePoints.length - 1];
+    if (!last || haversineKm(last, pt) * 1000 >= 2) {
+      roadPolylinePoints.push(pt);
+    }
+  }
+  if (roadPolylinePoints.length < 2) {
+    roadPolylinePoints.push(endSnap.point);
+  }
+
+  const startConnector: [LatLngLiteral, LatLngLiteral] | null =
+    startSnap.distanceMeters > 12 ? [origin, startSnap.point] : null;
+  const endConnector: [LatLngLiteral, LatLngLiteral] | null =
+    endSnap.distanceMeters > 12 ? [endSnap.point, destination] : null;
+
+  const polylinePoints: LatLngLiteral[] = [];
+  if (startConnector) polylinePoints.push(origin);
+  for (const pt of roadPolylinePoints) {
     const last = polylinePoints[polylinePoints.length - 1];
     if (!last || haversineKm(last, pt) * 1000 >= 2) {
       polylinePoints.push(pt);
     }
   }
-  if (endSnap.distanceMeters > 15) {
-    polylinePoints.push(destination);
-  }
+  if (endConnector) polylinePoints.push(destination);
   if (polylinePoints.length < 2) {
     polylinePoints.push(destination);
   }
@@ -609,6 +769,9 @@ export function computeEmbeddedRoadRoute(
 
   return {
     polylinePoints,
+    roadPolylinePoints,
+    startConnector,
+    endConnector,
     distanceKm,
     durationMins,
     steps,

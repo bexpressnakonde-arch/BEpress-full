@@ -115,6 +115,8 @@ interface DriverViewProps {
   user: User | null;
   pricing: PricingSettings;
   appConfig: AppConfig;
+  initialOfferRideId?: string | null;
+  onOfferRideConsumed?: () => void;
   onRequireAuth: () => void;
   onSubscriptionRequested?: (sub: SubscriptionRecord) => void;
   onReturnHome?: () => void;
@@ -126,6 +128,8 @@ export function DriverView({
   user,
   pricing,
   appConfig,
+  initialOfferRideId = null,
+  onOfferRideConsumed,
   onRequireAuth,
   onSubscriptionRequested,
   onReturnHome,
@@ -139,6 +143,9 @@ export function DriverView({
   const activeTripIdRef = useRef<string | null>(null);
   const [trackedActiveTripId, setTrackedActiveTripId] = useState<string | null>(null);
   const trackedActiveTripIdRef = useRef<string | null>(null);
+  const [focusedOfferRideId, setFocusedOfferRideId] = useState<string | null>(null);
+  const incomingOfferIdRef = useRef<string | null>(null);
+  const alertedOfferKeysRef = useRef<Set<string>>(new Set());
   const offerLocalDeadlineRef = useRef<{ offerId: string; expiresAt: number } | null>(null);
   const activeOfferNotificationRef = useRef<Notification | null>(null);
   const driverMapSectionRef = useRef<HTMLDivElement | null>(null);
@@ -432,12 +439,90 @@ export function DriverView({
   const driverIsOnline = Boolean(driver?.isOnline);
   const activeTripId = activeTrip?.id ?? null;
 
+  // Load exact ride ID directly when opened from a notification or deep-link (?rideId=...)
+  useEffect(() => {
+    if (!initialOfferRideId) return;
+    setActiveTab('dispatch');
+    setFocusedOfferRideId(initialOfferRideId);
+    onOfferRideConsumed?.();
+  }, [initialOfferRideId, onOfferRideConsumed]);
+
+  // Direct authoritative listener on the opened/focused incoming ride document ID.
+  // Guarantees tapping a notification always loads the exact ride doc for Accept/Decline
+  // and immediately dismisses alerts the instant the passenger cancels or deletes the request.
+  useEffect(() => {
+    if (!user || !focusedOfferRideId) return;
+    const unsub = onSnapshot(
+      doc(db, 'rides', focusedOfferRideId),
+      (snap) => {
+        if (!snap.exists()) {
+          if (incomingOfferIdRef.current === focusedOfferRideId) {
+            dismissIncomingOfferAlerts();
+            incomingOfferIdRef.current = null;
+            offerLocalDeadlineRef.current = null;
+            setIncomingOffer(null);
+            setGpsNotice('Passenger cancelled the ride request.');
+          }
+          setFocusedOfferRideId(null);
+          return;
+        }
+        const ride: RideRecord = {
+          id: snap.id,
+          ...(snap.data() as Omit<RideRecord, 'id'>),
+        };
+        if (ride.status === 'offered' && ride.currentOfferDriverId === user.uid && !activeTripRef.current) {
+          if (incomingOfferIdRef.current !== ride.id) {
+            incomingOfferIdRef.current = ride.id;
+            setRingMuted(false);
+          }
+          if (offerLocalDeadlineRef.current?.offerId !== ride.id) {
+            const now = Date.now();
+            const raw = Number(ride.offerExpiresAt) || now + 60_000;
+            offerLocalDeadlineRef.current = {
+              offerId: ride.id,
+              expiresAt: Math.max(now + 15_000, Math.min(now + 65_000, raw)),
+            };
+          }
+          setActiveTab('dispatch');
+          setIncomingOffer(ride);
+        } else if (
+          ride.driverId === user.uid &&
+          ['accepted', 'arriving', 'in_progress'].includes(ride.status)
+        ) {
+          activeTripIdRef.current = ride.id;
+          trackedActiveTripIdRef.current = ride.id;
+          setTrackedActiveTripId(ride.id);
+          setActiveTrip(ride);
+          setIncomingOffer(null);
+          incomingOfferIdRef.current = null;
+          setFocusedOfferRideId(null);
+        } else {
+          if (incomingOfferIdRef.current === ride.id) {
+            dismissIncomingOfferAlerts();
+            incomingOfferIdRef.current = null;
+            offerLocalDeadlineRef.current = null;
+            setIncomingOffer(null);
+            if (ride.status === 'cancelled') {
+              setGpsNotice('Passenger cancelled the ride request.');
+            }
+          }
+          setFocusedOfferRideId(null);
+        }
+      },
+      () => {
+        setFocusedOfferRideId(null);
+      }
+    );
+    return unsub;
+  }, [user, focusedOfferRideId, dismissIncomingOfferAlerts]);
+
   // Listen for incoming ride offers ONLY for Admin-approved, subscribed, online drivers.
   // Uses primitive deps (never the whole driver object) so GPS fixes never tear down the listener.
   // Computes a clock-skew-safe local 60s deadline so device clock differences never silently drop offers.
   useEffect(() => {
     if (!user || !driverUid || driverStatus !== 'active' || !subActive || !driverIsOnline) {
       dismissIncomingOfferAlerts();
+      incomingOfferIdRef.current = null;
       offerLocalDeadlineRef.current = null;
       setIncomingOffer(null);
       return;
@@ -452,15 +537,20 @@ export function DriverView({
       q,
       (snap) => {
         if (snap.empty) {
+          const hadOffer = Boolean(incomingOfferIdRef.current);
           dismissIncomingOfferAlerts();
+          incomingOfferIdRef.current = null;
           offerLocalDeadlineRef.current = null;
           setIncomingOffer(null);
+          if (hadOffer && !activeTripRef.current) {
+            setGpsNotice('Ride request was cancelled or reassigned · Ready for the next ride.');
+          }
           return;
         }
         const d = snap.docs[0];
         const offer = { id: d.id, ...(d.data() as Omit<RideRecord, 'id'>) };
 
-        // Compute a clock-skew-safe local deadline on first receipt of this offer
+        // Compute a clock-skew-safe local deadline ONCE on first receipt of this offer
         let localDeadline =
           offerLocalDeadlineRef.current?.offerId === offer.id
             ? offerLocalDeadlineRef.current.expiresAt
@@ -474,6 +564,7 @@ export function DriverView({
 
         if (localDeadline <= Date.now()) {
           dismissIncomingOfferAlerts();
+          incomingOfferIdRef.current = null;
           setIncomingOffer(null);
           return;
         }
@@ -481,6 +572,7 @@ export function DriverView({
         // Only bounce if the driver is ACTUALLY on another active trip right now
         if (activeTripRef.current) {
           dismissIncomingOfferAlerts();
+          incomingOfferIdRef.current = null;
           offerLocalDeadlineRef.current = null;
           setIncomingOffer(null);
           updateDoc(doc(db, 'rides', offer.id), {
@@ -492,7 +584,13 @@ export function DriverView({
           return;
         }
 
-        setRingMuted(false);
+        // Only reset mute state when a BRAND-NEW ride offer arrives (never on GPS or field updates for the same ride!)
+        if (incomingOfferIdRef.current !== offer.id) {
+          incomingOfferIdRef.current = offer.id;
+          setRingMuted(false);
+          setActiveTab('dispatch');
+        }
+        setFocusedOfferRideId(offer.id);
         setIncomingOffer(offer);
       },
       (err) => {
@@ -517,8 +615,10 @@ export function DriverView({
       const expiredOffer = incomingOffer;
       const decision: DispatchDecision = evaluateDriverDispatchResponse('timeout');
       dismissIncomingOfferAlerts();
+      incomingOfferIdRef.current = null;
       offerLocalDeadlineRef.current = null;
       setIncomingOffer(null);
+      setFocusedOfferRideId(null);
       setGpsNotice(`${decision} · 1-minute countdown expired, switching to next nearest approved driver.`);
       updateDoc(doc(db, 'rides', expiredOffer.id), {
         status: 'searching',
@@ -529,11 +629,29 @@ export function DriverView({
     }
   }, [incomingOffer, nowMs, dismissIncomingOfferAlerts]);
 
-  // Ring the approved driver's phone & show notification banner whenever an active ride request arrives;
-  // immediately silence & dismiss the notification if cancelled, expired, or accepted.
+  // Immediately silence ringtone if driver taps Mute Ring (separated from Notification dispatch so muting never re-fires alerts)
+  useEffect(() => {
+    if (ringMuted) {
+      stopDriverRideRingtone();
+    }
+  }, [ringMuted]);
+
+  // One-shot Driver Notification & Bounded Alert Guard:
+  // Fires strictly ONCE per (rideId, driverUid) and writes notificationSent acknowledgment to Firestore
+  // so database updates (GPS fixes, re-renders, tab switches) NEVER create an endless notification loop.
+  const incomingOfferId = incomingOffer?.id ?? null;
+  const incomingOfferAlreadyNotified = Boolean(
+    user &&
+      incomingOffer &&
+      incomingOffer.notificationSent &&
+      Array.isArray(incomingOffer.notifiedDriverIds) &&
+      incomingOffer.notifiedDriverIds.includes(user.uid)
+  );
   useEffect(() => {
     if (
+      !user ||
       !incomingOffer ||
+      !incomingOfferId ||
       activeTripId ||
       driverStatus !== 'active' ||
       !driverIsOnline ||
@@ -542,13 +660,36 @@ export function DriverView({
       dismissIncomingOfferAlerts();
       return;
     }
-    if (!ringMuted) {
-      startDriverRideRingtone(incomingOffer.customerName);
-    } else {
-      stopDriverRideRingtone();
+
+    const offerAlertKey = `${incomingOfferId}:${user.uid}`;
+    if (alertedOfferKeysRef.current.has(offerAlertKey) || incomingOfferAlreadyNotified) {
+      alertedOfferKeysRef.current.add(offerAlertKey);
+      return;
     }
 
-    // Trigger system notification banner on top if browser permission was already granted
+    // Mark alerted immediately in memory AND acknowledge in Firestore so no duplicate alert can ever fire
+    alertedOfferKeysRef.current.add(offerAlertKey);
+
+    const existingNotified = Array.isArray(incomingOffer.notifiedDriverIds)
+      ? incomingOffer.notifiedDriverIds.filter((id): id is string => typeof id === 'string')
+      : [];
+    const nextNotified = existingNotified.includes(user.uid)
+      ? existingNotified
+      : [...existingNotified, user.uid].slice(-20);
+
+    updateDoc(doc(db, 'rides', incomingOfferId), {
+      notificationSent: true,
+      notifiedDriverIds: nextNotified,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {
+      // Non-fatal; local alertedOfferKeysRef still guarantees one-shot alert delivery
+    });
+
+    if (!ringMuted) {
+      startDriverRideRingtone(incomingOffer.customerName);
+    }
+
+    // Trigger system notification ONCE with onclick handler that opens & loads this exact ride doc
     if (
       typeof window !== 'undefined' &&
       'Notification' in window &&
@@ -559,29 +700,35 @@ export function DriverView({
           activeOfferNotificationRef.current.close();
           activeOfferNotificationRef.current = null;
         }
-        activeOfferNotificationRef.current = new Notification(
-          `Incoming Ride (60s): ${incomingOffer.customerName}`,
-          {
-            body: `K${incomingOffer.priceZmw} · Pickup: ${incomingOffer.pickupName} → ${incomingOffer.dropoffName}`,
-            icon: incomingOffer.customerPhoto || undefined,
-            tag: `bexpress-ride-${incomingOffer.id}`,
+        const notif = new Notification(`Incoming Ride (60s): ${incomingOffer.customerName}`, {
+          body: `K${incomingOffer.priceZmw} · Pickup: ${incomingOffer.pickupName} → ${incomingOffer.dropoffName}`,
+          icon: incomingOffer.customerPhoto || undefined,
+          tag: `bexpress-ride-${incomingOfferId}`,
+          renotify: false,
+        } as NotificationOptions);
+        notif.onclick = () => {
+          try {
+            window.focus();
+          } catch {
+            // Ignore focus restrictions
           }
-        );
+          setActiveTab('dispatch');
+          setFocusedOfferRideId(incomingOfferId);
+          notif.close();
+        };
+        activeOfferNotificationRef.current = notif;
       } catch {
         // Non-fatal
       }
     }
-
-    return () => {
-      dismissIncomingOfferAlerts();
-    };
   }, [
-    incomingOffer?.id,
+    user,
+    incomingOfferId,
+    incomingOfferAlreadyNotified,
     activeTripId,
     driverStatus,
     driverIsOnline,
     subActive,
-    ringMuted,
     dismissIncomingOfferAlerts,
   ]);
 
@@ -748,13 +895,13 @@ export function DriverView({
     const shouldBeBusy = Boolean(activeTrip);
     if (Boolean(driver.isBusy) === shouldBeBusy) return;
 
-    const batch = writeBatch(db);
     const busyPayload = shouldBeBusy
       ? { isBusy: true, updatedAt: serverTimestamp() }
       : { isBusy: false, isMoving: false, speedKmh: 0, updatedAt: serverTimestamp() };
-    batch.update(doc(db, 'drivers', user.uid), busyPayload);
-    batch.update(doc(db, 'drivers_public', user.uid), busyPayload);
-    batch.commit().catch(() => {});
+    void Promise.allSettled([
+      updateDoc(doc(db, 'drivers', user.uid), busyPayload),
+      updateDoc(doc(db, 'drivers_public', user.uid), busyPayload),
+    ]);
   }, [user, driver?.uid, driver?.status, driver?.isBusy, activeTrip]);
 
   // Sync live customer rating average & ride total back to driver profile for priority dispatch
@@ -1951,6 +2098,12 @@ export function DriverView({
           destinationName: acceptedOffer.pickupName,
         }
       );
+      setRouteMetrics({
+        distanceKm: pickupRoad.distanceKm,
+        durationMins: pickupRoad.durationMins,
+        source: pickupRoad.snappedToEmbeddedNetwork ? 'google_routes' : 'direct_estimate',
+        steps: pickupRoad.steps,
+      });
       const pickupEtaMins = Math.max(1, Math.round(pickupRoad.durationMins));
       const acceptTransition = buildAcceptDispatchTransition({
         driverName: safeDriverName,
@@ -2108,6 +2261,27 @@ export function DriverView({
               : driver?.vehicleType === 'motorcycle'
                 ? 'motorbike'
                 : 'taxi car';
+          const driverPosForDest =
+            liveDriverCoords && isValidGeoCoord(liveDriverCoords)
+              ? liveDriverCoords
+              : driver && isValidGeoCoord({ lat: driver.lat, lng: driver.lng })
+                ? { lat: driver.lat, lng: driver.lng }
+                : { lat: activeTrip.pickupLat, lng: activeTrip.pickupLng };
+          const destRoad = computeEmbeddedRoadRoute(
+            driverPosForDest,
+            { lat: activeTrip.dropoffLat, lng: activeTrip.dropoffLng },
+            cartography.roads,
+            {
+              vehicleType: driver?.vehicleType || 'car',
+              destinationName: activeTrip.dropoffName,
+            }
+          );
+          setRouteMetrics({
+            distanceKm: destRoad.distanceKm,
+            durationMins: destRoad.durationMins,
+            source: destRoad.snappedToEmbeddedNetwork ? 'google_routes' : 'direct_estimate',
+            steps: destRoad.steps,
+          });
           const pickupTransition = buildPickupConfirmedTransition({
             driverName: driver?.name || user.displayName || 'Your Driver',
             dropoffName: activeTrip.dropoffName,
@@ -2115,9 +2289,9 @@ export function DriverView({
           setVoiceNavActive(pickupTransition.navigationEnabled);
           setNavStartSignal((prev) => prev + 1);
           setGpsNotice(
-            `${pickupTransition.dispatchState} · Navigation enabled to ${activeTrip.dropoffName}.`
+            `${pickupTransition.dispatchState} · Navigation enabled to ${activeTrip.dropoffName} (${destRoad.distanceKm} km · ~${destRoad.durationMins} mins).`
           );
-          speakPickupStarted(vehicleLabel, activeTrip.dropoffName, routeMetrics?.steps?.[0], true);
+          speakPickupStarted(vehicleLabel, activeTrip.dropoffName, destRoad.steps[0], true);
         }
       }
     } catch (err) {
@@ -4114,8 +4288,8 @@ export function DriverView({
 
     {/* TOP-OF-SCREEN RINGING RIDE REQUEST OVERLAY WITH PASSENGER'S FACE (Accept / Deny · 1 Min Countdown) */}
     {incomingOffer && !activeTrip && driver.status === 'active' && subActive && driver.isOnline && (
-      <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4">
-        <div className="w-full max-w-md bg-white rounded-3xl border-2 border-emerald-500 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+      <div className="fixed inset-0 z-[60] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+        <div className="w-full max-w-md max-h-[92dvh] overflow-y-auto bg-white rounded-3xl border-2 border-emerald-500 shadow-2xl animate-in fade-in zoom-in-95 duration-200">
           {/* Ringing Header */}
           <div className="bg-emerald-700 text-white px-5 py-4 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -4228,15 +4402,15 @@ export function DriverView({
               <button
                 type="button"
                 onClick={handleRejectOffer}
-                className="min-h-[54px] rounded-2xl bg-red-50 hover:bg-red-100 border-2 border-red-300 text-red-700 font-extrabold text-base transition-colors"
+                className="min-h-[54px] touch-manipulation rounded-2xl bg-red-50 hover:bg-red-100 active:bg-red-200 border-2 border-red-300 text-red-700 font-extrabold text-base transition-colors"
               >
-                DENY
+                DECLINE
               </button>
               <button
                 type="button"
                 disabled={acceptingOfferBusy}
                 onClick={handleAcceptOffer}
-                className="min-h-[54px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-extrabold text-base shadow-lg transition-colors"
+                className="min-h-[54px] touch-manipulation rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-extrabold text-base shadow-lg transition-colors"
               >
                 {acceptingOfferBusy ? 'ACCEPTING...' : 'ACCEPT RIDE'}
               </button>

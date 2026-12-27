@@ -116,12 +116,12 @@ export function NavigationDirectionsCard({
   const routeSignature = useMemo(
     () =>
       `${destinationName || ''}|${steps
-        .map((s) => `${s.instruction}:${s.distanceText}`)
+        .map((s) => s.instruction)
         .join('>')}`,
     [destinationName, steps]
   );
 
-  // Reset step cursor cleanly whenever the Google Maps route changes
+  // Reset step cursor cleanly only when the route's destination or road sequence actually changes
   useEffect(() => {
     setActiveStepIdx(0);
     setLiveDistanceToTurnMeters(null);

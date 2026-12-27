@@ -586,8 +586,8 @@ function playSinglePhoneRingBurst(): void {
 }
 
 /**
- * Starts a loud repeating phone ringtone + vibration until stopDriverRideRingtone() is called.
- * Also speaks a brief incoming ride alert on the first ring.
+ * Plays a crisp, bounded 2-burst phone alert chime + brief voice prompt once per offer
+ * (never loops endlessly) and stops immediately when stopDriverRideRingtone() is called.
  */
 export function startDriverRideRingtone(passengerName?: string): void {
   stopDriverRideRingtone();
@@ -601,12 +601,17 @@ export function startDriverRideRingtone(passengerName?: string): void {
         `New ride request from ${passengerName.trim()}. Tap accept or deny now.`,
         { enabled: true, force: true }
       );
-    }, 950);
+    }, 900);
   }
 
   if (typeof window !== 'undefined') {
+    let remainingBursts = 1;
     ringtoneIntervalId = window.setInterval(() => {
-      if (!ringtoneActive) return;
+      if (!ringtoneActive || remainingBursts <= 0) {
+        stopDriverRideRingtone();
+        return;
+      }
+      remainingBursts -= 1;
       playSinglePhoneRingBurst();
     }, 2200);
   }
