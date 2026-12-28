@@ -3545,7 +3545,7 @@ export function DriverView({
                                 ? `Your Pickup Ride Is On · Passenger Immediately Nearby (${driverPassengerProximity.distanceMeters}m · ~1 min)`
                                 : driverPassengerProximity?.status === 'approaching'
                                   ? `Your Pickup Ride Is On · Passenger Close By (${driverPassengerProximity.distanceMeters}m · ~${driverPickupEtaMins ?? 1} min)`
-                                  : `Your Pickup Ride Is On · Start Moving (~${driverPickupEtaMins ?? 2} ${(driverPickupEtaMins ?? 2) === 1 ? 'min' : 'mins'} · ${((driverPassengerProximity?.distanceMeters ?? 0) / 1000).toFixed(2)} km away)`}
+                                  : `Your Pickup Ride Is On · Start Moving (~${driverPickupEtaMins ?? 2} ${(driverPickupEtaMins ?? 2) === 1 ? 'min' : 'mins'} · ${((driverPassengerProximity?.distanceMeters ?? 0) / 1000)?.toFixed(2)} km away)`}
                           </span>
                         </div>
                         <div
