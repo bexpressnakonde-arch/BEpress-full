@@ -2022,10 +2022,10 @@ export function CustomerView({
         }
       }
 
-      setActiveRide(null);
-      setDropoff(null);
-      setRouteMetrics(null);
-      setArrivalCongratulation(null);
+      //setActiveRide(null);
+      //setDropoff(null);
+      //setRouteMetrics(null);
+      //setArrivalCongratulation(null);
 
       // If a driver had already been assigned (during pickup or en route / near destination),
       // immediately show the Rate Your Driver notice before returning home.
