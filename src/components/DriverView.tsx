@@ -2173,7 +2173,7 @@ export function DriverView({
             : null;
       const endCoords =
         driverPos && isValidGeoCoord(driverPos)
-          ? { lat: Number(driverPos.lat.toFixed(6)), lng: Number(driverPos.lng.toFixed(6)) }
+          ? { lat: Number(driverPos?.lat.toFixed(6)), lng: Number(driverPos?.lng.toFixed(6)) }
           : { lat: activeTrip.dropoffLat, lng: activeTrip.dropoffLng };
       const distFromPlannedDropoffKm = haversineKm(endCoords, {
         lat: activeTrip.dropoffLat,
