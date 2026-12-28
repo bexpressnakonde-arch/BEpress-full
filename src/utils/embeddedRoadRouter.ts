@@ -1,7 +1,7 @@
 import { haversineKm } from '../data/nakondePlaces';
 import type { LatLngLiteral, RouteStep, VehicleType } from '../types';
 import type { MapPolylineFeature } from './nakondeCartography';
-import { computeBearingDegrees } from './phoneLocation';
+import { computeBearingDegrees, normalizeGeoCoord } from './phoneLocation';
 
 export interface EmbeddedRoadRouteResult {
   polylinePoints: LatLngLiteral[];
@@ -82,16 +82,18 @@ function speedKmhForRoadKind(
 function toLocalMeters(p: LatLngLiteral, refLat: number, refLng: number): { x: number; y: number } {
   const cosLat = Math.max(0.2, Math.cos((refLat * Math.PI) / 180));
   return {
-    x: (p.lng - refLng) * METERS_PER_DEG_LAT * cosLat,
-    y: (p.lat - refLat) * METERS_PER_DEG_LAT,
+    x: ((p?.lng ?? refLng) - refLng) * METERS_PER_DEG_LAT * cosLat,
+    y: ((p?.lat ?? refLat) - refLat) * METERS_PER_DEG_LAT,
   };
 }
 
 function fromLocalMeters(x: number, y: number, refLat: number, refLng: number): LatLngLiteral {
   const cosLat = Math.max(0.2, Math.cos((refLat * Math.PI) / 180));
+  const latVal = refLat + y / METERS_PER_DEG_LAT;
+  const lngVal = refLng + x / (METERS_PER_DEG_LAT * cosLat);
   return {
-    lat: Number((refLat + y / METERS_PER_DEG_LAT).toFixed(6)),
-    lng: Number((refLng + x / (METERS_PER_DEG_LAT * cosLat)).toFixed(6)),
+    lat: Number((Number.isFinite(latVal) ? latVal : refLat)?.toFixed(6) ?? refLat),
+    lng: Number((Number.isFinite(lngVal) ? lngVal : refLng)?.toFixed(6) ?? refLng),
   };
 }
 
@@ -184,24 +186,30 @@ function classifyTurnManeuver(
  * (includes all Admin-added/edited roads and excludes any Admin-deleted/wrong roads).
  */
 export function snapPointToEmbeddedRoad(
-  coord: LatLngLiteral,
-  roads: MapPolylineFeature[],
+  coord?: Partial<LatLngLiteral> | null,
+  roads?: MapPolylineFeature[] | null,
   maxMeters = 70
 ): EmbeddedRoadSnapResult | null {
+  const safeCoord = normalizeGeoCoord(coord);
+  if (!safeCoord || !Array.isArray(roads) || roads.length === 0) return null;
+
   let best: EmbeddedRoadSnapResult | null = null;
 
   for (const road of roads) {
-    if (!DRIVABLE_ROAD_KINDS.has(road.kind) || !Array.isArray(road.points) || road.points.length < 2) {
+    if (!road || !DRIVABLE_ROAD_KINDS.has(road.kind) || !Array.isArray(road.points) || road.points.length < 2) {
       continue;
     }
     const roadName = road.name?.trim() || (road.shield ? `Route ${road.shield}` : 'Nakonde Road');
     for (let i = 0; i < road.points.length - 1; i += 1) {
-      const a: LatLngLiteral = { lat: road.points[i][0], lng: road.points[i][1] };
-      const b: LatLngLiteral = { lat: road.points[i + 1][0], lng: road.points[i + 1][1] };
+      const ptA = road.points[i];
+      const ptB = road.points[i + 1];
+      if (!Array.isArray(ptA) || !Array.isArray(ptB)) continue;
+      const a: LatLngLiteral = { lat: ptA[0], lng: ptA[1] };
+      const b: LatLngLiteral = { lat: ptB[0], lng: ptB[1] };
       if (!Number.isFinite(a.lat) || !Number.isFinite(a.lng) || !Number.isFinite(b.lat) || !Number.isFinite(b.lng)) {
         continue;
       }
-      const proj = projectPointOntoSegment(coord, a, b);
+      const proj = projectPointOntoSegment(safeCoord, a, b);
       if (proj.distanceMeters <= maxMeters && (!best || proj.distanceMeters < best.distanceMeters)) {
         best = {
           point: proj.point,
@@ -223,10 +231,13 @@ export function snapPointToEmbeddedRoad(
  * stays locked to the custom map roads and never drifts onto mismatched external APIs.
  */
 export function isWithinCustomMapBounds(
-  coord: LatLngLiteral,
-  roads: MapPolylineFeature[],
+  coord?: Partial<LatLngLiteral> | null,
+  roads?: MapPolylineFeature[] | null,
   padDeg = 0.045
 ): boolean {
+  const safeCoord = normalizeGeoCoord(coord);
+  if (!safeCoord || !Array.isArray(roads) || roads.length === 0) return false;
+
   let minLat = Infinity;
   let maxLat = -Infinity;
   let minLng = Infinity;
@@ -234,8 +245,10 @@ export function isWithinCustomMapBounds(
   let hasPoint = false;
 
   for (const road of roads) {
-    if (!DRIVABLE_ROAD_KINDS.has(road.kind) || !Array.isArray(road.points)) continue;
-    for (const [lat, lng] of road.points) {
+    if (!road || !DRIVABLE_ROAD_KINDS.has(road.kind) || !Array.isArray(road.points)) continue;
+    for (const pt of road.points) {
+      if (!Array.isArray(pt)) continue;
+      const [lat, lng] = pt;
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
       hasPoint = true;
       if (lat < minLat) minLat = lat;
@@ -247,10 +260,10 @@ export function isWithinCustomMapBounds(
 
   if (!hasPoint) return false;
   return (
-    coord.lat >= minLat - padDeg &&
-    coord.lat <= maxLat + padDeg &&
-    coord.lng >= minLng - padDeg &&
-    coord.lng <= maxLng + padDeg
+    safeCoord.lat >= minLat - padDeg &&
+    safeCoord.lat <= maxLat + padDeg &&
+    safeCoord.lng >= minLng - padDeg &&
+    safeCoord.lng <= maxLng + padDeg
   );
 }
 
@@ -258,11 +271,12 @@ export function isWithinCustomMapBounds(
  * Computes a real road-snapped route strictly along the embedded + Admin-updated roads on the map.
  * Automatically links intersections & newly added roads, ignores deleted/wrong roads, and outputs
  * exact polyline coordinates, real road distance (km), ETA (minutes), and turn-by-turn street steps.
+ * Completely null-safe: if either coordinate is missing or invalid, returns a safe empty fallback.
  */
 export function computeEmbeddedRoadRoute(
-  origin: LatLngLiteral,
-  destination: LatLngLiteral,
-  roads: MapPolylineFeature[],
+  rawOrigin?: Partial<LatLngLiteral> | null,
+  rawDestination?: Partial<LatLngLiteral> | null,
+  roads?: MapPolylineFeature[] | null,
   options?: {
     vehicleType?: VehicleType;
     destinationName?: string;
@@ -273,12 +287,32 @@ export function computeEmbeddedRoadRoute(
   const destinationName = options?.destinationName || 'destination';
   const maxSnapMeters = options?.maxSnapMeters ?? 4500;
 
-  const drivableRoads = roads.filter(
-    (r) => DRIVABLE_ROAD_KINDS.has(r.kind) && Array.isArray(r.points) && r.points.length >= 2
+  const origin = normalizeGeoCoord(rawOrigin);
+  const destination = normalizeGeoCoord(rawDestination);
+
+  if (!origin || !destination) {
+    return {
+      polylinePoints: [],
+      roadPolylinePoints: [],
+      startConnector: null,
+      endConnector: null,
+      distanceKm: 0,
+      durationMins: 1,
+      steps: [],
+      snappedToEmbeddedNetwork: false,
+      originSnapMeters: Infinity,
+      destinationSnapMeters: Infinity,
+      roadNamesUsed: [],
+    };
+  }
+
+  const safeRoads = Array.isArray(roads) ? roads : [];
+  const drivableRoads = safeRoads.filter(
+    (r) => Boolean(r) && DRIVABLE_ROAD_KINDS.has(r.kind) && Array.isArray(r.points) && r.points.length >= 2
   );
 
   const directKm = haversineKm(origin, destination);
-  const fallbackDistKm = Number(Math.max(0.15, directKm * 1.18).toFixed(2));
+  const fallbackDistKm = Number((Math.max(0.15, directKm * 1.18))?.toFixed(2) ?? 0.15);
   const fallbackSpeed = vehicleType === 'motorcycle' ? 32 : vehicleType === 'truck' ? 21 : 26;
   const fallbackDurationMins = Math.max(1, Math.round((fallbackDistKm / fallbackSpeed) * 60));
 
@@ -288,7 +322,7 @@ export function computeEmbeddedRoadRoute(
       roadPolylinePoints: [origin, destination],
       startConnector: null,
       endConnector: null,
-      distanceKm: Number(Math.max(0.05, directKm).toFixed(2)),
+      distanceKm: Number((Math.max(0.05, directKm))?.toFixed(2) ?? 0.05),
       durationMins: Math.max(1, fallbackDurationMins),
       steps: [
         {

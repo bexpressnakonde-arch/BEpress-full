@@ -36,51 +36,89 @@ export interface LocationFixAnalysis {
 const reverseGeocodeCache = new Map<string, { shortName: string; fullAddress: string } | null>();
 
 /**
- * Haversine distance in meters between two WGS84 coordinates.
+ * Validates and normalizes an arbitrary coordinate object to a guaranteed finite WGS84 LatLngLiteral.
+ * Returns null if the object is null/undefined or contains non-finite/out-of-range coordinates.
  */
-export function distanceBetweenMeters(a: LatLngLiteral, b: LatLngLiteral): number {
-  const R = 6371000;
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const dLat = toRad(b.lat - a.lat);
-  const dLng = toRad(b.lng - a.lng);
-  const sinLat = Math.sin(dLat / 2);
-  const sinLng = Math.sin(dLng / 2);
-  const h =
-    sinLat * sinLat +
-    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinLng * sinLng;
-  return 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
-}
-
-/**
- * Compute compass bearing in degrees [0..360) from coordinate `a` to `b`.
- * Returns null if points are practically identical (< 1.5m).
- */
-export function computeBearingDegrees(a: LatLngLiteral, b: LatLngLiteral): number | null {
-  if (distanceBetweenMeters(a, b) < 1.5) return null;
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const toDeg = (rad: number) => (rad * 180) / Math.PI;
-  const dLng = toRad(b.lng - a.lng);
-  const lat1 = toRad(a.lat);
-  const lat2 = toRad(b.lat);
-  const y = Math.sin(dLng) * Math.cos(lat2);
-  const x =
-    Math.cos(lat1) * Math.sin(lat2) -
-    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
-  return (toDeg(Math.atan2(y, x)) + 360) % 360;
+export function normalizeGeoCoord(
+  coords?: Partial<LatLngLiteral> | null
+): LatLngLiteral | null {
+  const lat = coords?.lat;
+  const lng = coords?.lng;
+  if (
+    typeof lat !== 'number' ||
+    typeof lng !== 'number' ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    return null;
+  }
+  return { lat, lng };
 }
 
 /**
  * Check whether coordinates are valid global WGS84 latitude/longitude values.
+ * Safe to call with null, undefined, or partially populated coordinate objects.
  */
-export function isValidGeoCoord(coords: LatLngLiteral): boolean {
-  return (
-    Number.isFinite(coords.lat) &&
-    Number.isFinite(coords.lng) &&
-    coords.lat >= -90 &&
-    coords.lat <= 90 &&
-    coords.lng >= -180 &&
-    coords.lng <= 180
-  );
+export function isValidGeoCoord(
+  coords?: Partial<LatLngLiteral> | null
+): coords is LatLngLiteral {
+  return normalizeGeoCoord(coords) !== null;
+}
+
+/**
+ * Haversine distance in meters between two WGS84 coordinates.
+ * Returns 0 safely if either coordinate is null, undefined, or invalid.
+ */
+export function distanceBetweenMeters(
+  a?: Partial<LatLngLiteral> | null,
+  b?: Partial<LatLngLiteral> | null
+): number {
+  const safeA = normalizeGeoCoord(a);
+  const safeB = normalizeGeoCoord(b);
+  if (!safeA || !safeB) return 0;
+
+  const R = 6371000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(safeB.lat - safeA.lat);
+  const dLng = toRad(safeB.lng - safeA.lng);
+  const sinLat = Math.sin(dLat / 2);
+  const sinLng = Math.sin(dLng / 2);
+  const rawH =
+    sinLat * sinLat +
+    Math.cos(toRad(safeA.lat)) * Math.cos(toRad(safeB.lat)) * sinLng * sinLng;
+  const h = Math.min(1, Math.max(0, rawH));
+  const dist = 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
+  return Number.isFinite(dist) ? dist : 0;
+}
+
+/**
+ * Compute compass bearing in degrees [0..360) from coordinate `a` to `b`.
+ * Returns null if either coordinate is missing/invalid or points are practically identical (< 1.5m).
+ */
+export function computeBearingDegrees(
+  a?: Partial<LatLngLiteral> | null,
+  b?: Partial<LatLngLiteral> | null
+): number | null {
+  const safeA = normalizeGeoCoord(a);
+  const safeB = normalizeGeoCoord(b);
+  if (!safeA || !safeB) return null;
+  if (distanceBetweenMeters(safeA, safeB) < 1.5) return null;
+
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const toDeg = (rad: number) => (rad * 180) / Math.PI;
+  const dLng = toRad(safeB.lng - safeA.lng);
+  const lat1 = toRad(safeA.lat);
+  const lat2 = toRad(safeB.lat);
+  const y = Math.sin(dLng) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) -
+    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+  const bearing = (toDeg(Math.atan2(y, x)) + 360) % 360;
+  return Number.isFinite(bearing) ? bearing : null;
 }
 
 /**
@@ -88,7 +126,7 @@ export function isValidGeoCoord(coords: LatLngLiteral): boolean {
  * drivers and customers everywhere (Nakonde, Tunduma, Lusaka, Windsor, worldwide)
  * sync their true live location instead of being clamped to one fixed point.
  */
-export function isWithinNakondeSyncBounds(coords: LatLngLiteral): boolean {
+export function isWithinNakondeSyncBounds(coords?: Partial<LatLngLiteral> | null): boolean {
   return isValidGeoCoord(coords);
 }
 
@@ -98,12 +136,15 @@ export function isWithinNakondeSyncBounds(coords: LatLngLiteral): boolean {
  * Caches by ~11m grid cell and never throws.
  */
 export async function reverseGeocodeCoords(
-  lat: number,
-  lng: number
+  lat?: number | null,
+  lng?: number | null
 ): Promise<{ shortName: string; fullAddress: string } | null> {
-  if (!isValidGeoCoord({ lat, lng }) || typeof fetch === 'undefined') return null;
+  const safe = normalizeGeoCoord(
+    typeof lat === 'number' && typeof lng === 'number' ? { lat, lng } : null
+  );
+  if (!safe || typeof fetch === 'undefined') return null;
 
-  const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+  const cacheKey = `${safe.lat?.toFixed(4) ?? '0.0000'},${safe.lng?.toFixed(4) ?? '0.0000'}`;
   if (reverseGeocodeCache.has(cacheKey)) {
     return reverseGeocodeCache.get(cacheKey) ?? null;
   }
@@ -112,9 +153,9 @@ export async function reverseGeocodeCoords(
   const timeoutId = window.setTimeout(() => controller.abort(), 4500);
 
   try {
-    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat.toFixed(
-      6
-    )}&lon=${lng.toFixed(6)}&zoom=16&addressdetails=1`;
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${
+      safe.lat?.toFixed(6) ?? '0.000000'
+    }&lon=${safe.lng?.toFixed(6) ?? '0.000000'}&zoom=16&addressdetails=1`;
     const res = await fetch(url, {
       signal: controller.signal,
       headers: { Accept: 'application/json' },

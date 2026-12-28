@@ -1287,32 +1287,66 @@ export function clampToNakonde(lat: number, lng: number, pad = 0.002): LatLngLit
   };
 }
 
-export function haversineKm(a: LatLngLiteral, b: LatLngLiteral): number {
+export function haversineKm(
+  a?: Partial<LatLngLiteral> | null,
+  b?: Partial<LatLngLiteral> | null
+): number {
+  const latA = a?.lat;
+  const lngA = a?.lng;
+  const latB = b?.lat;
+  const lngB = b?.lng;
+  if (
+    typeof latA !== 'number' ||
+    typeof lngA !== 'number' ||
+    typeof latB !== 'number' ||
+    typeof lngB !== 'number' ||
+    !Number.isFinite(latA) ||
+    !Number.isFinite(lngA) ||
+    !Number.isFinite(latB) ||
+    !Number.isFinite(lngB)
+  ) {
+    return 0;
+  }
+
   const R = 6371;
-  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
-  const dLng = ((b.lng - a.lng) * Math.PI) / 180;
+  const dLat = ((latB - latA) * Math.PI) / 180;
+  const dLng = ((lngB - lngA) * Math.PI) / 180;
   const sinLat = Math.sin(dLat / 2);
   const sinLng = Math.sin(dLng / 2);
-  const h =
+  const rawH =
     sinLat * sinLat +
-    Math.cos((a.lat * Math.PI) / 180) *
-      Math.cos((b.lat * Math.PI) / 180) *
+    Math.cos((latA * Math.PI) / 180) *
+      Math.cos((latB * Math.PI) / 180) *
       sinLng *
       sinLng;
-  return 2 * R * Math.asin(Math.sqrt(h));
+  const h = Math.min(1, Math.max(0, rawH));
+  const km = 2 * R * Math.asin(Math.sqrt(h));
+  return Number.isFinite(km) ? km : 0;
 }
 
-export function findNearestNakondePlace(pos: LatLngLiteral): { place: NakondePlace; distanceKm: number } {
+export function findNearestNakondePlace(
+  pos?: Partial<LatLngLiteral> | null
+): { place: NakondePlace; distanceKm: number } {
   let best = NAKONDE_PLACES[0];
+  if (
+    typeof pos?.lat !== 'number' ||
+    typeof pos?.lng !== 'number' ||
+    !Number.isFinite(pos.lat) ||
+    !Number.isFinite(pos.lng)
+  ) {
+    return { place: best, distanceKm: 0 };
+  }
+
   let bestDist = Infinity;
   for (const place of NAKONDE_PLACES) {
+    if (!place || !Number.isFinite(place.lat) || !Number.isFinite(place.lng)) continue;
     const d = haversineKm(pos, { lat: place.lat, lng: place.lng });
     if (d < bestDist) {
       bestDist = d;
       best = place;
     }
   }
-  return { place: best, distanceKm: bestDist };
+  return { place: best, distanceKm: Number.isFinite(bestDist) ? bestDist : 0 };
 }
 
 export function isOutsideNakondeQuery(queryText: string): boolean {
@@ -1520,14 +1554,22 @@ export function calculateNakondeFare(
 }
 
 export function computeDriverMatchScore(
-  distanceKm: number,
-  ratingAvg: number,
-  ratingCount: number
+  distanceKm?: number | null,
+  ratingAvg?: number | null,
+  ratingCount?: number | null
 ): number {
-  const safeRating = ratingCount > 0 ? ratingAvg : 4.5;
+  const safeDist =
+    typeof distanceKm === 'number' && Number.isFinite(distanceKm) ? distanceKm : 0;
+  const safeCount =
+    typeof ratingCount === 'number' && Number.isFinite(ratingCount) ? ratingCount : 0;
+  const safeRating =
+    safeCount > 0 && typeof ratingAvg === 'number' && Number.isFinite(ratingAvg)
+      ? ratingAvg
+      : 4.5;
   const ratingBonus = Math.max(-0.5, (safeRating - 4.0) * 0.65);
-  const experienceBonus = Math.min(0.4, (ratingCount || 0) * 0.02);
-  return Number((distanceKm - ratingBonus - experienceBonus).toFixed(3));
+  const experienceBonus = Math.min(0.4, safeCount * 0.02);
+  const score = safeDist - ratingBonus - experienceBonus;
+  return Number((Number.isFinite(score) ? score : 0)?.toFixed(3) ?? 0);
 }
 
 export function toMillis(ts: unknown): number {
