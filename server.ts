@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import nodemailer from 'nodemailer';
 import { GoogleGenAI } from '@google/genai';
-import { evaluateDriverDispatchResponse } from './src/utils/rideDispatchController';
+import { evaluateDriverDispatchResponse } from './src/utils/rideDispatchController.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

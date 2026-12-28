@@ -29,6 +29,7 @@ export default defineConfig(() => {
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
           'maplibre-gl-worker.js',
+          'sw-driver-notifications.js',
         ],
         manifest: {
           id: './',
@@ -64,6 +65,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          importScripts: ['sw-driver-notifications.js'],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           navigateFallback: 'index.html',

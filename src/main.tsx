@@ -1,7 +1,15 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
+
+// Register the PWA Service Worker immediately so background driver notifications & tap-to-open are ready
+try {
+  registerSW({ immediate: true });
+} catch {
+  // Non-fatal in environments that restrict Service Workers
+}
 
 // Tier 1 client-side Google Maps Platform quota defense
 (window as unknown as { gm_authFailure?: () => void }).gm_authFailure = () => {

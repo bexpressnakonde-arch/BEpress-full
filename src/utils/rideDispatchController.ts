@@ -168,6 +168,7 @@ export function buildPickupConfirmedTransition(params: {
 
 /**
  * Safely dispatches an OS/browser notification to the passenger when permission is granted.
+ * Prefers ServiceWorkerRegistration.showNotification() so Android Chrome & installed PWAs work reliably.
  */
 export function triggerPassengerBrowserNotification(
   notification: PassengerDispatchNotification,
@@ -181,13 +182,37 @@ export function triggerPassengerBrowserNotification(
   ) {
     return;
   }
-  try {
-    new Notification(notification.title, {
-      body: notification.body,
-      icon: icon || undefined,
-      tag,
-    });
-  } catch {
-    // Non-fatal in sandboxed/iframe contexts
+  const fallbackDirect = () => {
+    try {
+      new Notification(notification.title, {
+        body: notification.body,
+        icon: icon || './pwa-192x192.png',
+        tag,
+      });
+    } catch {
+      // Non-fatal in sandboxed/iframe contexts
+    }
+  };
+
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    void navigator.serviceWorker
+      .getRegistration()
+      .then((reg) => {
+        if (reg && typeof reg.showNotification === 'function') {
+          return reg.showNotification(notification.title, {
+            body: notification.body,
+            icon: icon || './pwa-192x192.png',
+            badge: './pwa-192x192.png',
+            tag,
+            vibrate: [250, 100, 250],
+          } as NotificationOptions);
+        }
+        fallbackDirect();
+      })
+      .catch(() => {
+        fallbackDirect();
+      });
+    return;
   }
+  fallbackDirect();
 }

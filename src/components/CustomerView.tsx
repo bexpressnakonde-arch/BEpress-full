@@ -1507,6 +1507,7 @@ export function CustomerView({
   // or spam the same driver over and over). Stops immediately on accept, deny, or cancel.
   useEffect(() => {
     if (!user || !activeRide) return;
+    if (activeRide.driverId) return;
     if (activeRide.status !== 'offered' && activeRide.status !== 'searching') return;
     if (cancelledRideIdsRef.current.has(activeRide.id)) return;
 
@@ -2133,10 +2134,12 @@ export function CustomerView({
         }
       }
 
-      //setActiveRide(null);
-      //setDropoff(null);
-      //setRouteMetrics(null);
-      //setArrivalCongratulation(null);
+      setActiveRide(null);
+      setRouteMetrics(null);
+      setArrivalCongratulation(null);
+      if (assignedDriverSnapshot) {
+        setDropoff(null);
+      }
 
       // If a driver had already been assigned (during pickup or en route / near destination),
       // immediately show the Rate Your Driver notice before returning home.
@@ -4098,26 +4101,49 @@ export function CustomerView({
         </div>
 
         {/* Live Custom Navigation Map Positioned BELOW the App Axis */}
-        <div ref={customerMapSectionRef} className="bg-white border border-blue-200 rounded-3xl overflow-hidden shadow-sm">
-          <div className="px-4 sm:px-5 py-3 border-b border-blue-100 flex flex-wrap items-center justify-between gap-2">
+        <div
+          ref={customerMapSectionRef}
+          className={`bg-white border-2 rounded-3xl overflow-hidden shadow-sm transition-colors ${
+            isTripStarted
+              ? 'border-emerald-600'
+              : activeRide && (activeRide.status === 'accepted' || activeRide.status === 'arriving')
+                ? 'border-blue-600'
+                : 'border-blue-200'
+          }`}
+        >
+          <div
+            className={`px-4 sm:px-5 py-3 border-b flex flex-wrap items-center justify-between gap-2 transition-colors ${
+              isTripStarted
+                ? 'bg-emerald-600 text-white border-emerald-700'
+                : activeRide && (activeRide.status === 'accepted' || activeRide.status === 'arriving')
+                  ? 'bg-blue-700 text-white border-blue-800'
+                  : 'bg-white text-blue-950 border-blue-100'
+            }`}
+          >
             <div className="flex flex-wrap items-center gap-2">
-              <div className="text-xs font-extrabold text-blue-950">
-                Nakonde Live Map &amp; Online Vehicles
+              <div className="text-xs font-extrabold">
+                {isTripStarted
+                  ? `GREEN DESTINATION NAVIGATION · En Route to ${activeRide?.dropoffName || 'Destination'}`
+                  : activeRide && (activeRide.status === 'accepted' || activeRide.status === 'arriving')
+                    ? `BLUE PICKUP NAVIGATION · ${activeRide.driverName || 'Driver'} Coming (${Math.max(1, Math.round((typeof activeRide?.pickupEtaMins === 'number' && Number.isFinite(activeRide.pickupEtaMins) && activeRide.pickupEtaMins > 0 ? activeRide.pickupEtaMins : null) ?? routeMetrics?.durationMins ?? assignedDriverLive?.etaMins ?? 2))} min)`
+                    : 'Nakonde Live Map & Online Vehicles'}
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-extrabold">
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-900">
-                  <RealIcon name="moto" alt="Motorbikes" tile={false} className="w-3.5 h-3.5 rounded-full" />
-                  <span>{onlineDrivers.filter((d) => d.vehicleType === 'motorcycle').length}</span>
-                </span>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-900">
-                  <RealIcon name="car" alt="Taxi Cars" tile={false} className="w-3.5 h-3.5 rounded-full" />
-                  <span>{onlineDrivers.filter((d) => d.vehicleType === 'car').length}</span>
-                </span>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-900">
-                  <RealIcon name="truck" alt="Ride Trucks" tile={false} className="w-3.5 h-3.5 rounded-full" />
-                  <span>{onlineDrivers.filter((d) => d.vehicleType === 'truck').length}</span>
-                </span>
-              </div>
+              {!(activeRide && ['accepted', 'arriving', 'in_progress'].includes(activeRide.status)) && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-extrabold">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-900">
+                    <RealIcon name="moto" alt="Motorbikes" tile={false} className="w-3.5 h-3.5 rounded-full" />
+                    <span>{onlineDrivers.filter((d) => d.vehicleType === 'motorcycle').length}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-900">
+                    <RealIcon name="car" alt="Taxi Cars" tile={false} className="w-3.5 h-3.5 rounded-full" />
+                    <span>{onlineDrivers.filter((d) => d.vehicleType === 'car').length}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-900">
+                    <RealIcon name="truck" alt="Ride Trucks" tile={false} className="w-3.5 h-3.5 rounded-full" />
+                    <span>{onlineDrivers.filter((d) => d.vehicleType === 'truck').length}</span>
+                  </span>
+                </div>
+              )}
             </div>
             {!activeRide && (
               <div className="flex items-center gap-1 bg-blue-50 border border-blue-100 rounded-xl p-1">

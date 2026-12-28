@@ -27,7 +27,16 @@ import {
 } from './data/nakondePlaces';
 import { auth, db, googleProvider } from './firebase';
 import { detectEmbedContext, notifyParentWindow } from './utils/embedCompat';
-import { isDriverOfferHandled } from './utils/driverOfferGuard';
+import {
+  DRIVER_OFFER_HANDLED_EVENT,
+  hasDriverAlertedOffer,
+  isDriverOfferHandled,
+  markDriverOfferAlerted,
+} from './utils/driverOfferGuard';
+import {
+  emitDriverAudioEvent,
+  setDriverAudioChannelOnline,
+} from './utils/driverAudioChannel';
 import { shouldForwardPromoForApproval } from './utils/promoRecovery';
 import type {
   AdminTaskKey,
@@ -151,18 +160,57 @@ function AppContent() {
     }
   }, [pendingDriverOfferRideId, page, navigateToPage]);
 
-  // Lightweight listener for incoming driver offers when user is browsing another tab (Home/Customer/Promos)
-  // Shows a single non-looping top banner that opens the exact ride document directly in DriverView
+  // Listen for Service Worker notification clicks so tapping a background phone notification
+  // immediately opens the exact incoming ride inside DriverView.
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; rideId?: string } | null;
+      if (!data || data.type !== 'OPEN_DRIVER_RIDE_OFFER') return;
+      if (data.rideId && typeof data.rideId === 'string') {
+        setPendingDriverOfferRideId(data.rideId);
+      }
+      navigateToPage('driver');
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, [navigateToPage]);
+
+  // Keep the driver's background audio/MediaSession/WakeLock channel warm even when
+  // the online driver temporarily switches to Home/Customer/Promos or minimizes the app.
+  const signedInUserIsOnlineDriver = Boolean(
+    user && onlineDrivers.some((d) => d.uid === user.uid && d.isOnline)
+  );
+  useEffect(() => {
+    if (page === 'driver') return;
+    if (signedInUserIsOnlineDriver) {
+      setDriverAudioChannelOnline(true);
+    }
+  }, [page, signedInUserIsOnlineDriver]);
+
+  // Always-on background listener for incoming driver offers when user is browsing another tab (Home/Customer/Promos)
+  // Rings the phone + fires a high-priority Service Worker notification STRICTLY ONCE per ride ID
+  // and shows a top banner that opens the exact ride document directly in DriverView.
   useEffect(() => {
     if (!user || page === 'driver') {
       setBackgroundDriverOffer(null);
       return;
     }
+    const handleOfferLocked = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ rideId?: string; driverUid?: string }>).detail;
+      if (!detail?.rideId || (detail.driverUid && detail.driverUid !== user.uid)) return;
+      emitDriverAudioEvent({ type: 'silence_offer', rideId: detail.rideId });
+      setBackgroundDriverOffer((prev) => (prev?.id === detail.rideId ? null : prev));
+    };
+    window.addEventListener(DRIVER_OFFER_HANDLED_EVENT, handleOfferLocked);
+
     const q = query(
       collection(db, 'rides'),
       where('status', '==', 'offered'),
       where('currentOfferDriverId', '==', user.uid),
-      limit(1)
+      limit(20)
     );
     const unsub = onSnapshot(
       q,
@@ -171,37 +219,104 @@ function AppContent() {
           setBackgroundDriverOffer(null);
           return;
         }
-        const d = snap.docs[0];
-        if (isDriverOfferHandled(d.id, user.uid)) {
-          setBackgroundDriverOffer(null);
-          return;
-        }
-        const data = d.data() as {
-          customerName?: string;
-          pickupName?: string;
-          dropoffName?: string;
-          priceZmw?: number;
-          status?: string;
-          currentOfferDriverId?: string;
+        const now = Date.now();
+        type Candidate = {
+          id: string;
+          customerName: string;
+          customerPhoto?: string;
+          pickupName: string;
+          dropoffName: string;
+          priceZmw: number;
+          offerExpiresAt: number;
+          createdAtMs: number;
+          alreadyNotifiedInDb: boolean;
         };
-        if (data.status !== 'offered' || data.currentOfferDriverId !== user.uid) {
+        const candidates: Candidate[] = [];
+        for (const d of snap.docs) {
+          if (isDriverOfferHandled(d.id, user.uid)) continue;
+          const data = d.data() as {
+            customerName?: string;
+            customerPhoto?: string;
+            pickupName?: string;
+            dropoffName?: string;
+            priceZmw?: number;
+            status?: string;
+            driverId?: string;
+            currentOfferDriverId?: string;
+            offerExpiresAt?: number;
+            notificationSent?: boolean;
+            notifiedDriverIds?: string[];
+            createdAt?: { toMillis?: () => number } | number;
+          };
+          if (data.status !== 'offered' || data.currentOfferDriverId !== user.uid) continue;
+          if (data.driverId) continue;
+          const exp = Number(data.offerExpiresAt) || 0;
+          if (exp > 0 && exp <= now - 15_000) continue;
+          const createdAtMs =
+            typeof data.createdAt === 'number'
+              ? data.createdAt
+              : typeof data.createdAt?.toMillis === 'function'
+                ? data.createdAt.toMillis()
+                : 0;
+          const alreadyNotifiedInDb = Boolean(
+            data.notificationSent &&
+              Array.isArray(data.notifiedDriverIds) &&
+              data.notifiedDriverIds.includes(user.uid)
+          );
+          candidates.push({
+            id: d.id,
+            customerName: data.customerName || 'Passenger',
+            customerPhoto: data.customerPhoto,
+            pickupName: data.pickupName || 'Pickup',
+            dropoffName: data.dropoffName || 'Destination',
+            priceZmw: Number(data.priceZmw) || 0,
+            offerExpiresAt: exp,
+            createdAtMs,
+            alreadyNotifiedInDb,
+          });
+        }
+        if (candidates.length === 0) {
           setBackgroundDriverOffer(null);
           return;
         }
+        candidates.sort((a, b) => (b.offerExpiresAt || b.createdAtMs) - (a.offerExpiresAt || a.createdAtMs));
+        const best = candidates[0];
         setBackgroundDriverOffer({
-          id: d.id,
-          customerName: data.customerName || 'Passenger',
-          pickupName: data.pickupName || 'Pickup',
-          dropoffName: data.dropoffName || 'Destination',
-          priceZmw: Number(data.priceZmw) || 0,
+          id: best.id,
+          customerName: best.customerName,
+          pickupName: best.pickupName,
+          dropoffName: best.dropoffName,
+          priceZmw: best.priceZmw,
         });
+
+        // One-shot background phone ring + OS notification even when driver is on another tab or app is backgrounded
+        if (!best.alreadyNotifiedInDb && !hasDriverAlertedOffer(best.id, user.uid)) {
+          markDriverOfferAlerted(best.id, user.uid);
+          emitDriverAudioEvent({
+            type: 'incoming_offer',
+            rideId: best.id,
+            customerName: best.customerName,
+            priceZmw: best.priceZmw,
+            pickupName: best.pickupName,
+            dropoffName: best.dropoffName,
+            customerPhoto: best.customerPhoto,
+            onNotificationOpen: () => {
+              setBackgroundDriverOffer(null);
+              setPendingDriverOfferRideId(best.id);
+              navigateToPage('driver');
+            },
+          });
+        }
       },
       () => {
         setBackgroundDriverOffer(null);
       }
     );
-    return unsub;
-  }, [user, page]);
+    return () => {
+      window.removeEventListener(DRIVER_OFFER_HANDLED_EVENT, handleOfferLocked);
+      unsub();
+    };
+  }, [user, page, navigateToPage]);
 
   useEffect(() => {
     notifyParentWindow({ type: 'ready', page });

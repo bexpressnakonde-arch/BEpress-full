@@ -14,12 +14,14 @@ import {
 } from 'firebase/firestore';
 import {
   AlertTriangle,
+  BellRing,
   Crosshair,
   Navigation,
   Power,
   RefreshCw,
   Search,
   Upload,
+  Volume2,
 } from 'lucide-react';
 import { RealIcon } from './RealIcon';
 import {
@@ -92,6 +94,7 @@ import {
   subscribeToGpsPermissionChanges,
 } from '../utils/liveGpsTracker';
 import {
+  DRIVER_OFFER_HANDLED_EVENT,
   hasDriverAlertedOffer,
   isDriverOfferHandled,
   markDriverOfferAlerted,
@@ -102,10 +105,16 @@ import {
   startDeviceOrientationTracker,
 } from '../utils/deviceOrientationTracker';
 import {
+  type DriverBackgroundStatus,
+  disableDriverBackgroundStandby,
   emitDriverAudioEvent,
+  enableDriverBackgroundStandby,
+  getDriverBackgroundStatus,
   primeDriverAudioChannel,
   setDriverAudioChannelOnline,
   setDriverAudioMuted,
+  subscribeDriverBackgroundStatus,
+  testDriverBackgroundRing,
 } from '../utils/driverAudioChannel';
 import {
   buildAcceptDispatchTransition,
@@ -235,6 +244,14 @@ export function DriverView({
   const [acceptingOfferBusy, setAcceptingOfferBusy] = useState(false);
   const [pickupCommandBusy, setPickupCommandBusy] = useState(false);
   const [pickupLandmarks, setPickupLandmarks] = useState<string[]>([]);
+  const [bgStandbyStatus, setBgStandbyStatus] = useState<DriverBackgroundStatus>(() =>
+    getDriverBackgroundStatus()
+  );
+  const [bgActionBusy, setBgActionBusy] = useState(false);
+
+  useEffect(() => {
+    return subscribeDriverBackgroundStatus(setBgStandbyStatus);
+  }, []);
 
   const customMapObjects = useMemo<MapRouteObjectRef[]>(() => {
     const buildingRefs: MapRouteObjectRef[] = Array.isArray(cartography?.buildings)
@@ -537,17 +554,39 @@ export function DriverView({
           setFocusedOfferRideId(null);
           return;
         }
-        if (ride.status === 'offered' && ride.currentOfferDriverId === user.uid && !activeTripRef.current) {
+        if (
+          ride.status === 'offered' &&
+          ride.currentOfferDriverId === user.uid &&
+          !ride.driverId &&
+          !activeTripRef.current
+        ) {
+          const now = Date.now();
+          const rawExp = Number(ride.offerExpiresAt) || 0;
+          if (rawExp > 0 && rawExp <= now - 15_000) {
+            markDriverOfferHandled(ride.id, user.uid, 'expired');
+            dismissIncomingOfferAlerts();
+            if (incomingOfferIdRef.current === ride.id) {
+              incomingOfferIdRef.current = null;
+              offerLocalDeadlineRef.current = null;
+              setIncomingOffer(null);
+            }
+            setFocusedOfferRideId(null);
+            return;
+          }
           if (incomingOfferIdRef.current !== ride.id) {
             incomingOfferIdRef.current = ride.id;
             setRingMuted(false);
           }
           if (offerLocalDeadlineRef.current?.offerId !== ride.id) {
-            const now = Date.now();
-            const raw = Number(ride.offerExpiresAt) || now + 60_000;
+            const effectiveExp =
+              rawExp > now
+                ? Math.min(now + 65_000, rawExp)
+                : rawExp > 0
+                  ? now + 10_000
+                  : now + 60_000;
             offerLocalDeadlineRef.current = {
               offerId: ride.id,
-              expiresAt: Math.max(now + 15_000, Math.min(now + 65_000, raw)),
+              expiresAt: effectiveExp,
             };
           }
           setActiveTab('dispatch');
@@ -583,11 +622,25 @@ export function DriverView({
       setIncomingOffer(null);
       return;
     }
+
+    const handleOfferLocked = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ rideId?: string; driverUid?: string }>).detail;
+      if (!detail?.rideId || (detail.driverUid && detail.driverUid !== user.uid)) return;
+      if (incomingOfferIdRef.current === detail.rideId) {
+        dismissIncomingOfferAlerts();
+        incomingOfferIdRef.current = null;
+        offerLocalDeadlineRef.current = null;
+        setIncomingOffer(null);
+        setFocusedOfferRideId((prev) => (prev === detail.rideId ? null : prev));
+      }
+    };
+    window.addEventListener(DRIVER_OFFER_HANDLED_EVENT, handleOfferLocked);
+
     const q = query(
       collection(db, 'rides'),
       where('status', '==', 'offered'),
       where('currentOfferDriverId', '==', user.uid),
-      limit(1)
+      limit(20)
     );
     const unsub = onSnapshot(
       q,
@@ -603,16 +656,46 @@ export function DriverView({
           }
           return;
         }
-        const d = snap.docs[0];
-        const offer = { id: d.id, ...(d.data() as Omit<RideRecord, 'id'>) };
 
-        // PERMANENT GUARD: If this driver already accepted, denied, cancelled, or expired this ride ID,
-        // NEVER show the incoming request popup or ringtone again!
-        if (
-          isDriverOfferHandled(offer.id, user.uid) ||
-          activeTripIdRef.current === offer.id ||
-          trackedActiveTripIdRef.current === offer.id
-        ) {
+        const now = Date.now();
+        const validOffers: Array<{ offer: RideRecord; sortTs: number }> = [];
+
+        for (const d of snap.docs) {
+          const candidate = { id: d.id, ...(d.data() as Omit<RideRecord, 'id'>) };
+
+          // PERMANENT GUARD: Never resurface handled, assigned, or already-active rides
+          if (
+            isDriverOfferHandled(candidate.id, user.uid) ||
+            activeTripIdRef.current === candidate.id ||
+            trackedActiveTripIdRef.current === candidate.id ||
+            Boolean(candidate.driverId) ||
+            candidate.status !== 'offered' ||
+            candidate.currentOfferDriverId !== user.uid
+          ) {
+            continue;
+          }
+
+          // Reject already-expired historical offers so they NEVER resurrect on reload
+          const rawExp = Number(candidate.offerExpiresAt) || 0;
+          if (rawExp > 0 && rawExp <= now - 15_000) {
+            markDriverOfferHandled(candidate.id, user.uid, 'expired');
+            continue;
+          }
+
+          const createdMs =
+            typeof (candidate.createdAt as { toMillis?: () => number } | undefined)?.toMillis ===
+            'function'
+              ? (candidate.createdAt as { toMillis: () => number }).toMillis()
+              : typeof candidate.createdAt === 'number'
+                ? candidate.createdAt
+                : 0;
+          validOffers.push({
+            offer: candidate,
+            sortTs: rawExp || createdMs || now,
+          });
+        }
+
+        if (validOffers.length === 0) {
           dismissIncomingOfferAlerts();
           incomingOfferIdRef.current = null;
           offerLocalDeadlineRef.current = null;
@@ -620,6 +703,9 @@ export function DriverView({
           setFocusedOfferRideId(null);
           return;
         }
+
+        validOffers.sort((a, b) => b.sortTs - a.sortTs);
+        const offer = validOffers[0].offer;
 
         // Only bounce a DIFFERENT incoming offer if the driver is ACTUALLY busy on another active trip
         if (activeTripRef.current && activeTripRef.current.id !== offer.id) {
@@ -631,22 +717,28 @@ export function DriverView({
           updateDoc(doc(db, 'rides', offer.id), {
             status: 'searching',
             currentOfferDriverId: '',
-            offeredDriverIds: offer.offeredDriverIds || [],
+            offeredDriverIds: Array.isArray(offer.offeredDriverIds)
+              ? offer.offeredDriverIds.slice(0, 20)
+              : [],
             notificationSent: true,
             updatedAt: serverTimestamp(),
           }).catch(() => {});
           return;
         }
 
-        // Compute a clock-skew-safe local deadline ONCE on first receipt of this offer
+        // Compute a clock-skew-safe local deadline ONCE on first receipt without ever reviving expired offers
         let localDeadline =
           offerLocalDeadlineRef.current?.offerId === offer.id
             ? offerLocalDeadlineRef.current.expiresAt
             : 0;
         if (!localDeadline) {
-          const now = Date.now();
-          const raw = Number(offer.offerExpiresAt) || now + 60_000;
-          localDeadline = Math.max(now + 55_000, Math.min(now + 65_000, raw));
+          const raw = Number(offer.offerExpiresAt) || 0;
+          localDeadline =
+            raw > now
+              ? Math.min(now + 65_000, raw)
+              : raw > 0
+                ? now + 10_000
+                : now + 60_000;
           offerLocalDeadlineRef.current = { offerId: offer.id, expiresAt: localDeadline };
         }
 
@@ -674,7 +766,10 @@ export function DriverView({
         }
       }
     );
-    return unsub;
+    return () => {
+      window.removeEventListener(DRIVER_OFFER_HANDLED_EVENT, handleOfferLocked);
+      unsub();
+    };
   }, [user, driverUid, driverStatus, subActive, driverIsOnline, dismissIncomingOfferAlerts]);
 
   // Enforce the 1-minute (60s) countdown on the driver's device using the clock-skew-safe local deadline:
@@ -1902,10 +1997,14 @@ export function DriverView({
     }
     const nextOnline = !driver?.isOnline;
     if (nextOnline) {
-      // Prime decoupled background audio channel on direct user gesture
+      // Prime decoupled background audio, OS notifications, MediaSession & Wake Lock on direct user tap
       primeDriverAudioChannel();
+      if (bgStandbyStatus.enabled) {
+        void enableDriverBackgroundStandby();
+      }
     } else {
       emitDriverAudioEvent({ type: 'silence_offer' });
+      setDriverAudioChannelOnline(false);
     }
     const safeOnlineCoord = resolveFirstValidCoord(
       latestPhoneFixRef.current
@@ -2245,6 +2344,17 @@ export function DriverView({
         : [];
     }
 
+    // Clamp pickup metrics strictly within Firestore security rule bounds (0..500 km, 1..720 mins)
+    // so remote GPS fixes or large distances NEVER trigger PERMISSION_DENIED on Accept.
+    initialPickupDistKm = Math.min(
+      500,
+      Math.max(0, Number((Number.isFinite(initialPickupDistKm) ? initialPickupDistKm : 0).toFixed(2)))
+    );
+    initialPickupEtaMins = Math.min(
+      720,
+      Math.max(1, Math.round(Number.isFinite(initialPickupEtaMins) ? initialPickupEtaMins : 2))
+    );
+
     try {
       // 1) Official Permanent Command: Accept immediately transitions to 'arriving' (LIVE BLUE PICKUP NAVIGATION)
       //    so BOTH Driver's panel and Passenger's panel launch pickup navigation with exact arrival minutes at once.
@@ -2414,18 +2524,33 @@ export function DriverView({
       }
     );
 
-    const safeDistKm =
-      typeof recalculatedRoad?.distanceKm === 'number' &&
-      Number.isFinite(recalculatedRoad.distanceKm) &&
-      recalculatedRoad.distanceKm >= 0
-        ? recalculatedRoad.distanceKm
-        : 0.2;
-    const safeEtaMins =
-      typeof recalculatedRoad?.durationMins === 'number' &&
-      Number.isFinite(recalculatedRoad.durationMins) &&
-      recalculatedRoad.durationMins > 0
-        ? Math.max(1, Math.round(recalculatedRoad.durationMins))
-        : 1;
+    const safeDistKm = Math.min(
+      500,
+      Math.max(
+        0,
+        Number(
+          (typeof recalculatedRoad?.distanceKm === 'number' &&
+          Number.isFinite(recalculatedRoad.distanceKm) &&
+          recalculatedRoad.distanceKm >= 0
+            ? recalculatedRoad.distanceKm
+            : 0.2
+          ).toFixed(2)
+        )
+      )
+    );
+    const safeEtaMins = Math.min(
+      720,
+      Math.max(
+        1,
+        Math.round(
+          typeof recalculatedRoad?.durationMins === 'number' &&
+            Number.isFinite(recalculatedRoad.durationMins) &&
+            recalculatedRoad.durationMins > 0
+            ? recalculatedRoad.durationMins
+            : 1
+        )
+      )
+    );
     const safeSteps = Array.isArray(recalculatedRoad?.steps) ? recalculatedRoad.steps : [];
     const safeLandmarks = Array.isArray(recalculatedRoad?.landmarksAlongRoute)
       ? recalculatedRoad.landmarksAlongRoute
@@ -3861,6 +3986,7 @@ export function DriverView({
               {/* Incoming Ride Offer inline backup card (strict one-shot: hidden permanently once handled) */}
               {incomingOffer &&
                 !activeTrip &&
+                !acceptingOfferBusy &&
                 !isDriverOfferHandled(incomingOffer.id, user?.uid) &&
                 driver.status === 'active' &&
                 subActive &&
@@ -4264,6 +4390,147 @@ export function DriverView({
                       <span className="truncate">{gpsNotice}</span>
                     </div>
 
+                    {/* Background Ride Alerts & Phone Ring Provision */}
+                    <div
+                      className={`rounded-2xl border p-3 space-y-2.5 transition-colors ${
+                        bgStandbyStatus.enabled && bgStandbyStatus.notificationPermission === 'granted'
+                          ? 'bg-emerald-50/70 border-emerald-300'
+                          : 'bg-white border-blue-200'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div
+                            className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                              bgStandbyStatus.enabled &&
+                              bgStandbyStatus.notificationPermission === 'granted'
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-blue-700 text-white'
+                            }`}
+                          >
+                            <BellRing className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-extrabold text-blue-950 truncate">
+                              Background Ride Alerts &amp; Phone Ring
+                            </div>
+                            <div className="text-[11px] text-slate-600">
+                              {bgStandbyStatus.enabled &&
+                              bgStandbyStatus.notificationPermission === 'granted'
+                                ? 'Active — phone rings, vibrates & alerts even while in the background'
+                                : bgStandbyStatus.notificationPermission === 'denied'
+                                  ? 'Phone notifications blocked — enable Notifications in browser site settings'
+                                  : 'Allow phone alerts & background audio so rides ring even when app is minimized'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={bgActionBusy}
+                            onClick={() => {
+                              setBgActionBusy(true);
+                              const action =
+                                bgStandbyStatus.enabled &&
+                                bgStandbyStatus.notificationPermission === 'granted'
+                                  ? disableDriverBackgroundStandby()
+                                  : enableDriverBackgroundStandby();
+                              void action
+                                .then((next) => {
+                                  setBgStandbyStatus(next);
+                                  if (next.enabled) {
+                                    setGpsNotice(
+                                      next.notificationPermission === 'granted'
+                                        ? 'Background Phone Ring & Alerts ACTIVE — new rides will ring even in the background.'
+                                        : 'Background audio standby enabled. Allow Notifications when prompted for lock-screen banners.'
+                                    );
+                                  } else {
+                                    setGpsNotice('Background standby paused.');
+                                  }
+                                })
+                                .finally(() => setBgActionBusy(false));
+                            }}
+                            className={`min-h-[36px] px-3 rounded-xl text-[11px] font-extrabold transition-colors touch-manipulation disabled:opacity-60 ${
+                              bgStandbyStatus.enabled &&
+                              bgStandbyStatus.notificationPermission === 'granted'
+                                ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                : 'bg-blue-700 hover:bg-blue-800 text-white'
+                            }`}
+                          >
+                            {bgStandbyStatus.enabled &&
+                            bgStandbyStatus.notificationPermission === 'granted'
+                              ? 'Background ON'
+                              : 'Enable Background Ring'}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={bgActionBusy}
+                            onClick={() => {
+                              setBgActionBusy(true);
+                              void testDriverBackgroundRing()
+                                .then((next) => {
+                                  setBgStandbyStatus(next);
+                                  setGpsNotice(
+                                    next.notificationPermission === 'granted'
+                                      ? 'Test ring & phone notification sent! Your device is ready for background rides.'
+                                      : 'Test ring played! Allow browser Notifications for lock-screen ride banners.'
+                                  );
+                                })
+                                .finally(() => setBgActionBusy(false));
+                            }}
+                            className="min-h-[36px] px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-800 text-[11px] font-extrabold inline-flex items-center gap-1 transition-colors touch-manipulation disabled:opacity-60"
+                          >
+                            <Volume2 className="w-3.5 h-3.5 text-blue-700" />
+                            <span>Test Ring</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                        <span
+                          className={`px-2 py-0.5 rounded-md border ${
+                            bgStandbyStatus.notificationPermission === 'granted'
+                              ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                              : bgStandbyStatus.notificationPermission === 'denied'
+                                ? 'bg-red-50 border-red-200 text-red-700'
+                                : 'bg-amber-50 border-amber-200 text-amber-900'
+                          }`}
+                        >
+                          Alerts:{' '}
+                          {bgStandbyStatus.notificationPermission === 'granted'
+                            ? 'Allowed'
+                            : bgStandbyStatus.notificationPermission === 'denied'
+                              ? 'Blocked'
+                              : 'Tap Enable'}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md border ${
+                            bgStandbyStatus.keepAliveAudioPlaying
+                              ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                              : 'bg-blue-50 border-blue-200 text-blue-800'
+                          }`}
+                        >
+                          Audio Standby: {bgStandbyStatus.keepAliveAudioPlaying ? 'Armed' : 'Ready'}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md border ${
+                            bgStandbyStatus.wakeLockActive
+                              ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                              : 'bg-slate-100 border-slate-200 text-slate-600'
+                          }`}
+                        >
+                          Keep-Awake: {bgStandbyStatus.wakeLockActive ? 'Active' : 'Auto'}
+                        </span>
+                        {!bgStandbyStatus.isStandalonePwa && (
+                          <span className="text-slate-500 font-semibold">
+                            · Tip: Install B-Express to your Home Screen for best background alerts
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
                     {/* Nakonde Keywords & Landmarks Quick-Search */}
                     <div className="space-y-2 pt-1 border-t border-blue-100">
                       <label className="block text-[11px] font-bold text-blue-950">
@@ -4613,16 +4880,41 @@ export function DriverView({
       )}
 
       {/* Larger B-Express 3D Navigation Map Positioned BELOW Driver Controls */}
-      <div ref={driverMapSectionRef} className="bg-white border border-blue-200 rounded-3xl overflow-hidden shadow-sm">
-        <div className="px-4 sm:px-5 py-3 border-b border-blue-100 flex items-center justify-between">
-          <span className="text-xs font-extrabold text-blue-950">
-            B-Express 3D Live Navigation & Stand Map
-          </span>
-          <span className="text-[11px] font-semibold text-blue-700">
-            {isTripStarted
-              ? `En Route to Destination · ~${routeMetrics?.durationMins ?? activeTrip?.durationMins ?? 2} mins`
+      <div
+        ref={driverMapSectionRef}
+        className={`bg-white border-2 rounded-3xl overflow-hidden shadow-sm transition-colors ${
+          isTripStarted
+            ? 'border-emerald-600'
+            : activeTrip
+              ? 'border-blue-600'
+              : 'border-blue-200'
+        }`}
+      >
+        <div
+          className={`px-4 sm:px-5 py-3 border-b flex flex-wrap items-center justify-between gap-2 transition-colors ${
+            isTripStarted
+              ? 'bg-emerald-600 text-white border-emerald-700'
               : activeTrip
-                ? `Direct Pickup Navigation · ~${driverPickupEtaMins ?? 2} ${(driverPickupEtaMins ?? 2) === 1 ? 'min' : 'mins'} away`
+                ? 'bg-blue-700 text-white border-blue-800'
+                : 'bg-white text-blue-950 border-blue-100'
+          }`}
+        >
+          <span className="text-xs font-extrabold">
+            {isTripStarted
+              ? 'GREEN DESTINATION NAVIGATION · Ride Started'
+              : activeTrip
+                ? 'BLUE PICKUP NAVIGATION · Pick Up Customer'
+                : 'B-Express 3D Live Navigation & Stand Map'}
+          </span>
+          <span
+            className={`text-[11px] font-bold ${
+              activeTrip ? 'text-white/95' : 'text-blue-700'
+            }`}
+          >
+            {isTripStarted
+              ? `Following GREEN Route to ${activeTrip?.dropoffName || 'Destination'} · ~${routeMetrics?.durationMins ?? activeTrip?.durationMins ?? 2} mins`
+              : activeTrip
+                ? `Following BLUE Route to ${activeTrip?.pickupName || 'Pickup'} · ~${activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 2} ${(activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 2) === 1 ? 'min' : 'mins'} away`
                 : 'Tap map to set stand'}
           </span>
         </div>
@@ -4739,10 +5031,10 @@ export function DriverView({
                 isTripStarted={Boolean(isTripStarted)}
                 title={
                   isTripStarted
-                    ? 'En Route to Destination · Green Navigation'
-                    : 'Your Pickup Ride Is On · Direct Pickup'
+                    ? 'En Route to Destination · Live Green Navigation'
+                    : 'Pick Up Customer · Live Blue Navigation'
                 }
-                subtitle={`${routeMetrics?.distanceKm ?? 0} km · ~${isTripStarted ? routeMetrics?.durationMins ?? 1 : driverPickupEtaMins ?? routeMetrics?.durationMins ?? 1} mins`}
+                subtitle={`${routeMetrics?.distanceKm ?? 0} km · ~${isTripStarted ? routeMetrics?.durationMins ?? 1 : activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? routeMetrics?.durationMins ?? 1} mins`}
                 destinationName={isTripStarted ? activeTrip?.dropoffName : activeTrip?.pickupName}
                 destinationCoords={navDest}
                 userLocation={currentDriverCoords}
@@ -4764,6 +5056,7 @@ export function DriverView({
     {/* TOP-OF-SCREEN RINGING RIDE REQUEST OVERLAY (Strict One-Shot: permanently hidden once handled) */}
     {incomingOffer &&
       !activeTrip &&
+      !acceptingOfferBusy &&
       !isDriverOfferHandled(incomingOffer.id, user?.uid) &&
       driver.status === 'active' &&
       subActive &&
