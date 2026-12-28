@@ -479,9 +479,9 @@ export function speakApproachingDriver(
 ): void {
   const safeMins = Math.max(1, Math.round(Number.isFinite(etaMins) ? etaMins : 1));
   const minsText = safeMins === 1 ? '1 minute' : `${safeMins} minutes`;
-  const namePart = driverName.trim() ? `, ${driverName.trim()},` : '';
+  const namePart = driverName.trim() ? ` ${driverName.trim()}` : '';
   speakNavigationText(
-    `Congratulations! Your driver${namePart} is coming now. Please wait about ${minsText} for pickup.`,
+    `Your driver${namePart} is on the way. The driver will arrive for pickup in ${minsText}.`,
     { enabled, chime: 'start', force: true }
   );
 }

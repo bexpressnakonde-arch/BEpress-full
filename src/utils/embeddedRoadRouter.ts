@@ -3,6 +3,12 @@ import type { LatLngLiteral, RouteStep, VehicleType } from '../types';
 import type { MapPolylineFeature } from './nakondeCartography';
 import { computeBearingDegrees, normalizeGeoCoord } from './phoneLocation';
 
+export interface MapRouteObjectRef {
+  name?: string;
+  lat?: number;
+  lng?: number;
+}
+
 export interface EmbeddedRoadRouteResult {
   polylinePoints: LatLngLiteral[];
   roadPolylinePoints: LatLngLiteral[];
@@ -15,6 +21,7 @@ export interface EmbeddedRoadRouteResult {
   originSnapMeters: number;
   destinationSnapMeters: number;
   roadNamesUsed: string[];
+  landmarksAlongRoute?: string[];
 }
 
 export interface EmbeddedRoadSnapResult {
@@ -281,11 +288,37 @@ export function computeEmbeddedRoadRoute(
     vehicleType?: VehicleType;
     destinationName?: string;
     maxSnapMeters?: number;
+    mapObjects?: MapRouteObjectRef[];
   }
 ): EmbeddedRoadRouteResult {
   const vehicleType = options?.vehicleType ?? 'car';
   const destinationName = options?.destinationName || 'destination';
   const maxSnapMeters = options?.maxSnapMeters ?? 4500;
+  const validMapObjects: Array<{ name: string; coord: LatLngLiteral }> = Array.isArray(
+    options?.mapObjects
+  )
+    ? options.mapObjects
+        .map((obj) => {
+          const coord = normalizeGeoCoord({ lat: obj?.lat, lng: obj?.lng });
+          const cleanName = typeof obj?.name === 'string' ? obj.name.trim() : '';
+          return coord && cleanName ? { name: cleanName, coord } : null;
+        })
+        .filter((x): x is { name: string; coord: LatLngLiteral } => Boolean(x))
+    : [];
+
+  const findNearestMapObject = (point: LatLngLiteral, maxMeters = 180): string | null => {
+    if (validMapObjects.length === 0) return null;
+    let bestName: string | null = null;
+    let bestMeters = maxMeters;
+    for (const obj of validMapObjects) {
+      const distM = haversineKm(point, obj.coord) * 1000;
+      if (Number.isFinite(distM) && distM <= bestMeters) {
+        bestMeters = distM;
+        bestName = obj.name;
+      }
+    }
+    return bestName;
+  };
 
   const origin = normalizeGeoCoord(rawOrigin);
   const destination = normalizeGeoCoord(rawDestination);
@@ -762,11 +795,31 @@ export function computeEmbeddedRoadRoute(
     }
   }
 
+  const landmarksAlongRoute: string[] = [];
+  const pushLandmark = (lm: string | null) => {
+    if (!lm) return;
+    if (!landmarksAlongRoute.includes(lm) && landmarksAlongRoute.length < 5) {
+      landmarksAlongRoute.push(lm);
+    }
+  };
+
   for (let i = 0; i < runs.length; i += 1) {
     const run = runs[i];
+    const midPt: LatLngLiteral = {
+      lat: (run.startPt.lat + run.endPt.lat) / 2,
+      lng: (run.startPt.lng + run.endPt.lng) / 2,
+    };
+    const nearbyLandmark =
+      findNearestMapObject(midPt, 160) ?? findNearestMapObject(run.endPt, 140);
+    pushLandmark(nearbyLandmark);
+    const landmarkCue =
+      nearbyLandmark && !run.roadName.toLowerCase().includes(nearbyLandmark.toLowerCase())
+        ? ` past ${nearbyLandmark}`
+        : '';
+
     if (i === 0) {
       steps.push({
-        instruction: `Head ${compassHeadingWord(run.initialBearing)} on ${run.roadName}`,
+        instruction: `Head ${compassHeadingWord(run.initialBearing)} on ${run.roadName}${landmarkCue}`,
         distanceText: formatDistanceText(run.distanceMeters),
         distanceMeters: Math.round(run.distanceMeters),
         maneuver: 'straight',
@@ -778,7 +831,7 @@ export function computeEmbeddedRoadRoute(
     } else {
       const turn = classifyTurnManeuver(runs[i - 1].finalBearing, run.initialBearing);
       steps.push({
-        instruction: `${turn.label} ${run.roadName}`,
+        instruction: `${turn.label} ${run.roadName}${landmarkCue}`,
         distanceText: formatDistanceText(run.distanceMeters),
         distanceMeters: Math.round(run.distanceMeters),
         maneuver: turn.maneuver,
@@ -790,8 +843,14 @@ export function computeEmbeddedRoadRoute(
     }
   }
 
+  const destLandmark = findNearestMapObject(destination, 140);
+  pushLandmark(destLandmark);
+
   steps.push({
-    instruction: `Arrive at ${destinationName}`,
+    instruction:
+      destLandmark && !destinationName.toLowerCase().includes(destLandmark.toLowerCase())
+        ? `Arrive at ${destinationName} (near ${destLandmark})`
+        : `Arrive at ${destinationName}`,
     distanceText: endSnap.distanceMeters > 15 ? formatDistanceText(endSnap.distanceMeters) : '0 m',
     distanceMeters: Math.round(endSnap.distanceMeters),
     maneuver: 'arrive',
@@ -813,5 +872,6 @@ export function computeEmbeddedRoadRoute(
     originSnapMeters: Math.round(startSnap.distanceMeters),
     destinationSnapMeters: Math.round(endSnap.distanceMeters),
     roadNamesUsed,
+    landmarksAlongRoute,
   };
 }

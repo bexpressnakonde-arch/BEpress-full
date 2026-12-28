@@ -302,6 +302,9 @@ export interface RideRecord {
   offeredDriverIds: string[];
   notificationSent?: boolean;
   notifiedDriverIds?: string[];
+  pickupEtaMins?: number;
+  pickupDistanceKm?: number;
+  pickupRouteMode?: 'pending_choice' | 'go_pick_customer' | 'navigation_route';
   paymentMethod: 'pending' | 'cash' | 'momo';
   paidMarkedByDriver: boolean;
   rating: number;

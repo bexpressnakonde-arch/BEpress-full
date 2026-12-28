@@ -15,7 +15,9 @@ import {
 import {
   AlertTriangle,
   Crosshair,
+  Navigation,
   Power,
+  RefreshCw,
   Search,
   Upload,
 } from 'lucide-react';
@@ -103,11 +105,12 @@ import {
   buildAcceptDispatchTransition,
   buildPickupConfirmedTransition,
   evaluateDriverDispatchResponse,
+  formatDriverArrivalCountdownMessage,
   getDispatchRideState,
   type DispatchDecision,
 } from '../utils/rideDispatchController';
 import { useResolvedMapCartography } from '../hooks/useMapCartography';
-import { computeEmbeddedRoadRoute } from '../utils/embeddedRoadRouter';
+import { computeEmbeddedRoadRoute, type MapRouteObjectRef } from '../utils/embeddedRoadRouter';
 
 interface DriverViewProps {
   user: User | null;
@@ -224,6 +227,26 @@ export function DriverView({
   const [navEndSignal, setNavEndSignal] = useState(0);
   const [ringMuted, setRingMuted] = useState(false);
   const [acceptingOfferBusy, setAcceptingOfferBusy] = useState(false);
+  const [pickupCommandBusy, setPickupCommandBusy] = useState(false);
+  const [pickupLandmarks, setPickupLandmarks] = useState<string[]>([]);
+
+  const customMapObjects = useMemo<MapRouteObjectRef[]>(() => {
+    const buildingRefs: MapRouteObjectRef[] = Array.isArray(cartography?.buildings)
+      ? cartography.buildings.map((b) => ({
+          name: b?.name,
+          lat: b?.lat,
+          lng: b?.lng,
+        }))
+      : [];
+    const placeRefs: MapRouteObjectRef[] = Array.isArray(cartography?.places)
+      ? cartography.places.map((p) => ({
+          name: p?.name,
+          lat: p?.lat,
+          lng: p?.lng,
+        }))
+      : [];
+    return [...buildingRefs, ...placeRefs];
+  }, [cartography?.buildings, cartography?.places]);
 
   // Subscription plan request state (Admin directly activates driver & starts countdown)
   const [selectedPlan, setSelectedPlan] = useState<SubscriptionPlan>('weekly');
@@ -2029,32 +2052,35 @@ export function DriverView({
   const handleDriverOfferResponse = async (rawResponse: unknown): Promise<DispatchDecision> => {
     const decision = evaluateDriverDispatchResponse(rawResponse);
 
+    // DENY (or any non-accept response): permanently cancel this ride until a customer books a new ride
     if (decision !== 'Confirmed') {
       const declinedOfferId = incomingOffer?.id;
-      if (!declinedOfferId) return 'Reassigning';
+      if (!declinedOfferId) return 'Cancelled';
       // Silence alerts asynchronously via decoupled audio channel
       dismissIncomingOfferAlerts();
       const declinedOfferIds = Array.isArray(incomingOffer?.offeredDriverIds)
         ? incomingOffer.offeredDriverIds.filter((id): id is string => typeof id === 'string')
         : [];
+      offerLocalDeadlineRef.current = null;
       setIncomingOffer(null);
-      setGpsNotice('Reassigning · Looking for the next nearest approved driver.');
+      setPickupLandmarks([]);
+      setGpsNotice('Ride denied and permanently cancelled. You remain online for new ride requests.');
       try {
         await updateDoc(doc(db, 'rides', declinedOfferId), {
-          status: 'searching',
+          status: 'cancelled',
           currentOfferDriverId: '',
           offeredDriverIds: declinedOfferIds.slice(0, 20),
-          notificationSent: false,
+          notificationSent: true,
           updatedAt: serverTimestamp(),
         });
       } catch (err) {
         // Gracefully ignore if customer already cancelled or offer expired
         const msg = err instanceof Error ? err.message.toLowerCase() : '';
         if (!msg.includes('permission') && !msg.includes('not-found')) {
-          console.warn('Reassign offer failed:', err);
+          console.warn('Cancel denied offer skipped:', err);
         }
       }
-      return 'Reassigning';
+      return 'Cancelled';
     }
 
     const acceptedOffer = incomingOffer;
@@ -2071,7 +2097,7 @@ export function DriverView({
       activeTrip ||
       acceptingOfferBusy
     ) {
-      return 'Reassigning';
+      return 'Cancelled';
     }
 
     // Decoupled audio preparation on user tap: never blocks or throws into ride data mutation
@@ -2090,6 +2116,61 @@ export function DriverView({
     const safeCustomerName = String(acceptedOffer?.customerName || 'Passenger');
     const safePickupName = String(acceptedOffer?.pickupName || 'Pickup Location');
 
+    // Calculate initial pickup ETA & distance along the custom app map roads + map objects
+    const driverPosNow = resolveFirstValidCoord(
+      latestPhoneFixRef.current
+        ? { lat: latestPhoneFixRef.current?.lat, lng: latestPhoneFixRef.current?.lng }
+        : null,
+      liveDriverCoords,
+      driver ? { lat: driver?.lat, lng: driver?.lng } : null
+    );
+    const pickupCoord = normalizeGeoCoord({
+      lat: acceptedOffer?.pickupLat,
+      lng: acceptedOffer?.pickupLng,
+    });
+
+    const fallbackDurationRaw = Number(acceptedOffer?.durationMins);
+    let initialPickupEtaMins =
+      Number.isFinite(fallbackDurationRaw) && fallbackDurationRaw > 0
+        ? Math.max(1, Math.round(fallbackDurationRaw))
+        : 2;
+    const fallbackDistanceRaw = Number(acceptedOffer?.distanceKm);
+    let initialPickupDistKm =
+      Number.isFinite(fallbackDistanceRaw) && fallbackDistanceRaw >= 0
+        ? fallbackDistanceRaw
+        : 0;
+    let initialSteps: RouteMetrics['steps'] = [];
+    let initialSnapped = false;
+    let initialLandmarks: string[] = [];
+
+    if (driverPosNow && pickupCoord) {
+      const pickupRoad = computeEmbeddedRoadRoute(
+        driverPosNow,
+        pickupCoord,
+        cartography?.roads ?? [],
+        {
+          vehicleType: resolvedDriverVehicleType,
+          destinationName: safePickupName,
+          mapObjects: customMapObjects,
+        }
+      );
+      if (typeof pickupRoad?.distanceKm === 'number' && Number.isFinite(pickupRoad.distanceKm)) {
+        initialPickupDistKm = pickupRoad.distanceKm;
+      }
+      if (
+        typeof pickupRoad?.durationMins === 'number' &&
+        Number.isFinite(pickupRoad.durationMins) &&
+        pickupRoad.durationMins > 0
+      ) {
+        initialPickupEtaMins = Math.max(1, Math.round(pickupRoad.durationMins));
+      }
+      initialSteps = Array.isArray(pickupRoad?.steps) ? pickupRoad.steps : [];
+      initialSnapped = Boolean(pickupRoad?.snappedToEmbeddedNetwork);
+      initialLandmarks = Array.isArray(pickupRoad?.landmarksAlongRoute)
+        ? pickupRoad.landmarksAlongRoute
+        : [];
+    }
+
     try {
       // 1) Pure Ride Data Processing: commit acceptance directly to Firestore first
       await updateDoc(doc(db, 'rides', acceptedOfferId), {
@@ -2104,6 +2185,9 @@ export function DriverView({
         driverPhoto: safeDriverPhoto,
         currentOfferDriverId: '',
         notificationSent: true,
+        pickupEtaMins: initialPickupEtaMins,
+        pickupDistanceKm: initialPickupDistKm,
+        pickupRouteMode: 'pending_choice',
         updatedAt: serverTimestamp(),
       });
 
@@ -2119,7 +2203,7 @@ export function DriverView({
         }),
       ]);
 
-      // Optimistically set activeTrip & direct doc tracking so pickup navigation starts immediately
+      // Optimistically set activeTrip & direct doc tracking so the Post-Accept Command Panel opens immediately
       const optimisticAcceptedTrip: RideRecord = {
         ...acceptedOffer,
         status: 'accepted',
@@ -2133,6 +2217,9 @@ export function DriverView({
         driverPhoto: safeDriverPhoto,
         currentOfferDriverId: '',
         notificationSent: true,
+        pickupEtaMins: initialPickupEtaMins,
+        pickupDistanceKm: initialPickupDistKm,
+        pickupRouteMode: 'pending_choice',
       };
       activeTripIdRef.current = acceptedOfferId;
       trackedActiveTripIdRef.current = acceptedOfferId;
@@ -2148,103 +2235,192 @@ export function DriverView({
       offerLocalDeadlineRef.current = null;
       setIncomingOffer(null);
       setActiveTrip(optimisticAcceptedTrip);
-
-      // 2) Null-safe Coordinate & Road-Metric Calculation (strictly guarded against undefined/NaN)
-      const driverPosNow = resolveFirstValidCoord(
-        liveDriverCoords,
-        driver ? { lat: driver?.lat, lng: driver?.lng } : null
-      );
-      const pickupCoord = normalizeGeoCoord({
-        lat: acceptedOffer?.pickupLat,
-        lng: acceptedOffer?.pickupLng,
+      setPickupLandmarks(initialLandmarks);
+      setRouteMetrics({
+        distanceKm: initialPickupDistKm,
+        durationMins: initialPickupEtaMins,
+        source: initialSnapped ? 'google_routes' : 'direct_estimate',
+        steps: initialSteps,
       });
-
-      const fallbackDurationRaw = Number(acceptedOffer?.durationMins);
-      let pickupEtaMins =
-        Number.isFinite(fallbackDurationRaw) && fallbackDurationRaw > 0
-          ? Math.max(1, Math.round(fallbackDurationRaw))
-          : 2;
-      const fallbackDistanceRaw = Number(acceptedOffer?.distanceKm);
-      const safeFallbackDistance =
-        Number.isFinite(fallbackDistanceRaw) && fallbackDistanceRaw >= 0
-          ? fallbackDistanceRaw
-          : 0;
-
-      if (driverPosNow && pickupCoord) {
-        const pickupRoad = computeEmbeddedRoadRoute(
-          driverPosNow,
-          pickupCoord,
-          cartography?.roads ?? [],
-          {
-            vehicleType: resolvedDriverVehicleType,
-            destinationName: safePickupName,
-          }
-        );
-        const safeRoadDistance =
-          typeof pickupRoad?.distanceKm === 'number' && Number.isFinite(pickupRoad.distanceKm)
-            ? pickupRoad.distanceKm
-            : safeFallbackDistance;
-        const safeRoadDuration =
-          typeof pickupRoad?.durationMins === 'number' &&
-          Number.isFinite(pickupRoad.durationMins) &&
-          pickupRoad.durationMins > 0
-            ? Math.max(1, Math.round(pickupRoad.durationMins))
-            : pickupEtaMins;
-        pickupEtaMins = safeRoadDuration;
-        setRouteMetrics({
-          distanceKm: safeRoadDistance,
-          durationMins: safeRoadDuration,
-          source: pickupRoad?.snappedToEmbeddedNetwork ? 'google_routes' : 'direct_estimate',
-          steps: Array.isArray(pickupRoad?.steps) ? pickupRoad.steps : [],
-        });
-      } else {
-        setRouteMetrics({
-          distanceKm: safeFallbackDistance,
-          durationMins: pickupEtaMins,
-          source: 'direct_estimate',
-          steps: [],
-        });
-      }
 
       const acceptTransition = buildAcceptDispatchTransition({
         driverName: safeDriverName,
         pickupName: safePickupName,
-        etaMins: pickupEtaMins,
+        etaMins: initialPickupEtaMins,
       });
       setActiveTab('dispatch');
       setVoiceNavActive(Boolean(acceptTransition?.navigationEnabled));
-      setNavStartSignal((prev) => prev + 1);
       setGpsNotice(
-        `Your pickup ride is on! Start moving to ${safeCustomerName} at ${safePickupName} (~${pickupEtaMins} ${pickupEtaMins === 1 ? 'min' : 'mins'} away).`
+        `Ride accepted for ${safeCustomerName}! Choose "Go Pick Customer" or "Start Navigation Route" below.`
       );
 
-      // 3) Decoupled Asynchronous Voice Announcement (scheduled independently off the ride mutation stack)
+      // Decoupled asynchronous voice confirmation
       emitDriverAudioEvent({
         type: 'ride_accepted',
         customerName: safeCustomerName,
         pickupName: safePickupName,
-        etaMins: pickupEtaMins,
+        etaMins: initialPickupEtaMins,
       });
 
-      window.setTimeout(() => {
-        driverMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 260);
       return 'Confirmed';
     } catch (err) {
       const msg = err instanceof Error ? err.message.toLowerCase() : '';
       if (msg.includes('permission') || msg.includes('not-found')) {
-        // Offer was cancelled by customer or already switched after 1-minute timeout — handle gracefully
         dismissIncomingOfferAlerts();
         offerLocalDeadlineRef.current = null;
         setIncomingOffer(null);
-        setGpsNotice('Reassigning · This ride request was cancelled or switched to another driver.');
+        setGpsNotice('This ride request was already cancelled or closed.');
       } else {
-        console.error('Accept offer failed:', err);
-        setGpsNotice('Reassigning · Could not confirm ride right now. Please try again.');
+        console.warn('Accept offer interrupted:', err);
+        setGpsNotice('Could not confirm ride right now. Please tap ACCEPT again.');
       }
-      return 'Reassigning';
+      return 'Cancelled';
     } finally {
       setAcceptingOfferBusy(false);
+    }
+  };
+
+  /**
+   * Executes the driver's chosen post-accept command:
+   * - 'go_pick_customer': Recalculates live navigation movements on the custom app map using
+   *   embedded roads, custom map objects/landmarks, and live driver/customer coordinates,
+   *   draws the route on the map, and sends the customer the exact calculated arrival minutes.
+   * - 'navigation_route': Starts full live turn-by-turn navigation along the custom map roads
+   *   and objects and notifies the customer with the recalculated pickup arrival minutes.
+   */
+  const handleDriverPickupCommand = async (mode: 'go_pick_customer' | 'navigation_route') => {
+    const tripId = activeTrip?.id;
+    const driverUid = user?.uid;
+    if (!activeTrip || !tripId || !driverUid || pickupCommandBusy || tripActionBusy) return;
+
+    primeDriverAudioChannel();
+    setPickupCommandBusy(true);
+
+    const safeCustomerName = String(activeTrip?.customerName || 'Passenger');
+    const safePickupName = String(activeTrip?.pickupName || 'Pickup Location');
+    const resolvedVehicle: VehicleType = driver?.vehicleType || activeTrip?.driverVehicleType || 'car';
+
+    // Fresh driver coordinates + fresh customer coordinates (live feed first, fallback to booked pin)
+    const driverCoordNow = resolveFirstValidCoord(
+      latestPhoneFixRef.current
+        ? { lat: latestPhoneFixRef.current?.lat, lng: latestPhoneFixRef.current?.lng }
+        : null,
+      liveDriverCoords,
+      driver ? { lat: driver?.lat, lng: driver?.lng } : null,
+      NAKONDE_CENTER
+    )!;
+
+    const custId = activeTrip?.customerId;
+    const custLive = custId ? liveBackendLocations?.[custId] : undefined;
+    const custLiveCoord =
+      custLive && custLive?.role === 'customer' && Date.now() - (custLive?.updatedAt ?? 0) <= 90_000
+        ? normalizeGeoCoord({ lat: custLive?.lat, lng: custLive?.lng })
+        : null;
+    const bookedPickupCoord = normalizeGeoCoord({
+      lat: activeTrip?.pickupLat,
+      lng: activeTrip?.pickupLng,
+    });
+    const customerCoordNow =
+      resolveFirstValidCoord(custLiveCoord, bookedPickupCoord, NAKONDE_CENTER)!;
+
+    // Recalculate movement route strictly on our custom app map roads + map objects/landmarks
+    const recalculatedRoad = computeEmbeddedRoadRoute(
+      driverCoordNow,
+      customerCoordNow,
+      cartography?.roads ?? [],
+      {
+        vehicleType: resolvedVehicle,
+        destinationName: safePickupName,
+        mapObjects: customMapObjects,
+      }
+    );
+
+    const safeDistKm =
+      typeof recalculatedRoad?.distanceKm === 'number' &&
+      Number.isFinite(recalculatedRoad.distanceKm) &&
+      recalculatedRoad.distanceKm >= 0
+        ? recalculatedRoad.distanceKm
+        : 0.2;
+    const safeEtaMins =
+      typeof recalculatedRoad?.durationMins === 'number' &&
+      Number.isFinite(recalculatedRoad.durationMins) &&
+      recalculatedRoad.durationMins > 0
+        ? Math.max(1, Math.round(recalculatedRoad.durationMins))
+        : 1;
+    const safeSteps = Array.isArray(recalculatedRoad?.steps) ? recalculatedRoad.steps : [];
+    const safeLandmarks = Array.isArray(recalculatedRoad?.landmarksAlongRoute)
+      ? recalculatedRoad.landmarksAlongRoute
+      : [];
+
+    setRouteMetrics({
+      distanceKm: safeDistKm,
+      durationMins: safeEtaMins,
+      source: recalculatedRoad?.snappedToEmbeddedNetwork ? 'google_routes' : 'direct_estimate',
+      steps: safeSteps,
+    });
+    setPickupLandmarks(safeLandmarks);
+
+    try {
+      await updateDoc(doc(db, 'rides', tripId), {
+        status: 'arriving',
+        pickupEtaMins: safeEtaMins,
+        pickupDistanceKm: safeDistKm,
+        pickupRouteMode: mode,
+        updatedAt: serverTimestamp(),
+      });
+
+      setActiveTrip((prev) =>
+        prev && prev.id === tripId
+          ? {
+              ...prev,
+              status: 'arriving',
+              pickupEtaMins: safeEtaMins,
+              pickupDistanceKm: safeDistKm,
+              pickupRouteMode: mode,
+            }
+          : prev
+      );
+
+      setActiveTab('dispatch');
+      setVoiceNavActive(true);
+      setNavStartSignal((prev) => prev + 1);
+
+      const arrivalMsg = formatDriverArrivalCountdownMessage(safeEtaMins);
+      const landmarkHint =
+        safeLandmarks.length > 0 ? ` via ${safeLandmarks.slice(0, 2).join(', ')}` : '';
+      setGpsNotice(
+        mode === 'go_pick_customer'
+          ? `Go Pick Customer active${landmarkHint} (${safeDistKm} km) · Customer notified: "${arrivalMsg}".`
+          : `Navigation Route started to ${safePickupName}${landmarkHint} (${safeDistKm} km) · Customer notified: "${arrivalMsg}".`
+      );
+
+      // Decoupled background voice prompt
+      emitDriverAudioEvent({
+        type: 'ride_accepted',
+        customerName: safeCustomerName,
+        pickupName: safePickupName,
+        etaMins: safeEtaMins,
+      });
+
+      window.setTimeout(() => {
+        driverMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 220);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (msg.includes('permission') || msg.includes('not-found')) {
+        activeTripIdRef.current = null;
+        clearTrackedTripSession(driverUid);
+        emitDriverAudioEvent({ type: 'stop_all' });
+        setVoiceNavActive(false);
+        setActiveTrip(null);
+        setPickupLandmarks([]);
+        setGpsNotice('This ride was cancelled or closed. You remain online for new rides.');
+      } else {
+        console.warn('Pickup command update skipped:', err);
+        setGpsNotice('Could not start pickup route right now. Please tap again.');
+      }
+    } finally {
+      setPickupCommandBusy(false);
     }
   };
 
@@ -3645,16 +3821,17 @@ export function DriverView({
                     <button
                       type="button"
                       onClick={handleRejectOffer}
-                      className="min-h-[44px] bg-white border border-blue-200 hover:bg-blue-50 text-blue-900 font-bold text-sm rounded-xl transition-colors"
+                      className="min-h-[44px] bg-red-50 border border-red-200 hover:bg-red-100 text-red-700 font-extrabold text-sm rounded-xl transition-colors"
                     >
-                      REJECT
+                      DENY &amp; CANCEL
                     </button>
                     <button
                       type="button"
+                      disabled={acceptingOfferBusy}
                       onClick={handleAcceptOffer}
-                      className="min-h-[44px] bg-blue-700 hover:bg-blue-800 text-white font-extrabold text-sm rounded-xl transition-colors"
+                      className="min-h-[44px] bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white font-extrabold text-sm rounded-xl transition-colors"
                     >
-                      ACCEPT
+                      {acceptingOfferBusy ? 'ACCEPTING...' : 'ACCEPT'}
                     </button>
                   </div>
                 </div>
@@ -3670,11 +3847,16 @@ export function DriverView({
                   <div className="flex items-center justify-between">
                     <span
                       className={`text-xs font-extrabold px-2.5 py-1 rounded-lg text-white ${
-                        isTripStarted ? 'bg-emerald-600' : 'bg-blue-700'
+                        isTripStarted
+                          ? 'bg-emerald-600'
+                          : activeTrip.status === 'arriving'
+                            ? 'bg-blue-700'
+                            : 'bg-indigo-700'
                       }`}
                     >
-                      {activeTrip.status === 'accepted' && `${getDispatchRideState(activeTrip.status)} · Pickup Navigation`}
-                      {activeTrip.status === 'arriving' && `${getDispatchRideState(activeTrip.status)} · At Pickup`}
+                      {activeTrip.status === 'accepted' && 'Ride Accepted · Choose Command'}
+                      {activeTrip.status === 'arriving' &&
+                        `En Route to Pickup · ~${activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1} ${(activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1) === 1 ? 'min' : 'mins'}`}
                       {activeTrip.status === 'in_progress' && `${getDispatchRideState(activeTrip.status)} · Green Navigation`}
                       {activeTrip.status === 'completed' && 'Trip Ended · Confirm Payment'}
                     </span>
@@ -3692,6 +3874,81 @@ export function DriverView({
                       </div>
                     </div>
                   </div>
+
+                  {/* Post-Accept Driver Command Panel: Choose Go Pick Customer OR Start Navigation Route */}
+                  {(activeTrip.status === 'accepted' || activeTrip.status === 'arriving') && (
+                    <div className="rounded-2xl border-2 border-blue-300 bg-gradient-to-br from-blue-50 via-white to-emerald-50/70 p-3.5 space-y-3 shadow-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-extrabold uppercase tracking-wider text-blue-900">
+                            {activeTrip.status === 'accepted'
+                              ? 'Ride Accepted — Choose Your Command'
+                              : activeTrip.pickupRouteMode === 'navigation_route'
+                                ? 'Live Navigation Route Active'
+                                : 'Going to Pick Up Customer'}
+                          </div>
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            {activeTrip.status === 'accepted'
+                              ? 'Recalculates route on your custom map roads & landmarks and notifies the customer with exact arrival minutes.'
+                              : `Customer notified: "${formatDriverArrivalCountdownMessage(activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1)}".`}
+                          </p>
+                        </div>
+                        <span className="px-2 py-1 rounded-lg bg-blue-700 text-white font-mono font-extrabold text-xs shrink-0">
+                          ~{activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1}{' '}
+                          {(activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1) === 1 ? 'min' : 'mins'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <button
+                          type="button"
+                          disabled={pickupCommandBusy || tripActionBusy}
+                          onClick={() => void handleDriverPickupCommand('go_pick_customer')}
+                          className={`min-h-[48px] px-3.5 py-2.5 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors shadow-xs disabled:opacity-60 ${
+                            activeTrip.status === 'arriving' &&
+                            activeTrip.pickupRouteMode === 'go_pick_customer'
+                              ? 'bg-blue-800 text-white ring-2 ring-blue-300'
+                              : 'bg-blue-700 hover:bg-blue-800 text-white'
+                          }`}
+                        >
+                          <Navigation className="w-4 h-4 shrink-0" />
+                          <span>
+                            {pickupCommandBusy
+                              ? 'Recalculating Route...'
+                              : activeTrip.status === 'arriving' &&
+                                  activeTrip.pickupRouteMode === 'go_pick_customer'
+                                ? 'Recalculate · Go Pick Customer'
+                                : 'Go Pick Customer'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={pickupCommandBusy || tripActionBusy}
+                          onClick={() => void handleDriverPickupCommand('navigation_route')}
+                          className={`min-h-[48px] px-3.5 py-2.5 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors shadow-xs disabled:opacity-60 ${
+                            activeTrip.status === 'arriving' &&
+                            activeTrip.pickupRouteMode === 'navigation_route'
+                              ? 'bg-emerald-700 text-white ring-2 ring-emerald-300'
+                              : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                          }`}
+                        >
+                          <RefreshCw className={`w-4 h-4 shrink-0 ${pickupCommandBusy ? 'animate-spin' : ''}`} />
+                          <span>
+                            {pickupCommandBusy
+                              ? 'Loading Map Route...'
+                              : 'Start Navigation Route'}
+                          </span>
+                        </button>
+                      </div>
+
+                      {pickupLandmarks.length > 0 && (
+                        <div className="text-[11px] bg-white/90 border border-blue-100 rounded-xl px-2.5 py-1.5 text-slate-700">
+                          <span className="font-bold text-blue-800">Custom Map Landmarks on Route:</span>{' '}
+                          {pickupLandmarks.join(' → ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Dynamic Proximity Alert Banner (Blue/Amber/Emerald/Orange) -> Green Active Navigation Banner */}
                   {activeTrip.status !== 'completed' && (
@@ -4599,15 +4856,15 @@ export function DriverView({
               <button
                 type="button"
                 onClick={handleRejectOffer}
-                className="min-h-[54px] touch-manipulation rounded-2xl bg-red-50 hover:bg-red-100 active:bg-red-200 border-2 border-red-300 text-red-700 font-extrabold text-base transition-colors"
+                className="min-h-[54px] touch-manipulation rounded-2xl bg-red-50 hover:bg-red-100 active:bg-red-200 border-2 border-red-300 text-red-700 font-extrabold text-sm sm:text-base transition-colors"
               >
-                DECLINE
+                DENY &amp; CANCEL
               </button>
               <button
                 type="button"
                 disabled={acceptingOfferBusy}
                 onClick={handleAcceptOffer}
-                className="min-h-[54px] touch-manipulation rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-extrabold text-base shadow-lg transition-colors"
+                className="min-h-[54px] touch-manipulation rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-extrabold text-sm sm:text-base shadow-lg transition-colors"
               >
                 {acceptingOfferBusy ? 'ACCEPTING...' : 'ACCEPT RIDE'}
               </button>

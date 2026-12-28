@@ -304,6 +304,7 @@ service cloud.firestore {
           'promoCode', 'promoOwnerUid', 'promoDiscountZmw', 'promoCommissionZmw', 'firstTimePromoApplied',
           'status', 'pickedUpAt', 'completedAt', 'endedLat', 'endedLng', 'endedLocationName', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
           'notificationSent', 'notifiedDriverIds',
+          'pickupEtaMins', 'pickupDistanceKm', 'pickupRouteMode',
           'paymentMethod', 'paidMarkedByDriver', 'rating', 'ratingComment',
           'createdAt', 'updatedAt'
         ]) &&
@@ -351,6 +352,9 @@ service cloud.firestore {
           data.notifiedDriverIds.size() <= 20 &&
           (data.notifiedDriverIds.size() == 0 || data.notifiedDriverIds[0] is string)
         )) &&
+        (!('pickupEtaMins' in data.keys()) || (data.pickupEtaMins is number && data.pickupEtaMins >= 0 && data.pickupEtaMins <= 720)) &&
+        (!('pickupDistanceKm' in data.keys()) || (data.pickupDistanceKm is number && data.pickupDistanceKm >= 0 && data.pickupDistanceKm <= 500)) &&
+        (!('pickupRouteMode' in data.keys()) || data.pickupRouteMode in ['pending_choice', 'go_pick_customer', 'navigation_route']) &&
         data.paymentMethod in ['pending', 'cash', 'momo'] &&
         data.paidMarkedByDriver is bool &&
         data.rating is number && data.rating >= 0 && data.rating <= 5 &&
@@ -1131,24 +1135,26 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'driverId', 'driverName', 'driverPhone', 'driverMomo',
                 'driverVehicleType', 'driverCar', 'driverPlate', 'driverPhoto',
-                'currentOfferDriverId', 'notificationSent', 'updatedAt'
+                'currentOfferDriverId', 'notificationSent',
+                'pickupEtaMins', 'pickupDistanceKm', 'pickupRouteMode', 'updatedAt'
               ]) &&
               incoming().status == 'accepted' &&
               incoming().driverId == request.auth.uid) ||
-            // Action: Offered Driver rejects ride
+            // Action: Offered Driver denies/rejects ride (permanently cancels or reassigns)
             (existing().status == 'offered' &&
               existing().currentOfferDriverId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'currentOfferDriverId', 'offeredDriverIds', 'notificationSent', 'updatedAt'
               ]) &&
-              incoming().status == 'searching') ||
-            // Action: Assigned Driver advances trip status, completes at destination, or cancels active ride
+              incoming().status in ['searching', 'cancelled']) ||
+            // Action: Assigned Driver chooses pickup command, advances trip status, completes at destination, or cancels active ride
             (existing().driverId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'pickedUpAt', 'completedAt', 'endedLat', 'endedLng', 'endedLocationName',
+                'pickupEtaMins', 'pickupDistanceKm', 'pickupRouteMode',
                 'paymentMethod', 'paidMarkedByDriver', 'updatedAt'
               ]) &&
-              incoming().status in ['arriving', 'in_progress', 'completed', 'cancelled'])
+              incoming().status in ['accepted', 'arriving', 'in_progress', 'completed', 'cancelled'])
           )) ||
           // Action: Driver marks direct cash/MoMo payment received after trip completion
           (existing().status == 'completed' &&

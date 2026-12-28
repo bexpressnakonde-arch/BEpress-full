@@ -103,11 +103,13 @@ import {
 import {
   buildAcceptDispatchTransition,
   buildPickupConfirmedTransition,
+  buildPickupEnRouteTransition,
+  formatDriverArrivalCountdownMessage,
   getDispatchRideState,
   triggerPassengerBrowserNotification,
 } from '../utils/rideDispatchController';
 import { useResolvedMapCartography } from '../hooks/useMapCartography';
-import { computeEmbeddedRoadRoute } from '../utils/embeddedRoadRouter';
+import { computeEmbeddedRoadRoute, type MapRouteObjectRef } from '../utils/embeddedRoadRouter';
 
 interface CustomerViewProps {
   user: User | null;
@@ -755,13 +757,21 @@ export function CustomerView({
             setActiveRide(null);
             stopVoiceNavigation();
             setVoiceNavActive(false);
-            setDropoff(null);
             setRouteMetrics(null);
             setArrivalCongratulation(null);
-            if (ride.status === 'completed') {
-              speakNavigationEnd(ride.dropoffName, true, true);
+            if (ride.status === 'cancelled' && !ride.driverId) {
+              // Driver denied & permanently cancelled the unaccepted ride — stay on booking map cleanly
+              setRideAcceptedNotice(null);
+              setBoundaryNotice(
+                'Ride request was declined by the driver and permanently cancelled. You can book a new ride anytime.'
+              );
+            } else {
+              setDropoff(null);
+              if (ride.status === 'completed') {
+                speakNavigationEnd(ride.dropoffName, true, true);
+              }
+              onReturnHome?.();
             }
-            onReturnHome?.();
           }
         }
       },
@@ -844,14 +854,21 @@ export function CustomerView({
             const endedRide = sorted.find((r) => r.id === prevId);
             stopVoiceNavigation();
             setVoiceNavActive(false);
-            setDropoff(null);
             setRouteMetrics(null);
             setArrivalCongratulation(null);
             setCancelledRideToRate(null);
-            if (endedRide?.status === 'completed') {
-              speakNavigationEnd(endedRide.dropoffName, true, true);
+            if (endedRide?.status === 'cancelled' && !endedRide.driverId) {
+              setRideAcceptedNotice(null);
+              setBoundaryNotice(
+                'Ride request was declined by the driver and permanently cancelled. You can book a new ride anytime.'
+              );
+            } else {
+              setDropoff(null);
+              if (endedRide?.status === 'completed') {
+                speakNavigationEnd(endedRide.dropoffName, true, true);
+              }
+              onReturnHome?.();
             }
-            onReturnHome?.();
           }
         }
       },
@@ -878,42 +895,61 @@ export function CustomerView({
           ? 'motorbike'
           : 'taxi car';
 
-    // 0. Driver clicked accept -> transition to "En Route to Pickup", trigger passenger notification with driver's name, and enable pickup navigation!
-    if (
-      (currentStatus === 'accepted' || currentStatus === 'arriving') &&
-      prevStatus !== 'accepted' &&
-      prevStatus !== 'arriving'
-    ) {
+    // 0. Driver clicked ACCEPT -> show accepted status & initial pickup ETA from custom map roads/objects
+    const customMapObjects: MapRouteObjectRef[] = [
+      ...(Array.isArray(cartography?.buildings)
+        ? cartography.buildings.map((b) => ({ name: b?.name, lat: b?.lat, lng: b?.lng }))
+        : []),
+      ...(Array.isArray(cartography?.places)
+        ? cartography.places.map((p) => ({ name: p?.name, lat: p?.lat, lng: p?.lng }))
+        : []),
+    ];
+
+    if (currentStatus === 'accepted' && prevStatus !== 'accepted') {
       const driverPos =
         liveOnlineDriversRef.current.find((d) => d.uid === activeRide.driverId) ||
         onlineDrivers.find((d) => d.uid === activeRide.driverId);
       const roadEstimate = driverPos
         ? computeEmbeddedRoadRoute(
-            { lat: driverPos.lat, lng: driverPos.lng },
-            { lat: activeRide.pickupLat, lng: activeRide.pickupLng },
-            cartography.roads,
+            { lat: driverPos?.lat, lng: driverPos?.lng },
+            { lat: activeRide?.pickupLat, lng: activeRide?.pickupLng },
+            cartography?.roads ?? [],
             {
-              vehicleType: activeRide.driverVehicleType || driverPos.vehicleType || 'car',
-              destinationName: activeRide.pickupName,
+              vehicleType: activeRide?.driverVehicleType || driverPos?.vehicleType || 'car',
+              destinationName: activeRide?.pickupName || 'Pickup Location',
+              mapObjects: customMapObjects,
             }
           )
         : null;
+      const driverReportedEta =
+        typeof activeRide?.pickupEtaMins === 'number' &&
+        Number.isFinite(activeRide.pickupEtaMins) &&
+        activeRide.pickupEtaMins > 0
+          ? Math.max(1, Math.round(activeRide.pickupEtaMins))
+          : null;
+      const driverReportedDist =
+        typeof activeRide?.pickupDistanceKm === 'number' &&
+        Number.isFinite(activeRide.pickupDistanceKm) &&
+        activeRide.pickupDistanceKm >= 0
+          ? activeRide.pickupDistanceKm
+          : null;
+      const etaMins =
+        driverReportedEta ??
+        Math.max(1, Math.round(roadEstimate?.durationMins ?? 2));
       if (roadEstimate) {
         setRouteMetrics({
-          distanceKm: roadEstimate.distanceKm,
-          durationMins: roadEstimate.durationMins,
+          distanceKm: driverReportedDist ?? roadEstimate.distanceKm,
+          durationMins: etaMins,
           source: roadEstimate.snappedToEmbeddedNetwork ? 'google_routes' : 'direct_estimate',
           steps: roadEstimate.steps,
         });
       } else {
-        // Clear any stale pre-booking Pickup -> Dropoff duration until driver pickup route computes
         setRouteMetrics(null);
       }
-      const etaMins = Math.max(1, Math.round(roadEstimate?.durationMins ?? 2));
-      const driverLabel = activeRide.driverName || 'Your driver';
+      const driverLabel = activeRide?.driverName || 'Your driver';
       const acceptTransition = buildAcceptDispatchTransition({
         driverName: driverLabel,
-        pickupName: activeRide.pickupName,
+        pickupName: activeRide?.pickupName || 'Pickup Location',
         etaMins,
       });
       setRideAcceptedNotice(acceptTransition.passengerNotification.body);
@@ -923,6 +959,69 @@ export function CustomerView({
         triggerPassengerBrowserNotification(
           acceptTransition.passengerNotification,
           `bexpress-accepted-${activeRide.id}`,
+          activeRide.driverPhoto || undefined
+        );
+        speakApproachingDriver(vehicleLabel, driverLabel, etaMins, true);
+      }
+    }
+
+    // 0b. Driver selected "Go Pick Customer" or "Start Navigation Route" (status -> 'arriving')
+    // Recalculate/sync exact pickup minutes and immediately notify customer:
+    // "The driver will arrive for pickup in X minutes"
+    if (currentStatus === 'arriving' && prevStatus !== 'arriving') {
+      const driverPos =
+        liveOnlineDriversRef.current.find((d) => d.uid === activeRide.driverId) ||
+        onlineDrivers.find((d) => d.uid === activeRide.driverId);
+      const roadEstimate = driverPos
+        ? computeEmbeddedRoadRoute(
+            { lat: driverPos?.lat, lng: driverPos?.lng },
+            { lat: activeRide?.pickupLat, lng: activeRide?.pickupLng },
+            cartography?.roads ?? [],
+            {
+              vehicleType: activeRide?.driverVehicleType || driverPos?.vehicleType || 'car',
+              destinationName: activeRide?.pickupName || 'Pickup Location',
+              mapObjects: customMapObjects,
+            }
+          )
+        : null;
+      const driverReportedEta =
+        typeof activeRide?.pickupEtaMins === 'number' &&
+        Number.isFinite(activeRide.pickupEtaMins) &&
+        activeRide.pickupEtaMins > 0
+          ? Math.max(1, Math.round(activeRide.pickupEtaMins))
+          : null;
+      const driverReportedDist =
+        typeof activeRide?.pickupDistanceKm === 'number' &&
+        Number.isFinite(activeRide.pickupDistanceKm) &&
+        activeRide.pickupDistanceKm >= 0
+          ? activeRide.pickupDistanceKm
+          : null;
+      const etaMins =
+        driverReportedEta ??
+        Math.max(1, Math.round(roadEstimate?.durationMins ?? 2));
+      const distKm = driverReportedDist ?? roadEstimate?.distanceKm;
+      if (roadEstimate || driverReportedEta !== null) {
+        setRouteMetrics({
+          distanceKm: distKm ?? 0,
+          durationMins: etaMins,
+          source: roadEstimate?.snappedToEmbeddedNetwork ? 'google_routes' : 'direct_estimate',
+          steps: roadEstimate?.steps ?? [],
+        });
+      }
+      const driverLabel = activeRide?.driverName || 'Your driver';
+      const enRouteTransition = buildPickupEnRouteTransition({
+        driverName: driverLabel,
+        pickupName: activeRide?.pickupName || 'Pickup Location',
+        etaMins,
+        distanceKm: distKm,
+      });
+      setRideAcceptedNotice(enRouteTransition.passengerNotification.body);
+      setVoiceNavActive(true);
+      setCustomerNavStartSignal((prev) => prev + 1);
+      if (prevStatus !== null) {
+        triggerPassengerBrowserNotification(
+          enRouteTransition.passengerNotification,
+          `bexpress-pickup-eta-${activeRide.id}-${etaMins}`,
           activeRide.driverPhoto || undefined
         );
         speakApproachingDriver(vehicleLabel, driverLabel, etaMins, true);
@@ -2665,9 +2764,9 @@ export function CustomerView({
                       }`}
                     >
                       {activeRide.status === 'accepted' &&
-                        `${getDispatchRideState(activeRide.status)} · ${activeRide.driverName}`}
+                        `Ride Accepted · ${activeRide.driverName}`}
                       {activeRide.status === 'arriving' &&
-                        `${getDispatchRideState(activeRide.status)} · ${activeRide.driverName} Arrived`}
+                        `Driver Coming · ${activeRide.driverName}`}
                       {activeRide.status === 'in_progress' &&
                         `${getDispatchRideState(activeRide.status)} · Live Navigation`}
                     </span>
@@ -2676,7 +2775,7 @@ export function CustomerView({
                         K{activeRide.priceZmw}
                       </span>
                       <div className="text-[11px] font-mono text-slate-600">
-                        {activeRide.distanceKm} km
+                        {activeRide?.distanceKm ?? 0} km
                         {(activeRide.promoDiscountZmw || 0) > 0 && (
                           <span className="text-emerald-700 font-bold ml-1">
                             ({activeRide.promoCode} -K{activeRide.promoDiscountZmw})
@@ -2686,28 +2785,45 @@ export function CustomerView({
                     </div>
                   </div>
 
-                  {/* Congratulations! Your Driver Is Coming Now + Calculated Wait Minutes (Blue) -> En Route to Destination (Green) */}
+                  {/* Calculated Pickup Arrival Notification Banner (Blue) -> En Route to Destination (Green) */}
                   {!isTripStarted ? (
                     (() => {
+                      const reportedEta =
+                        typeof activeRide?.pickupEtaMins === 'number' &&
+                        Number.isFinite(activeRide.pickupEtaMins) &&
+                        activeRide.pickupEtaMins > 0
+                          ? Math.max(1, Math.round(activeRide.pickupEtaMins))
+                          : null;
                       const liveWaitMins = Math.max(
                         1,
-                        Math.round(routeMetrics?.durationMins ?? assignedDriverLive?.etaMins ?? 2)
+                        Math.round(
+                          reportedEta ??
+                            routeMetrics?.durationMins ??
+                            assignedDriverLive?.etaMins ??
+                            2
+                        )
                       );
-                      const liveWaitDist = routeMetrics?.distanceKm ?? assignedDriverLive?.distKm;
+                      const reportedDist =
+                        typeof activeRide?.pickupDistanceKm === 'number' &&
+                        Number.isFinite(activeRide.pickupDistanceKm) &&
+                        activeRide.pickupDistanceKm > 0
+                          ? activeRide.pickupDistanceKm
+                          : null;
+                      const liveWaitDist =
+                        reportedDist ?? routeMetrics?.distanceKm ?? assignedDriverLive?.distKm;
+                      const arrivalHeadline = formatDriverArrivalCountdownMessage(liveWaitMins);
                       return (
                         <div className="bg-blue-700 text-white rounded-xl px-3.5 py-3 flex items-center gap-2.5 shadow-xs">
                           <Navigation className="w-5 h-5 shrink-0 fill-white" />
                           <div className="text-xs leading-snug">
-                            <div className="font-extrabold">
-                              Congratulations! Your driver {activeRide.driverName} is coming now
+                            <div className="font-extrabold text-amber-200">
+                              {arrivalHeadline}
                             </div>
                             <div className="text-blue-100 mt-0.5">
-                              Please wait patiently for about{' '}
-                              <span className="font-extrabold text-amber-200">
-                                {liveWaitMins} {liveWaitMins === 1 ? 'minute' : 'minutes'}
-                              </span>
-                              {typeof liveWaitDist === 'number' ? ` (${liveWaitDist} km away)` : ''} to be
-                              picked up at {activeRide.pickupName}.
+                              {activeRide.status === 'arriving'
+                                ? `${activeRide.driverName} is heading to pick you up at ${activeRide.pickupName}`
+                                : `${activeRide.driverName} accepted your ride and is preparing pickup to ${activeRide.pickupName}`}
+                              {typeof liveWaitDist === 'number' ? ` (${liveWaitDist} km away)` : ''}.
                             </div>
                           </div>
                         </div>
@@ -2764,12 +2880,28 @@ export function CustomerView({
                             ? (() => {
                                 const pickupMins = Math.max(
                                   1,
-                                  Math.round(routeMetrics?.durationMins ?? assignedDriverLive?.etaMins ?? 2)
+                                  Math.round(
+                                    (typeof activeRide?.pickupEtaMins === 'number' &&
+                                    Number.isFinite(activeRide.pickupEtaMins) &&
+                                    activeRide.pickupEtaMins > 0
+                                      ? activeRide.pickupEtaMins
+                                      : null) ??
+                                      routeMetrics?.durationMins ??
+                                      assignedDriverLive?.etaMins ??
+                                      2
+                                  )
                                 );
-                                const pickupKm = routeMetrics?.distanceKm ?? assignedDriverLive?.distKm;
-                                return `Pickup ETA: ~${pickupMins} ${pickupMins === 1 ? 'min' : 'mins'}${typeof pickupKm === 'number' ? ` (${pickupKm} km away)` : ''}`;
+                                const pickupKm =
+                                  (typeof activeRide?.pickupDistanceKm === 'number' &&
+                                  Number.isFinite(activeRide.pickupDistanceKm) &&
+                                  activeRide.pickupDistanceKm > 0
+                                    ? activeRide.pickupDistanceKm
+                                    : null) ??
+                                  routeMetrics?.distanceKm ??
+                                  assignedDriverLive?.distKm;
+                                return `Arrive for pickup in ${pickupMins} ${pickupMins === 1 ? 'min' : 'mins'}${typeof pickupKm === 'number' ? ` (${pickupKm} km away)` : ''}`;
                               })()
-                            : `Destination ETA: ~${routeMetrics?.durationMins ?? activeRide.durationMins} mins`}
+                            : `Destination ETA: ~${routeMetrics?.durationMins ?? activeRide?.durationMins ?? 1} mins`}
                         </p>
                       </div>
                     </div>
@@ -2827,8 +2959,17 @@ export function CustomerView({
                     }
                     subtitle={
                       isTripStarted
-                        ? `${routeMetrics?.distanceKm ?? activeRide.distanceKm} km · ~${routeMetrics?.durationMins ?? activeRide.durationMins} mins`
-                        : `Wait ~${Math.max(1, Math.round(routeMetrics?.durationMins ?? assignedDriverLive?.etaMins ?? 2))} min · ${activeRide.driverName} heading to ${activeRide.pickupName}`
+                        ? `${routeMetrics?.distanceKm ?? activeRide?.distanceKm ?? 0} km · ~${routeMetrics?.durationMins ?? activeRide?.durationMins ?? 1} mins`
+                        : `${formatDriverArrivalCountdownMessage(
+                            (typeof activeRide?.pickupEtaMins === 'number' &&
+                            Number.isFinite(activeRide.pickupEtaMins) &&
+                            activeRide.pickupEtaMins > 0
+                              ? activeRide.pickupEtaMins
+                              : null) ??
+                              routeMetrics?.durationMins ??
+                              assignedDriverLive?.etaMins ??
+                              2
+                          )} · ${activeRide.driverName}`
                     }
                     originLabel={
                       isTripStarted
