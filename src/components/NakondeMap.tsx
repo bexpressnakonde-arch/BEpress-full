@@ -1531,7 +1531,7 @@ export function NakondeMap({
 
       {/* Layer 2: Exact Pixel-Locked Live Markers (0.00px drift on pan & zoom) */}
       <div className="absolute inset-0 pointer-events-none z-10 overflow-hidden">
-        {/* Pickup Pin (with dynamic Driver Proximity Radar Halo when approaching/arriving) */}
+        {/* Pickup Pin (strictly BLUE during pickup stage) */}
         {pickup && pickupPx && pickupPx.inBounds && (
           <div
             style={{
@@ -1540,22 +1540,12 @@ export function NakondeMap({
             className="absolute top-0 left-0 flex flex-col items-center pointer-events-none z-20"
           >
             {passengerProximity && !isTripStarted && (
-              <div
-                className={`mb-1 px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wide shadow-md whitespace-nowrap border ${
-                  passengerProximity.status === 'immediate'
-                    ? 'bg-emerald-600 text-white border-emerald-200 animate-pulse'
-                    : passengerProximity.status === 'approaching'
-                      ? 'bg-amber-500 text-slate-950 border-amber-200'
-                      : passengerProximity.rideStatus === 'arriving'
-                        ? 'bg-orange-600 text-white border-orange-200 animate-pulse'
-                        : 'bg-blue-700 text-white border-blue-200'
-                }`}
-              >
+              <div className="mb-1 px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wide shadow-md whitespace-nowrap border bg-blue-700 text-white border-blue-200">
                 {passengerProximity.status === 'immediate'
-                  ? `PASSENGER NEARBY · ${passengerProximity.distanceMeters}m`
+                  ? `PICKUP NEARBY · ${passengerProximity.distanceMeters}m`
                   : passengerProximity.status === 'approaching'
-                    ? `CLOSE · ${passengerProximity.distanceMeters}m`
-                    : `${(passengerProximity.distanceMeters / 1000).toFixed(2)} km AWAY`}
+                    ? `PICKUP CLOSE · ${passengerProximity.distanceMeters}m`
+                    : `PICKUP · ${(passengerProximity.distanceMeters / 1000).toFixed(2)} km`}
               </div>
             )}
             <div className="px-2 py-0.5 mb-1 rounded-md bg-blue-700 text-white text-[10px] font-bold shadow-md whitespace-nowrap max-w-[160px] truncate">
@@ -1563,31 +1553,9 @@ export function NakondeMap({
             </div>
             <div className="relative flex items-center justify-center">
               {passengerProximity && !isTripStarted && (
-                <span
-                  className={`absolute rounded-full pointer-events-none animate-ping ${
-                    passengerProximity.status === 'immediate'
-                      ? 'w-16 h-16 bg-emerald-400/45 border-2 border-emerald-500'
-                      : passengerProximity.status === 'approaching'
-                        ? 'w-14 h-14 bg-amber-400/40 border-2 border-amber-500'
-                        : passengerProximity.rideStatus === 'arriving'
-                          ? 'w-14 h-14 bg-orange-400/40 border-2 border-orange-500'
-                          : 'w-12 h-12 bg-blue-400/35 border-2 border-blue-500'
-                  }`}
-                />
+                <span className="absolute rounded-full pointer-events-none animate-ping w-14 h-14 bg-blue-400/40 border-2 border-blue-500" />
               )}
-              <div
-                className={`relative z-10 w-8 h-8 rounded-full border-2 border-white shadow-lg flex items-center justify-center text-white ${
-                  passengerProximity && !isTripStarted
-                    ? passengerProximity.status === 'immediate'
-                      ? 'bg-emerald-600'
-                      : passengerProximity.status === 'approaching'
-                        ? 'bg-amber-500'
-                        : passengerProximity.rideStatus === 'arriving'
-                          ? 'bg-orange-600'
-                          : 'bg-blue-600'
-                    : 'bg-blue-600'
-                }`}
-              >
+              <div className="relative z-10 w-8 h-8 rounded-full border-2 border-white shadow-lg flex items-center justify-center text-white bg-blue-600">
                 <MapPin className="w-4 h-4" />
               </div>
             </div>

@@ -27,6 +27,7 @@ import {
 } from './data/nakondePlaces';
 import { auth, db, googleProvider } from './firebase';
 import { detectEmbedContext, notifyParentWindow } from './utils/embedCompat';
+import { isDriverOfferHandled } from './utils/driverOfferGuard';
 import { shouldForwardPromoForApproval } from './utils/promoRecovery';
 import type {
   AdminTaskKey,
@@ -171,12 +172,22 @@ function AppContent() {
           return;
         }
         const d = snap.docs[0];
+        if (isDriverOfferHandled(d.id, user.uid)) {
+          setBackgroundDriverOffer(null);
+          return;
+        }
         const data = d.data() as {
           customerName?: string;
           pickupName?: string;
           dropoffName?: string;
           priceZmw?: number;
+          status?: string;
+          currentOfferDriverId?: string;
         };
+        if (data.status !== 'offered' || data.currentOfferDriverId !== user.uid) {
+          setBackgroundDriverOffer(null);
+          return;
+        }
         setBackgroundDriverOffer({
           id: d.id,
           customerName: data.customerName || 'Passenger',

@@ -2375,6 +2375,16 @@
     }
   }
 
+  .bg-blue-400\/40 {
+    background-color: #54a2ff66;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-blue-400\/40 {
+      background-color: color-mix(in oklab, var(--color-blue-400) 40%, transparent);
+    }
+  }
+
   .bg-blue-600 {
     background-color: var(--color-blue-600);
   }

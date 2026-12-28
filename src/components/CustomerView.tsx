@@ -212,6 +212,7 @@ export function CustomerView({
   const [onlineDriversLoaded, setOnlineDriversLoaded] = useState(false);
   const [trackedActiveRideId, setTrackedActiveRideId] = useState<string | null>(null);
   const trackedActiveRideIdRef = useRef<string | null>(null);
+  const customerMapSectionRef = useRef<HTMLDivElement | null>(null);
   const [activeRide, setActiveRide] = useState<RideRecord | null>(null);
   const [requestBusy, setRequestBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -1025,10 +1026,13 @@ export function CustomerView({
           activeRide.driverPhoto || undefined
         );
         speakApproachingDriver(vehicleLabel, driverLabel, etaMins, true);
+        window.setTimeout(() => {
+          customerMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 240);
       }
     }
 
-    // 1. Driver confirmed pickup -> transition to "En Route to Destination" & enable drop-off navigation!
+    // 1. Driver confirmed pickup -> transition to "En Route to Destination" & enable GREEN drop-off navigation!
     if (
       currentStatus === 'in_progress' &&
       prevStatus !== 'in_progress'
@@ -1046,6 +1050,7 @@ export function CustomerView({
         {
           vehicleType: activeRide.driverVehicleType || driverPosNow?.vehicleType || 'car',
           destinationName: activeRide.dropoffName,
+          mapObjects: customMapObjects,
         }
       );
       setRouteMetrics({
@@ -1069,6 +1074,9 @@ export function CustomerView({
           activeRide.driverPhoto || undefined
         );
         speakPickupStarted(vehicleLabel, activeRide.dropoffName, destRoad.steps[0], true);
+        window.setTimeout(() => {
+          customerMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 240);
       }
     }
 
@@ -1482,20 +1490,21 @@ export function CustomerView({
     rankEligibleDriversRef.current = rankEligibleDrivers;
   }, [rankEligibleDrivers]);
 
-  // Immediate failover check when the currently-offered driver goes offline or becomes busy
-  // Wait until drivers_public has loaded so we never yank a freshly-sent offer during initial hydration
+  // Immediate failover check ONLY when the currently-offered driver actually goes offline or becomes busy
+  // (never bounce just because the driver moved / GPS jittered while deciding!)
   const activeOfferDriverAvailable = useMemo(() => {
     if (!onlineDriversLoaded) return true;
     if (!activeRide || activeRide.status !== 'offered' || !activeRide.currentOfferDriverId) {
       return true;
     }
-    return freeStationaryDrivers.some((d) => d.uid === activeRide.currentOfferDriverId);
-  }, [onlineDriversLoaded, activeRide, freeStationaryDrivers]);
+    return onlineDrivers.some(
+      (d) => d.uid === activeRide.currentOfferDriverId && d.isOnline && !d.isBusy
+    );
+  }, [onlineDriversLoaded, activeRide, onlineDrivers]);
 
-  // Continuous 1-to-5 nearest approved online driver switcher:
-  // Reaches out to the nearest approved driver with a 1-minute (60s) countdown.
-  // If unanswered after 1 minute, denied, or driver goes offline, automatically switches to the next nearest approved driver.
-  // Stops immediately the moment the customer cancels the ride.
+  // Strict One-Shot 1-to-5 nearest approved online driver switcher:
+  // Offers each eligible nearest driver AT MOST ONCE (never resets offeredDriverIds to re-ring
+  // or spam the same driver over and over). Stops immediately on accept, deny, or cancel.
   useEffect(() => {
     if (!user || !activeRide) return;
     if (activeRide.status !== 'offered' && activeRide.status !== 'searching') return;
@@ -1504,33 +1513,45 @@ export function CustomerView({
     const rideId = activeRide.id;
     const pickupPoint = { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
     const reqType: RequestedVehicleType = activeRide.requestedVehicleType || 'any';
-    const currentOfferedIds = activeRide.offeredDriverIds || [];
+    const currentOfferedIds = Array.isArray(activeRide.offeredDriverIds)
+      ? activeRide.offeredDriverIds.filter((id): id is string => typeof id === 'string')
+      : [];
+    const alreadyNotifiedIds = new Set<string>([
+      ...currentOfferedIds,
+      ...(Array.isArray(activeRide.notifiedDriverIds)
+        ? activeRide.notifiedDriverIds.filter((id): id is string => typeof id === 'string')
+        : []),
+    ]);
     let cancelledEffect = false;
 
-    const dispatchNext = async (allowCycleReset = false) => {
-      // Never re-offer or update a ride that was already cancelled or cleared
+    const dispatchNext = async () => {
+      // Never re-offer or update a ride that was already cancelled, accepted, or cleared
       if (
         cancelledEffect ||
         cancelledRideIdsRef.current.has(rideId) ||
-        activeRideIdRef.current !== rideId
+        activeRideIdRef.current !== rideId ||
+        (activeRideRef.current &&
+          activeRideRef.current.status !== 'offered' &&
+          activeRideRef.current.status !== 'searching')
       ) {
         return;
       }
       const now = Date.now();
-      const tried = new Set(currentOfferedIds);
-      let candidates = rankEligibleDriversRef.current(pickupPoint, reqType, tried, user.uid, 5);
+      let candidates = rankEligibleDriversRef.current(
+        pickupPoint,
+        reqType,
+        alreadyNotifiedIds,
+        user.uid,
+        5
+      );
       if (candidates.length === 0 && reqType !== 'any') {
-        candidates = rankEligibleDriversRef.current(pickupPoint, 'any', tried, user.uid, 5);
-      }
-      let nextOfferedIds = currentOfferedIds;
-
-      // If all 1–5 nearest approved online drivers were tried without response, start a fresh round across the latest top 5
-      if (candidates.length === 0 && allowCycleReset && currentOfferedIds.length > 0) {
-        candidates = rankEligibleDriversRef.current(pickupPoint, reqType, new Set(), user.uid, 5);
-        if (candidates.length === 0 && reqType !== 'any') {
-          candidates = rankEligibleDriversRef.current(pickupPoint, 'any', new Set(), user.uid, 5);
-        }
-        nextOfferedIds = [];
+        candidates = rankEligibleDriversRef.current(
+          pickupPoint,
+          'any',
+          alreadyNotifiedIds,
+          user.uid,
+          5
+        );
       }
 
       if (
@@ -1543,18 +1564,19 @@ export function CustomerView({
 
       const rideRef = doc(db, 'rides', rideId);
       if (candidates.length === 0) {
-        // Keep scanning for approved online drivers in the app (never auto-cancel booking)
+        // No untried driver left right now — NEVER re-ring previously notified drivers in a loop.
+        // Wait quietly in 'searching' until a new online driver joins or the customer cancels.
         if (activeRide.status === 'offered' || activeRide.currentOfferDriverId) {
           try {
             await updateDoc(rideRef, {
               status: 'searching',
               currentOfferDriverId: '',
               offerExpiresAt: 0,
-              offeredDriverIds: nextOfferedIds.slice(0, 20),
+              offeredDriverIds: currentOfferedIds.slice(0, 20),
+              notificationSent: true,
               updatedAt: serverTimestamp(),
             });
           } catch (err) {
-            // Gracefully ignore stale race conditions if ride was just cancelled or accepted
             const msg = err instanceof Error ? err.message.toLowerCase() : '';
             if (!msg.includes('permission') && !msg.includes('not-found')) {
               console.warn('Ride searching fallback skipped:', err);
@@ -1565,9 +1587,7 @@ export function CustomerView({
       }
 
       const nextDriver = candidates[0].driver;
-      const isSameDriver = nextDriver.uid === activeRide.currentOfferDriverId;
-      // Avoid endlessly re-alerting the exact same driver if they are the only online driver
-      if (isSameDriver && candidates.length === 1 && activeRide.status === 'offered') {
+      if (alreadyNotifiedIds.has(nextDriver.uid)) {
         return;
       }
       try {
@@ -1575,12 +1595,11 @@ export function CustomerView({
           status: 'offered',
           currentOfferDriverId: nextDriver.uid,
           offerExpiresAt: now + DRIVER_OFFER_COUNTDOWN_MS,
-          offeredDriverIds: [...nextOfferedIds, nextDriver.uid].slice(0, 20),
-          notificationSent: isSameDriver ? Boolean(activeRide.notificationSent) : false,
+          offeredDriverIds: [...currentOfferedIds, nextDriver.uid].slice(0, 20),
+          notificationSent: false,
           updatedAt: serverTimestamp(),
         });
       } catch (err) {
-        // Gracefully ignore stale race conditions if customer cancelled or driver accepted concurrently
         const msg = err instanceof Error ? err.message.toLowerCase() : '';
         if (!msg.includes('permission') && !msg.includes('not-found')) {
           console.warn('Ride offer switch skipped:', err);
@@ -1592,7 +1611,7 @@ export function CustomerView({
       let untriedNow = rankEligibleDriversRef.current(
         pickupPoint,
         reqType,
-        new Set(currentOfferedIds),
+        alreadyNotifiedIds,
         user.uid,
         5
       );
@@ -1600,42 +1619,35 @@ export function CustomerView({
         untriedNow = rankEligibleDriversRef.current(
           pickupPoint,
           'any',
-          new Set(currentOfferedIds),
+          alreadyNotifiedIds,
           user.uid,
           5
         );
       }
       if (untriedNow.length > 0) {
-        void dispatchNext(false);
-        return () => {
-          cancelledEffect = true;
-        };
+        void dispatchNext();
       }
-      const rescanTimer = window.setTimeout(() => {
-        void dispatchNext(true);
-      }, 3500);
       return () => {
         cancelledEffect = true;
-        window.clearTimeout(rescanTimer);
       };
     }
 
-    // While 'offered': if the ringing driver goes offline, gets unapproved, or becomes busy,
-    // wait 1.5s to confirm it isn't a brief snapshot flicker before switching to the next nearest driver.
+    // While 'offered': if the ringing driver goes offline or becomes busy on another ride,
+    // wait 2s to confirm it isn't a brief snapshot flicker before switching to the next untried driver.
     if (activeRide.currentOfferDriverId && !activeOfferDriverAvailable) {
       const failoverTimer = window.setTimeout(() => {
-        void dispatchNext(false);
-      }, 1500);
+        void dispatchNext();
+      }, 2000);
       return () => {
         cancelledEffect = true;
         window.clearTimeout(failoverTimer);
       };
     }
 
-    // Wait until the 1-minute (60s) countdown expires, then automatically switch to the next nearest approved driver
+    // Wait until the 1-minute (60s) countdown expires, then try the next untried driver (never looping)
     const remainingMs = Math.max(0, activeRide.offerExpiresAt - Date.now());
     const timer = window.setTimeout(() => {
-      void dispatchNext(true);
+      void dispatchNext();
     }, remainingMs + 250);
 
     return () => {
@@ -2755,20 +2767,14 @@ export function CustomerView({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span
-                      className={`text-xs font-extrabold px-2.5 py-1 rounded-lg ${
-                        isTripStarted
-                          ? 'bg-emerald-600 text-white'
-                          : activeRide.status === 'arriving'
-                            ? 'bg-sky-600 text-white'
-                            : 'bg-blue-700 text-white'
+                      className={`text-xs font-extrabold px-2.5 py-1 rounded-lg text-white ${
+                        isTripStarted ? 'bg-emerald-600' : 'bg-blue-700'
                       }`}
                     >
-                      {activeRide.status === 'accepted' &&
-                        `Ride Accepted · ${activeRide.driverName}`}
-                      {activeRide.status === 'arriving' &&
-                        `Driver Coming · ${activeRide.driverName}`}
+                      {(activeRide.status === 'accepted' || activeRide.status === 'arriving') &&
+                        `BLUE PICKUP NAVIGATION · ${activeRide.driverName}`}
                       {activeRide.status === 'in_progress' &&
-                        `${getDispatchRideState(activeRide.status)} · Live Navigation`}
+                        `GREEN DESTINATION NAVIGATION · ${getDispatchRideState(activeRide.status)}`}
                     </span>
                     <div className="text-right">
                       <span className="text-lg font-extrabold font-mono tabular-nums text-blue-950">
@@ -4091,8 +4097,8 @@ export function CustomerView({
           )}
         </div>
 
-        {/* Google Map Positioned BELOW the App Axis */}
-        <div className="bg-white border border-blue-200 rounded-3xl overflow-hidden shadow-sm">
+        {/* Live Custom Navigation Map Positioned BELOW the App Axis */}
+        <div ref={customerMapSectionRef} className="bg-white border border-blue-200 rounded-3xl overflow-hidden shadow-sm">
           <div className="px-4 sm:px-5 py-3 border-b border-blue-100 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <div className="text-xs font-extrabold text-blue-950">
@@ -4244,7 +4250,8 @@ export function CustomerView({
               }
               showDriverNamesOnMap={true}
               focusTarget={
-                isTripStarted && assignedDriverLive
+                (isTripStarted || activeRide?.status === 'accepted' || activeRide?.status === 'arriving') &&
+                assignedDriverLive
                   ? { lat: assignedDriverLive.lat, lng: assignedDriverLive.lng }
                   : voiceNavActive && userLocation
                     ? userLocation
