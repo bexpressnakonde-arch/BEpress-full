@@ -18,6 +18,7 @@ import {
   CheckCircle2,
   Clock,
   Crosshair,
+  Lock,
   MapPin,
   Navigation,
   Power,
@@ -112,6 +113,7 @@ import {
   subscribeDriverBackgroundStatus,
   testDriverBackgroundRing,
 } from '../utils/driverAudioChannel';
+import { PICKUP_ZONE_RADIUS_METERS } from '../utils/passengerAlertChannel';
 import {
   buildSafeRideAcceptancePlan,
   clearActiveRideBrowserStorage,
@@ -137,6 +139,8 @@ interface DriverViewProps {
   user: User | null;
   pricing: PricingSettings;
   appConfig: AppConfig;
+  focusedRideId?: string | null;
+  onFocusedRideConsumed?: () => void;
   onRequireAuth: () => void;
   onSubscriptionRequested?: (sub: SubscriptionRecord) => void;
   onReturnHome?: () => void;
@@ -162,6 +166,8 @@ export function DriverView({
   user,
   pricing,
   appConfig,
+  focusedRideId,
+  onFocusedRideConsumed,
   onRequireAuth,
   onSubscriptionRequested,
 }: DriverViewProps) {
@@ -170,6 +176,7 @@ export function DriverView({
   const [activeTab, setActiveTab] = useState<DriverTab>('dispatch');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const driverMapSectionRef = useRef<HTMLDivElement | null>(null);
+  const incomingOfferCardRef = useRef<HTMLDivElement | null>(null);
 
   // Signup / Vehicle state
   const [vehicleType, setVehicleType] = useState<VehicleType>(() =>
@@ -607,6 +614,97 @@ export function DriverView({
     return unsub;
   }, [user, driverStatus, driverIsOnline, subActive, activeRideId]);
 
+  // Direct Ride Loader when opening a booking notification (?rideId=... or SW OPEN_DRIVER_RIDE_OFFER)
+  // Loads that EXACT ride document directly into the incoming offer / active trip screen with Accept/Decline actions.
+  useEffect(() => {
+    const targetId = typeof focusedRideId === 'string' ? focusedRideId.trim() : '';
+    if (!targetId || !user?.uid) return;
+
+    setActiveTab('dispatch');
+    // Immediately silence the ringtone once the driver tapped the notification to inspect the ride
+    emitDriverAudioEvent({ type: 'silence_offer', rideId: targetId });
+
+    const unsub = onSnapshot(
+      doc(db, 'rides', targetId),
+      (snap) => {
+        if (!snap.exists()) {
+          setTripNotice('That ride request was cancelled by the passenger before acceptance.');
+          setIncomingOffer((prev) => (prev?.id === targetId ? null : prev));
+          onFocusedRideConsumed?.();
+          return;
+        }
+
+        const rideDoc: RideRecord = {
+          id: snap.id,
+          ...(snap.data() as Omit<RideRecord, 'id'>),
+        };
+
+        // Already accepted/in-progress by this driver -> focus active control panel & consume deep link
+        if (
+          rideDoc.driverId === user.uid &&
+          (rideDoc.status === 'accepted' ||
+            rideDoc.status === 'arriving' ||
+            rideDoc.status === 'in_progress')
+        ) {
+          setIncomingOffer(null);
+          onFocusedRideConsumed?.();
+          return;
+        }
+
+        // Terminal or taken by another driver
+        if (
+          rideDoc.status === 'cancelled' ||
+          rideDoc.status === 'completed' ||
+          isRidePermanentlyCancelled(rideDoc.id) ||
+          (rideDoc.driverId && rideDoc.driverId !== user.uid)
+        ) {
+          markDriverHandledOffer(rideDoc.id);
+          setIncomingOffer((prev) => (prev?.id === targetId ? null : prev));
+          setTripNotice(
+            rideDoc.status === 'cancelled'
+              ? 'This ride request was cancelled by the passenger.'
+              : 'This ride request is no longer available.'
+          );
+          onFocusedRideConsumed?.();
+          return;
+        }
+
+        // Still offered/pending to this driver -> load it directly into the incoming offer screen
+        const now = Date.now();
+        const isExpired =
+          typeof rideDoc.offerExpiresAt === 'number' &&
+          rideDoc.offerExpiresAt > 0 &&
+          rideDoc.offerExpiresAt <= now;
+
+        if (
+          (rideDoc.status === 'offered' || rideDoc.status === 'pending') &&
+          (!rideDoc.currentOfferDriverId || rideDoc.currentOfferDriverId === user.uid) &&
+          !isExpired &&
+          !hasDriverHandledOffer(rideDoc.id)
+        ) {
+          markDriverNotifiedOffer(rideDoc.id);
+          setIncomingOffer(rideDoc);
+          window.setTimeout(() => {
+            incomingOfferCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }, 120);
+          return;
+        }
+
+        if (isExpired) {
+          markDriverHandledOffer(rideDoc.id);
+          setIncomingOffer((prev) => (prev?.id === targetId ? null : prev));
+          setTripNotice('This ride request expired before acceptance.');
+          onFocusedRideConsumed?.();
+        }
+      },
+      () => {
+        onFocusedRideConsumed?.();
+      }
+    );
+
+    return unsub;
+  }, [focusedRideId, user?.uid, onFocusedRideConsumed]);
+
   // Permanently lock out an incoming offer the moment its countdown expires
   useEffect(() => {
     if (!incomingOffer) return;
@@ -672,6 +770,50 @@ export function DriverView({
       // Non-fatal periodic ETA sync
     });
   }, [user, activeRide, activeTripRouteMetrics, liveDriverCoords, driver]);
+
+  // Lock driver UI to Dispatch HUD whenever an active pickup or drop-off ride is in progress
+  useEffect(() => {
+    if (activeRide && activeTab !== 'dispatch') {
+      setActiveTab('dispatch');
+    }
+  }, [activeRide, activeTab]);
+
+  // Automatic Pickup Zone Proximity Transition:
+  // When the driver enters the designated 250m pickup zone during 'accepted', automatically
+  // transition ride status to 'arriving' so the passenger's device fires its high-priority alert & ring
+  useEffect(() => {
+    const rideId = activeRide?.id;
+    const uid = user?.uid;
+    if (!uid || !rideId || activeRide?.driverId !== uid || activeRide?.status !== 'accepted') {
+      return;
+    }
+    const driverCoord = resolveFirstSafeCoord(
+      latestPhoneFixRef.current,
+      liveDriverCoords,
+      { lat: driver?.lat, lng: driver?.lng }
+    );
+    const pickupCoord = extractRidePointCoord(activeRide, 'pickup');
+    if (!driverCoord || !pickupCoord) return;
+
+    const distMeters = Math.round(haversineKm(driverCoord, pickupCoord) * 1000);
+    if (distMeters > PICKUP_ZONE_RADIUS_METERS) return;
+
+    void updateDoc(doc(db, 'rides', rideId), {
+      status: 'arriving',
+      pickupRouteMode: 'go_pick_customer',
+      pickupEtaMins: 1,
+      pickupDistanceKm: Number((distMeters / 1000).toFixed(2)),
+      updatedAt: serverTimestamp(),
+    })
+      .then(() => {
+        setTripNotice(
+          `Entered pickup zone (~${distMeters} m from ${activeRide?.pickupName || 'passenger'}). High-priority nearby alert sent to passenger!`
+        );
+      })
+      .catch(() => {
+        // Non-fatal proximity transition sync
+      });
+  }, [user?.uid, activeRide, liveDriverCoords, driver?.lat, driver?.lng]);
 
   // Sync live customer rating average & ride total back to driver profile for priority dispatch
   useEffect(() => {
@@ -1828,6 +1970,7 @@ export function DriverView({
     markDriverHandledOffer(plan.rideId);
     markDriverNotifiedOffer(plan.rideId);
     setIncomingOffer(null);
+    onFocusedRideConsumed?.();
 
     // Decoupled audio silence/unlock — guarded so audio errors never interrupt acceptance
     try {
@@ -1893,6 +2036,7 @@ export function DriverView({
     markDriverNotifiedOffer(rideId);
     markRidePermanentlyCancelled(rideId);
     setIncomingOffer(null);
+    onFocusedRideConsumed?.();
     try {
       emitDriverAudioEvent({ type: 'silence_offer', rideId });
     } catch {
@@ -2015,10 +2159,11 @@ export function DriverView({
         updatedAt: serverTimestamp(),
       });
 
+      setActiveTripRouteMetrics(null);
       setLiveTrackingLocked(true);
       setNavAutoStartSignal((n) => n + 1);
       setTripNotice(
-        `Trip started! Switched to Green Destination Navigation toward ${activeRide?.dropoffName || 'destination'}.`
+        `Pickup confirmed! HUD switched immediately to Green Drop-off Navigation → ${activeRide?.dropoffName || 'destination'}.`
       );
 
       try {
@@ -2924,6 +3069,75 @@ export function DriverView({
 
   return (
     <div className="flex-1 overflow-y-auto bg-blue-50/30">
+      {/* Persistent Non-Dismissible Pinned Driver HUD Strip (stays visible even while viewing the map) */}
+      {activeRide && (() => {
+        const isDropoffPhase = activeRide.status === 'in_progress';
+        const hudTargetCoord = extractRidePointCoord(
+          activeRide,
+          isDropoffPhase ? 'dropoff' : 'pickup'
+        );
+        const hudMetrics = computeSafeDriveMetrics(
+          currentDriverCoords,
+          hudTargetCoord,
+          activeTripRouteMetrics,
+          driver?.vehicleType || 'car'
+        );
+        return (
+          <div
+            className={`sticky top-0 z-40 px-4 py-2.5 shadow-md border-b-2 flex flex-wrap items-center justify-between gap-2 text-white ${
+              isDropoffPhase
+                ? 'bg-emerald-700 border-emerald-400'
+                : activeRide.status === 'arriving'
+                  ? 'bg-amber-600 border-amber-300'
+                  : 'bg-blue-800 border-blue-400'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Lock className="w-4 h-4 text-amber-300 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-white/90">
+                  {isDropoffPhase
+                    ? 'Drop-off HUD Active · Green Route'
+                    : activeRide.status === 'arriving'
+                      ? 'Pickup Zone Reached · HUD Locked'
+                      : 'Pickup HUD Locked · Blue Route'}
+                </div>
+                <div className="text-xs sm:text-sm font-extrabold truncate">
+                  {isDropoffPhase
+                    ? `Drop-off: ${activeRide.dropoffName || 'Destination'}`
+                    : `Pick up ${activeRide.customerName || 'Passenger'} · ${activeRide.pickupName || 'Pickup'}`}{' '}
+                  <span className="font-mono text-amber-200">
+                    ({hudMetrics.etaLabel} · {safeFormatNumber(hudMetrics.distanceKm, 1, '0.1')} km)
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {!isDropoffPhase ? (
+                <button
+                  type="button"
+                  disabled={tripActionBusy}
+                  onClick={() => void handleStartDestinationNavigation()}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{tripActionBusy ? 'Handing Off...' : 'Confirm Pickup'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={tripActionBusy}
+                  onClick={() => void handleCompleteActiveTrip()}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{tripActionBusy ? 'Completing...' : 'Complete Trip'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
       <div className="max-w-6xl mx-auto px-4 sm:px-6 py-4 sm:py-5 space-y-5">
         {/* Top Axis: Approved Driver Controls, Trip State & Subscription Calendar */}
         <div className="bg-white border border-blue-200 rounded-3xl overflow-hidden shadow-sm">
@@ -3059,26 +3273,37 @@ export function DriverView({
             </div>
           )}
 
-          {/* Sub-navigation Tabs (No Earnings Tab — Earnings are Admin-Only) */}
+          {/* Sub-navigation Tabs (Locked to Dispatch HUD while an active ride is underway) */}
           <div className="grid grid-cols-2 gap-1 p-1 bg-blue-50 rounded-xl border border-blue-100">
             <button
               type="button"
               onClick={() => setActiveTab('dispatch')}
-              className={`min-h-[36px] rounded-lg text-xs font-bold transition-colors ${
+              className={`min-h-[36px] rounded-lg text-xs font-bold transition-colors flex items-center justify-center gap-1.5 ${
                 activeTab === 'dispatch'
                   ? 'bg-blue-700 text-white shadow-sm'
                   : 'text-blue-900 hover:bg-blue-100/70'
               }`}
             >
-              Dispatch
+              {activeRide && <Lock className="w-3 h-3 text-amber-300 shrink-0" />}
+              <span>{activeRide ? 'Active Ride HUD' : 'Dispatch'}</span>
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('subscription')}
+              disabled={Boolean(activeRide)}
+              onClick={() => {
+                if (!activeRide) setActiveTab('subscription');
+              }}
+              title={
+                activeRide
+                  ? 'Locked while active pickup or drop-off HUD is in progress'
+                  : 'View Plans & Promo'
+              }
               className={`min-h-[36px] rounded-lg text-xs font-bold transition-colors ${
-                activeTab === 'subscription'
-                  ? 'bg-blue-700 text-white shadow-sm'
-                  : 'text-blue-900 hover:bg-blue-100/70'
+                activeRide
+                  ? 'text-slate-400 cursor-not-allowed opacity-60'
+                  : activeTab === 'subscription'
+                    ? 'bg-blue-700 text-white shadow-sm'
+                    : 'text-blue-900 hover:bg-blue-100/70'
               }`}
             >
               Plans &amp; Promo
@@ -3118,7 +3343,10 @@ export function DriverView({
                   driver?.vehicleType || 'car'
                 );
                 return (
-                  <div className="rounded-2xl border-2 border-amber-400 bg-gradient-to-br from-blue-950 via-blue-900 to-blue-950 text-white p-4 shadow-lg space-y-3">
+                  <div
+                    ref={incomingOfferCardRef}
+                    className="rounded-2xl border-2 border-amber-400 bg-gradient-to-br from-blue-950 via-blue-900 to-blue-950 text-white p-4 shadow-lg space-y-3"
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <div className="w-9 h-9 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">

@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDocs,
   limit,
@@ -263,15 +264,31 @@ export async function terminateRidePermanently(params: {
 
   // 2. Persist permanent cancellation to Firestore using the exact role-permitted keys
   if (actor === 'customer') {
-    await updateDoc(doc(db, 'rides', ride.id), {
-      status: 'cancelled',
-      currentOfferDriverId: '',
-      offerExpiresAt: 0,
-      notificationSent: true,
-      updatedAt: serverTimestamp(),
-    });
-    // Also sweep any lingering pending/searching/offered ghost bookings for this customer
-    await terminateCustomerStaleBookings(ride.customerId);
+    const isPreAcceptance =
+      ride.status === 'pending' || ride.status === 'searching' || ride.status === 'offered';
+    try {
+      await updateDoc(doc(db, 'rides', ride.id), {
+        status: 'cancelled',
+        currentOfferDriverId: '',
+        offerExpiresAt: 0,
+        notificationSent: true,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (updateErr) {
+      // Fallback for pre-acceptance rides: delete the pending/searching/offered document directly
+      // so the passenger is NEVER trapped and any active driver notification immediately terminates
+      if (isPreAcceptance) {
+        try {
+          await deleteDoc(doc(db, 'rides', ride.id));
+        } catch {
+          throw updateErr;
+        }
+      } else {
+        throw updateErr;
+      }
+    }
+    // Also sweep any lingering pending/searching/offered ghost bookings for this customer (non-blocking)
+    await terminateCustomerStaleBookings(ride.customerId, ride.id).catch(() => {});
     return;
   }
 

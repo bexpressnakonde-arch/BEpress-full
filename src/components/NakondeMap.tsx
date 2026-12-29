@@ -465,7 +465,13 @@ export function NakondeMap({
     const measure = () => {
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
-        setViewport({ width: rect.width, height: rect.height });
+        // Round to integer CSS pixels so IndependentNakondeCanvas, pickup/dropoff pins,
+        // and ImperativeMarkerRegistry share a 100% bit-identical Web Mercator projection!
+        const nextW = Math.max(1, Math.round(rect.width));
+        const nextH = Math.max(1, Math.round(rect.height));
+        setViewport((prev) =>
+          prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }
+        );
       }
     };
     measure();
@@ -538,18 +544,28 @@ export function NakondeMap({
     }
   }, [focusTarget?.lat, focusTarget?.lng, focusZoom, isFollowingUser, animateCameraTo]);
 
-  // Auto-fit route nicely when both pickup and dropoff are chosen
+  // Auto-fit route cleanly when destination or trip stage changes (never fights live GPS movement)
   const lastFitRouteKeyRef = useRef<string>('');
   useEffect(() => {
     const start = routeOrigin ?? (pickup ? { lat: pickup.lat, lng: pickup.lng } : null);
     const end = routeDestination ?? (dropoff ? { lat: dropoff.lat, lng: dropoff.lng } : null);
-    if (!start || !end || !isValidGeoCoord(start) || !isValidGeoCoord(end)) return;
-    const key = `${start.lat.toFixed(4)},${start.lng.toFixed(4)}->${end.lat.toFixed(4)},${end.lng.toFixed(4)}`;
+    if (!start || !end || !isValidGeoCoord(start) || !isValidGeoCoord(end)) {
+      lastFitRouteKeyRef.current = '';
+      return;
+    }
+    // Key on destination + trip stage (+ coarse origin only when not actively following live GPS)
+    // so live driver/passenger movement does NOT bounce the camera away from following them.
+    const originBucket = isFollowingUser
+      ? 'live'
+      : `${start.lat.toFixed(3)},${start.lng.toFixed(3)}`;
+    const key = `${isTripStarted ? 'trip' : 'pickup'}|${originBucket}->${end.lat.toFixed(4)},${end.lng.toFixed(4)}`;
     if (key === lastFitRouteKeyRef.current) return;
     lastFitRouteKeyRef.current = key;
 
-    const fit = computeCameraFit([start, end], viewport, 84, 12.2, 16.5);
-    animateCameraTo(fit.center, fit.zoom, 520);
+    if (!dragStateRef.current.active) {
+      const fit = computeCameraFit([start, end], viewport, 84, 12.2, 16.5);
+      animateCameraTo(fit.center, fit.zoom, 520);
+    }
   }, [
     routeOrigin?.lat,
     routeOrigin?.lng,
@@ -559,6 +575,8 @@ export function NakondeMap({
     pickup?.lng,
     dropoff?.lat,
     dropoff?.lng,
+    isTripStarted,
+    isFollowingUser,
     viewport.width,
     viewport.height,
     animateCameraTo,
@@ -825,11 +843,26 @@ export function NakondeMap({
     return `${cartography.roads.length}:${(h >>> 0).toString(36)}`;
   }, [cartography.roads]);
 
+  const customMapObjects = useMemo(() => {
+    const objects: Array<{ name: string; lat: number; lng: number }> = [];
+    for (const p of cartography.places) {
+      if (p?.name && Number.isFinite(p.lat) && Number.isFinite(p.lng)) {
+        objects.push({ name: p.name, lat: p.lat, lng: p.lng });
+      }
+    }
+    for (const b of cartography.buildings) {
+      if (b?.name && Number.isFinite(b.lat) && Number.isFinite(b.lng)) {
+        objects.push({ name: b.name, lat: b.lat, lng: b.lng });
+      }
+    }
+    return objects;
+  }, [cartography.places, cartography.buildings]);
+
   const bothInCustomMapBounds = useMemo(() => {
     if (!activeRouteStart || !activeRouteEnd) return false;
     return (
-      isWithinCustomMapBounds(activeRouteStart, cartography.roads) &&
-      isWithinCustomMapBounds(activeRouteEnd, cartography.roads)
+      isWithinCustomMapBounds(activeRouteStart, cartography.roads, 0.08) &&
+      isWithinCustomMapBounds(activeRouteEnd, cartography.roads, 0.08)
     );
   }, [activeRouteStart, activeRouteEnd, cartography.roads]);
 
@@ -838,7 +871,8 @@ export function NakondeMap({
     return computeEmbeddedRoadRoute(activeRouteStart, activeRouteEnd, cartography.roads, {
       vehicleType: assignedDriver?.vehicleType,
       destinationName: activeRouteDestinationLabel,
-      maxSnapMeters: bothInCustomMapBounds ? 4500 : 1200,
+      maxSnapMeters: bothInCustomMapBounds ? 8000 : 2500,
+      mapObjects: customMapObjects,
     });
   }, [
     activeRouteStart,
@@ -847,11 +881,12 @@ export function NakondeMap({
     assignedDriver?.vehicleType,
     activeRouteDestinationLabel,
     bothInCustomMapBounds,
+    customMapObjects,
   ]);
 
   const routePoints = useMemo(() => {
     if (!activeRouteStart || !activeRouteEnd) return [];
-    // Strictly trace the visible custom map roads (`cartography.roads`) directly on the canvas
+    // Strictly trace our custom map roads (`cartography.roads`) directly on the canvas
     // whenever snapped to our custom network or inside custom map bounds (zero external API drift).
     if (embeddedRoadRoute?.snappedToEmbeddedNetwork && embeddedRoadRoute.roadPolylinePoints.length >= 2) {
       return embeddedRoadRoute.roadPolylinePoints;

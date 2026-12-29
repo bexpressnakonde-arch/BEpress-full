@@ -14,6 +14,7 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  BellRing,
   CheckCircle2,
   Clock,
   Crosshair,
@@ -21,6 +22,7 @@ import {
   Loader2,
   Navigation,
   Phone,
+  ShieldCheck,
   Star,
   Volume2,
   XCircle,
@@ -113,6 +115,14 @@ import {
   terminateCustomerStaleBookings,
   terminateRidePermanently,
 } from '../utils/rideSessionManager';
+import {
+  PICKUP_ZONE_RADIUS_METERS,
+  closePassengerProximityNotification,
+  enablePassengerBackgroundAlerts,
+  setPassengerTrackingActive,
+  stopPassengerArrivalRingtone,
+  triggerPassengerDriverNearbyAlert,
+} from '../utils/passengerAlertChannel';
 import { useResolvedMapCartography } from '../hooks/useMapCartography';
 
 interface CustomerViewProps {
@@ -215,9 +225,15 @@ export function CustomerView({
   const announcedTripStartIdsRef = useRef<Set<string>>(new Set());
   const announcedCompletedIdsRef = useRef<Set<string>>(new Set());
   const failoverInFlightRef = useRef<string | null>(null);
+  const searchingDispatchInFlightRef = useRef<string | null>(null);
+  const customerScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledPendingRideIdRef = useRef<string | null>(null);
+  // Explicit passenger phase transition: 'Requesting' -> 'Driver Accepted' -> 'Waiting for Arrival'
+  const [driverAcceptedFlashRideId, setDriverAcceptedFlashRideId] = useState<string | null>(null);
+  const [driverNearbyBannerActive, setDriverNearbyBannerActive] = useState(false);
 
   // Refresh clock (1s while an offer countdown is active, 30s otherwise for Peak Hours preview)
-  const offerTickFast = activeRide?.status === 'offered';
+  const offerTickFast = activeRide?.status === 'offered' || activeRide?.status === 'pending';
   useEffect(() => {
     const t = window.setInterval(() => setNowMs(Date.now()), offerTickFast ? 1000 : 30000);
     return () => window.clearInterval(t);
@@ -1238,7 +1254,7 @@ export function CustomerView({
     };
   }, [activeRide, liveOnlineDrivers, liveBackendLocations]);
 
-  // Real-time pickup ETA & distance for approaching driver
+  // Real-time pickup ETA & distance calculated live from driver & passenger coordinates
   const approachingMetrics = useMemo(() => {
     if (!activeRide || (activeRide.status !== 'accepted' && activeRide.status !== 'arriving')) {
       return null;
@@ -1253,37 +1269,71 @@ export function CustomerView({
       routeMetrics,
       activeRide.driverVehicleType || 'car'
     );
+    const hasLiveDriverCoords = Boolean(
+      assignedDriverLive &&
+        Number.isFinite(assignedDriverLive.lat) &&
+        Number.isFinite(assignedDriverLive.lng) &&
+        pickupCoord
+    );
+    const liveDistanceMeters = hasLiveDriverCoords && pickupCoord && assignedDriverLive
+      ? Math.round(haversineKm(assignedDriverLive, pickupCoord) * 1000)
+      : null;
+
+    // Prefer live coordinate/route ETA whenever driver GPS is streaming; fall back to synced Firestore ETA
     const syncedEta =
       typeof activeRide.pickupEtaMins === 'number' &&
       Number.isFinite(activeRide.pickupEtaMins) &&
       activeRide.pickupEtaMins > 0
         ? Math.max(1, Math.round(activeRide.pickupEtaMins))
         : computed.etaMins;
+    const liveEta = hasLiveDriverCoords ? computed.etaMins : syncedEta;
+
     const syncedDist =
       typeof activeRide.pickupDistanceKm === 'number' &&
       Number.isFinite(activeRide.pickupDistanceKm) &&
       activeRide.pickupDistanceKm > 0
         ? Number(safeFormatNumber(activeRide.pickupDistanceKm, 1, '0.1'))
         : computed.distanceKm;
+    const liveDistKm = hasLiveDriverCoords ? computed.distanceKm : syncedDist;
 
     return {
-      etaMins: syncedEta,
-      distKm: syncedDist,
+      etaMins: liveEta,
+      distKm: liveDistKm,
+      distanceMeters: liveDistanceMeters ?? Math.round(liveDistKm * 1000),
+      inPickupZone:
+        activeRide.status === 'arriving' ||
+        (liveDistanceMeters !== null && liveDistanceMeters <= PICKUP_ZONE_RADIUS_METERS),
     };
   }, [activeRide, assignedDriverLive, routeMetrics]);
 
-  // Automatic Customer Voiceover:
-  // 1) Immediately announces "Driver accepted your request, arriving in [X] minutes." on acceptance
-  // 2) Announces trip start when driver switches from Blue Pickup to Green Destination navigation
+  // Passenger State Machine:
+  // 1) Driver Acceptance: Immediately transition 'Requesting' -> 'Driver Accepted' with live ETA -> 'Waiting for Arrival'
+  // 2) Trip Start: Announces destination navigation hand-off when driver confirms pickup
   useEffect(() => {
-    if (!activeRide?.id) return;
+    if (!activeRide?.id) {
+      setDriverAcceptedFlashRideId(null);
+      setDriverNearbyBannerActive(false);
+      setPassengerTrackingActive(false);
+      return;
+    }
+
+    const waitingForArrival =
+      activeRide.status === 'accepted' || activeRide.status === 'arriving';
+    setPassengerTrackingActive(waitingForArrival);
+
+    if (!waitingForArrival) {
+      setDriverNearbyBannerActive(false);
+      closePassengerProximityNotification(activeRide.id);
+      stopPassengerArrivalRingtone();
+    }
 
     if (
-      (activeRide.status === 'accepted' || activeRide.status === 'arriving') &&
+      waitingForArrival &&
       activeRide.driverId &&
       !hasCustomerAnnouncedAcceptance(activeRide.id)
     ) {
       markCustomerAnnouncedAcceptance(activeRide.id);
+      setDriverAcceptedFlashRideId(activeRide.id);
       const etaMins = approachingMetrics?.etaMins ?? 2;
       const vehLabel = formatVehicleTypeLabel(activeRide.driverVehicleType || 'car');
       speakApproachingDriver(vehLabel, activeRide.driverName || 'Your driver', etaMins, true);
@@ -1298,6 +1348,7 @@ export function CustomerView({
       !announcedTripStartIdsRef.current.has(activeRide.id)
     ) {
       announcedTripStartIdsRef.current.add(activeRide.id);
+      setDriverAcceptedFlashRideId(null);
       const vehLabel = formatVehicleTypeLabel(activeRide.driverVehicleType || 'car');
       speakPickupStarted(vehLabel, activeRide.dropoffName || 'your destination', routeMetrics?.steps?.[0], true);
       setActiveRideNavSignal((n) => n + 1);
@@ -1311,6 +1362,50 @@ export function CustomerView({
     activeRide?.dropoffName,
     approachingMetrics?.etaMins,
     routeMetrics?.steps,
+  ]);
+
+  // Smoothly transition the 'Driver Accepted' announcement phase into 'Waiting for Arrival' after 4.5s
+  useEffect(() => {
+    if (!driverAcceptedFlashRideId) return;
+    const timer = window.setTimeout(() => {
+      setDriverAcceptedFlashRideId((curr) => (curr === driverAcceptedFlashRideId ? null : curr));
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [driverAcceptedFlashRideId]);
+
+  // Proximity Alert: when assigned driver enters designated 250m pickup zone (or status === 'arriving'),
+  // trigger high-priority push notification + audible ring/voiceover (works even in background)
+  useEffect(() => {
+    if (
+      !activeRide?.id ||
+      !activeRide.driverId ||
+      (activeRide.status !== 'accepted' && activeRide.status !== 'arriving')
+    ) {
+      return;
+    }
+    if (!approachingMetrics?.inPickupZone) return;
+
+    setDriverNearbyBannerActive(true);
+    triggerPassengerDriverNearbyAlert({
+      rideId: activeRide.id,
+      driverName: activeRide.driverName,
+      driverCar: activeRide.driverCar,
+      driverPlate: activeRide.driverPlate,
+      pickupName: activeRide.pickupName,
+      distanceMeters: approachingMetrics.distanceMeters,
+      driverPhoto: activeRide.driverPhoto,
+    });
+  }, [
+    activeRide?.id,
+    activeRide?.status,
+    activeRide?.driverId,
+    activeRide?.driverName,
+    activeRide?.driverCar,
+    activeRide?.driverPlate,
+    activeRide?.pickupName,
+    activeRide?.driverPhoto,
+    approachingMetrics?.inPickupZone,
+    approachingMetrics?.distanceMeters,
   ]);
 
   // Stream live customer GPS coordinates to the active ride doc while waiting for pickup
@@ -1393,6 +1488,54 @@ export function CustomerView({
       });
   }, [user?.uid, activeRide, nowMs, freeStationaryDrivers]);
 
+  // Auto-dispatch to the nearest available driver immediately when a ride is in 'searching'/'pending'
+  useEffect(() => {
+    if (
+      !user?.uid ||
+      !activeRide ||
+      (activeRide.status !== 'searching' && activeRide.status !== 'pending')
+    ) {
+      return;
+    }
+    if (freeStationaryDrivers.length === 0) return;
+
+    const alreadyOffered = new Set(
+      Array.isArray(activeRide.offeredDriverIds) ? activeRide.offeredDriverIds : []
+    );
+    const reqType = activeRide.requestedVehicleType || 'car';
+    const pickupCoord = { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
+
+    const matchingCandidates = freeStationaryDrivers
+      .filter((d) => {
+        if (d.uid === user.uid || alreadyOffered.has(d.uid)) return false;
+        if (reqType !== 'any' && (d.vehicleType || 'car') !== reqType) return false;
+        return true;
+      })
+      .sort((a, b) => haversineKm(pickupCoord, a) - haversineKm(pickupCoord, b));
+
+    const nearestDriver = matchingCandidates[0];
+    if (!nearestDriver) return;
+
+    const dispatchKey = `${activeRide.id}:${nearestDriver.uid}`;
+    if (searchingDispatchInFlightRef.current === dispatchKey) return;
+    searchingDispatchInFlightRef.current = dispatchKey;
+
+    updateDoc(doc(db, 'rides', activeRide.id), {
+      status: 'offered',
+      currentOfferDriverId: nearestDriver.uid,
+      offerExpiresAt: Date.now() + 60_000,
+      offeredDriverIds: [...Array.from(alreadyOffered), nearestDriver.uid].slice(-20),
+      notificationSent: false,
+      updatedAt: serverTimestamp(),
+    })
+      .catch(() => {})
+      .finally(() => {
+        if (searchingDispatchInFlightRef.current === dispatchKey) {
+          searchingDispatchInFlightRef.current = null;
+        }
+      });
+  }, [user?.uid, activeRide, freeStationaryDrivers]);
+
   // Fresh Passenger Ride Request Command (clears any stale bookings first so cancelled rides never loop back)
   const handleRequestRide = async () => {
     if (!user) {
@@ -1402,6 +1545,8 @@ export function CustomerView({
     if (!pickup || !dropoff || !estimatedMetrics || bookingBusy) return;
 
     unlockVoiceNavigationAudio();
+    // Unlock OS push notifications & background audio directly from the Request Ride tap
+    void enablePassengerBackgroundAlerts();
     setBookingBusy(true);
     setBookingError(null);
     setArrivalCongratulation(null);
@@ -1502,18 +1647,33 @@ export function CustomerView({
     }
   };
 
-  // Permanent Cancellation: kills session in memory, browser storage, and all pending Firestore rides
+  // Pre-acceptance Permanent Cancellation: kills session in memory, browser storage, and Firestore
+  // Once accepted, active tracking persists until completed at destination or explicitly cancelled by the driver
   const handleCancelActiveRide = useCallback(async () => {
     if (!activeRide || cancelBusy) return;
+    const isPreAcceptance =
+      activeRide.status === 'pending' ||
+      activeRide.status === 'searching' ||
+      activeRide.status === 'offered';
+    if (!isPreAcceptance) {
+      setBoundaryNotice(
+        'Driver already accepted. Active tracking persists until destination completion or explicit driver cancellation.'
+      );
+      return;
+    }
     setCancelBusy(true);
+    setBookingBusy(false);
     setBookingError(null);
     stopVoiceNavigation();
+    stopPassengerArrivalRingtone();
+    closePassengerProximityNotification(activeRide.id);
     setVoiceNavActive(false);
 
     const rideToCancel = activeRide;
-    // Immediately clear UI state & tombstone locally so zero loop-back can happen
+    // Immediately clear UI state & tombstone locally so booking screen returns right away and zero loop-back can happen
     markRidePermanentlyCancelled(rideToCancel.id);
     prevActiveRideIdRef.current = null;
+    lastScrolledPendingRideIdRef.current = null;
     setActiveRide(null);
 
     try {
@@ -1523,7 +1683,8 @@ export function CustomerView({
       });
       setBoundaryNotice('Ride permanently cancelled. You can start a fresh booking anytime.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `rides/${rideToCancel.id}`);
+      console.warn('Customer cancel sync warning:', err);
+      setBoundaryNotice('Ride cancelled. You can book a fresh ride anytime.');
     } finally {
       setCancelBusy(false);
     }
@@ -1572,9 +1733,21 @@ export function CustomerView({
   };
 
   // Dynamic Blue (Pickup) -> Green (Destination) Route Synchronization for Customer Map
+  const isRideWaitingForDriver =
+    activeRide?.status === 'pending' ||
+    activeRide?.status === 'searching' ||
+    activeRide?.status === 'offered';
   const isRideInProgress = activeRide?.status === 'in_progress';
   const isRidePickupPhase =
     activeRide?.status === 'accepted' || activeRide?.status === 'arriving';
+
+  // Auto-scroll to top on mobile whenever a new pending/searching/offered booking starts so Cancel Ride is immediately visible
+  useEffect(() => {
+    if (!activeRide?.id || !isRideWaitingForDriver) return;
+    if (lastScrolledPendingRideIdRef.current === activeRide.id) return;
+    lastScrolledPendingRideIdRef.current = activeRide.id;
+    customerScrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [activeRide?.id, isRideWaitingForDriver]);
 
   const mapRouteOrigin = useMemo<LatLngLiteral | null>(() => {
     if (isRidePickupPhase && assignedDriverLive) {
@@ -1586,8 +1759,11 @@ export function CustomerView({
       }
       return { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
     }
+    if (voiceNavActive && userLocation && isValidGeoCoord(userLocation)) {
+      return userLocation;
+    }
     return pickup ? { lat: pickup.lat, lng: pickup.lng } : null;
-  }, [isRidePickupPhase, isRideInProgress, assignedDriverLive, activeRide, pickup]);
+  }, [isRidePickupPhase, isRideInProgress, assignedDriverLive, activeRide, voiceNavActive, userLocation, pickup]);
 
   const mapRouteDestination = useMemo<LatLngLiteral | null>(() => {
     if (isRidePickupPhase && activeRide) {
@@ -1625,8 +1801,8 @@ export function CustomerView({
   const truckCount = freeStationaryDrivers.filter((d) => d.vehicleType === 'truck').length;
 
   return (
-    <div className="flex-1 overflow-y-auto bg-blue-50/20">
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 py-4 sm:py-5 space-y-5">
+    <div ref={customerScrollContainerRef} className="flex-1 overflow-y-auto bg-blue-50/20 relative">
+      <div className={`max-w-6xl mx-auto px-4 sm:px-6 py-4 sm:py-5 space-y-5 ${activeRide ? 'pb-24 sm:pb-5' : ''}`}>
         {/* Top Axis: Route Preview & Fare Estimator */}
         <div className="bg-white border border-blue-200 rounded-3xl p-4 sm:p-6 shadow-sm space-y-4">
           {/* Permission-Based Continuous GPS Updates Prompt */}
@@ -1682,29 +1858,45 @@ export function CustomerView({
               className={`rounded-2xl border-2 overflow-hidden shadow-sm transition-colors ${
                 isRideInProgress
                   ? 'border-emerald-500 bg-emerald-50/40'
-                  : 'border-blue-600 bg-blue-50/40'
+                  : driverNearbyBannerActive && isRidePickupPhase
+                    ? 'border-amber-500 bg-amber-50/40'
+                    : 'border-blue-600 bg-blue-50/40'
               }`}
             >
               <div
                 className={`px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-white ${
-                  isRideInProgress ? 'bg-emerald-700' : 'bg-blue-700'
+                  isRideInProgress
+                    ? 'bg-emerald-700'
+                    : driverNearbyBannerActive && isRidePickupPhase
+                      ? 'bg-amber-600'
+                      : 'bg-blue-700'
                 }`}
               >
                 <div className="min-w-0">
-                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-white/85">
-                    {activeRide.status === 'searching' || activeRide.status === 'offered'
-                      ? 'Searching for Nearest Driver'
+                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-white/90">
+                    {isRideWaitingForDriver
+                      ? 'Requesting · Connecting to Nearest Driver'
                       : isRidePickupPhase
-                        ? 'Driver Coming for Pickup · Blue Route'
+                        ? driverNearbyBannerActive
+                          ? 'Driver Nearby · Entered Pickup Zone'
+                          : driverAcceptedFlashRideId === activeRide.id
+                            ? 'Driver Accepted · Calculating Real-Time ETA'
+                            : 'Waiting for Arrival · Live Blue Pickup Route'
                         : 'Trip In Progress · Green Destination Route'}
                   </div>
                   <h2 className="text-base font-extrabold truncate">
-                    {activeRide.status === 'searching' || activeRide.status === 'offered'
-                      ? 'Sending your ride request...'
+                    {isRideWaitingForDriver
+                      ? 'Requesting nearest available driver...'
                       : isRidePickupPhase
-                        ? `${activeRide.driverName || 'Your driver'} accepted · Arriving in ${
-                            approachingMetrics?.etaMins ?? 2
-                          } ${(approachingMetrics?.etaMins ?? 2) === 1 ? 'min' : 'mins'}`
+                        ? driverNearbyBannerActive
+                          ? `${activeRide.driverName || 'Your driver'} is nearby at your pickup zone!`
+                          : driverAcceptedFlashRideId === activeRide.id
+                            ? `Driver Accepted! ${activeRide.driverName || 'Your driver'} arriving in ${
+                                approachingMetrics?.etaMins ?? 2
+                              } ${(approachingMetrics?.etaMins ?? 2) === 1 ? 'min' : 'mins'}`
+                            : `Waiting for Arrival · ETA ${approachingMetrics?.etaMins ?? 2} ${
+                                (approachingMetrics?.etaMins ?? 2) === 1 ? 'min' : 'mins'
+                              }`
                         : `Heading to ${activeRide.dropoffName}`}
                   </h2>
                 </div>
@@ -1714,15 +1906,15 @@ export function CustomerView({
               </div>
 
               <div className="p-4 space-y-3.5 bg-white">
-                {(activeRide.status === 'searching' || activeRide.status === 'offered') && (
+                {isRideWaitingForDriver && (
                   <div className="flex flex-wrap items-center justify-between gap-3 bg-blue-50 border border-blue-200 rounded-xl p-3">
                     <div className="flex items-center gap-2.5 min-w-0">
                       <Loader2 className="w-5 h-5 text-blue-700 animate-spin shrink-0" />
                       <div className="min-w-0">
                         <div className="text-xs font-extrabold text-blue-950">
                           {activeRide.status === 'offered'
-                            ? 'Waiting for driver to accept your request...'
-                            : 'Looking for an online driver nearby...'}
+                            ? 'Requesting · Waiting for nearest driver to accept...'
+                            : 'Requesting · Searching for the nearest online driver...'}
                         </div>
                         <div className="text-[11px] text-slate-600 truncate">
                           {activeRide.pickupName} → {activeRide.dropoffName}
@@ -1735,6 +1927,37 @@ export function CustomerView({
                         {Math.max(1, Math.ceil((activeRide.offerExpiresAt - nowMs) / 1000))}s
                       </span>
                     )}
+                  </div>
+                )}
+
+                {/* High-Priority Proximity Alert Banner when Driver Enters 250m Pickup Zone */}
+                {isRidePickupPhase && driverNearbyBannerActive && (
+                  <div className="rounded-xl border-2 border-amber-400 bg-amber-50 p-3 flex flex-wrap items-center justify-between gap-2.5 shadow-xs">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
+                        <BellRing className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold text-amber-950">
+                          Driver is Nearby · Inside Pickup Zone!
+                        </div>
+                        <div className="text-[11px] font-semibold text-amber-900">
+                          {activeRide.driverName || 'Your driver'} ({activeRide.driverCar} ·{' '}
+                          {activeRide.driverPlate}) is{' '}
+                          {approachingMetrics && approachingMetrics.distanceMeters > 10
+                            ? `~${approachingMetrics.distanceMeters} m away`
+                            : 'at your pickup point'}
+                          . Please prepare to board.
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => stopPassengerArrivalRingtone()}
+                      className="min-h-[36px] px-3 rounded-lg bg-amber-900 hover:bg-amber-950 text-white text-xs font-extrabold shrink-0"
+                    >
+                      Silence Ring
+                    </button>
                   </div>
                 )}
 
@@ -1769,9 +1992,13 @@ export function CustomerView({
                           <div className="text-[11px] text-slate-600 truncate">
                             {isRideInProgress
                               ? `Destination: ${activeRide.dropoffName}`
-                              : `Arriving in ${approachingMetrics?.etaMins ?? 2} ${
+                              : `Live ETA: ${approachingMetrics?.etaMins ?? 2} ${
                                   (approachingMetrics?.etaMins ?? 2) === 1 ? 'minute' : 'minutes'
-                                } · ${safeFormatNumber(approachingMetrics?.distKm, 1, '0.5')} km away`}
+                                } · ${
+                                  approachingMetrics && approachingMetrics.distanceMeters < 1000
+                                    ? `${approachingMetrics.distanceMeters} m away`
+                                    : `${safeFormatNumber(approachingMetrics?.distKm, 1, '0.5')} km away`
+                                }`}
                           </div>
                         </div>
                       </div>
@@ -1811,44 +2038,70 @@ export function CustomerView({
                       <div className="rounded-xl bg-blue-50 border border-blue-200 px-3 py-2 text-xs font-semibold text-blue-950 flex items-center gap-2">
                         <Navigation className="w-4 h-4 text-blue-700 shrink-0" />
                         <span>
-                          Driver accepted your request, arriving in{' '}
-                          <strong>
-                            {approachingMetrics?.etaMins ?? 2}{' '}
-                            {(approachingMetrics?.etaMins ?? 2) === 1 ? 'minute' : 'minutes'}
-                          </strong>
-                          . Live Blue pickup route is active on your map below.
+                          {driverAcceptedFlashRideId === activeRide.id ? (
+                            <>
+                              <strong>Driver Accepted!</strong> Arriving in{' '}
+                              <strong>
+                                {approachingMetrics?.etaMins ?? 2}{' '}
+                                {(approachingMetrics?.etaMins ?? 2) === 1 ? 'minute' : 'minutes'}
+                              </strong>
+                              . Transitioning to live arrival tracking below.
+                            </>
+                          ) : (
+                            <>
+                              <strong>Waiting for Arrival</strong> · Real-time ETA:{' '}
+                              <strong>
+                                {approachingMetrics?.etaMins ?? 2}{' '}
+                                {(approachingMetrics?.etaMins ?? 2) === 1 ? 'minute' : 'minutes'}
+                              </strong>
+                              . High-priority alert will ring automatically when your driver enters the pickup zone.
+                            </>
+                          )}
                         </span>
                       </div>
                     )}
                   </div>
                 )}
 
-                {/* Action Row: Confirm Arrival (when Green trip started) + Permanent Cancel Ride */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <div className="text-[11px] font-semibold text-slate-600">
+                {/* Action Row: Pre-Acceptance Cancel (while Requesting) OR Persistent Locked Tracking Status */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1 relative z-30">
+                  <div className="text-[11px] font-semibold text-slate-600 truncate">
                     {activeRide.pickupName} → {activeRide.dropoffName}
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {isRideInProgress && (
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
+                    {isRideWaitingForDriver ? (
                       <button
                         type="button"
                         disabled={cancelBusy}
-                        onClick={() => void handleCustomerConfirmArrival()}
-                        className="min-h-[40px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
+                        onClick={() => void handleCancelActiveRide()}
+                        className="w-full sm:w-auto min-h-[48px] px-4 rounded-xl bg-red-600 hover:bg-red-700 active:bg-red-800 text-white text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-1.5 shadow-sm transition-colors touch-manipulation cursor-pointer disabled:opacity-60"
                       >
-                        <Flag className="w-3.5 h-3.5" />
-                        <span>{cancelBusy ? 'Ending...' : 'Arrived · End Ride'}</span>
+                        <XCircle className="w-4 h-4 shrink-0" />
+                        <span>{cancelBusy ? 'Cancelling...' : 'Cancel Ride Request'}</span>
                       </button>
+                    ) : (
+                      <>
+                        {isRideInProgress && (
+                          <button
+                            type="button"
+                            disabled={cancelBusy}
+                            onClick={() => void handleCustomerConfirmArrival()}
+                            className="w-full sm:w-auto min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors touch-manipulation cursor-pointer disabled:opacity-60"
+                          >
+                            <Flag className="w-4 h-4 shrink-0" />
+                            <span>{cancelBusy ? 'Completing...' : 'Arrived at Destination'}</span>
+                          </button>
+                        )}
+                        <div className="min-h-[40px] px-3 py-2 rounded-xl bg-blue-50 border border-blue-200 text-blue-950 text-[11px] font-extrabold inline-flex items-center justify-center gap-1.5">
+                          <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0" />
+                          <span>
+                            {isRideInProgress
+                              ? 'Live Trip Active · Tracking Locked'
+                              : 'Waiting for Arrival · Tracking Active'}
+                          </span>
+                        </div>
+                      </>
                     )}
-                    <button
-                      type="button"
-                      disabled={cancelBusy}
-                      onClick={() => void handleCancelActiveRide()}
-                      className="min-h-[40px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
-                    >
-                      <XCircle className="w-3.5 h-3.5" />
-                      <span>{cancelBusy ? 'Cancelling...' : 'Cancel Ride'}</span>
-                    </button>
                   </div>
                 </div>
               </div>
@@ -3075,27 +3328,146 @@ export function CustomerView({
                     routeSource={routeMetrics.source}
                     autoStartSignal={activeRideNavSignal}
                     autoStartActive={Boolean(isRidePickupPhase || isRideInProgress)}
+                    persistentHud={Boolean(isRidePickupPhase || isRideInProgress)}
                     suppressAutoStartSpeech={Boolean(isRidePickupPhase || isRideInProgress)}
                     disableAutoArrivalEnd={!isRideInProgress}
                     allowAutoVoice={true}
                     onArrived={(dest) => setArrivalCongratulation(dest)}
                     onConfirmArrival={isRideInProgress ? () => void handleCustomerConfirmArrival() : undefined}
-                    onCancelRide={activeRide ? () => void handleCancelActiveRide() : undefined}
+                    onCancelRide={isRideWaitingForDriver ? () => void handleCancelActiveRide() : undefined}
                     actionBusy={cancelBusy}
                     onNavigationStateChange={setVoiceNavActive}
                   />
                 </div>
               )}
 
-            {/* Boundary Toast */}
+            {/* Boundary Toast (non-blocking pointer-events-none so it never blocks Cancel or Map taps) */}
             {boundaryNotice && (
-              <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 bg-blue-950 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-lg whitespace-nowrap">
+              <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-20 bg-blue-950 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-lg max-w-[calc(100%-24px)] text-center">
                 {boundaryNotice}
               </div>
             )}
           </div>
+
+          {/* Mobile-Visible Turn-by-Turn Directions synced to Custom Map Layer */}
+          {((activeRide && (isRidePickupPhase || isRideInProgress)) || (pickup && dropoff)) &&
+            routeMetrics && (
+              <div className="sm:hidden p-3 border-t border-blue-100 bg-slate-50/70">
+                <NavigationDirectionsCard
+                  isTripStarted={Boolean(isRideInProgress)}
+                  title={
+                    isRideInProgress
+                      ? 'Active Ride Navigation (Green)'
+                      : isRidePickupPhase
+                        ? 'Driver Pickup Navigation (Blue)'
+                        : 'Custom Map Directions'
+                  }
+                  subtitle={
+                    isRidePickupPhase && approachingMetrics
+                      ? `${safeFormatNumber(approachingMetrics.distKm, 1, '0.5')} km · Arriving in ${approachingMetrics.etaMins} ${
+                          approachingMetrics.etaMins === 1 ? 'min' : 'mins'
+                        }`
+                      : `${routeMetrics.distanceKm} km · ~${routeMetrics.durationMins} mins`
+                  }
+                  originLabel={
+                    isRidePickupPhase
+                      ? activeRide?.driverName || 'Driver Live GPS'
+                      : activeRide?.pickupName || pickup?.name || 'Current Location'
+                  }
+                  destinationName={
+                    isRidePickupPhase
+                      ? activeRide?.pickupName || 'Your Pickup'
+                      : activeRide?.dropoffName || dropoff?.name || 'Destination'
+                  }
+                  destinationCoords={mapRouteDestination}
+                  userLocation={
+                    assignedDriverLive
+                      ? { lat: assignedDriverLive.lat, lng: assignedDriverLive.lng }
+                      : userLocation
+                  }
+                  steps={routeMetrics.steps}
+                  routeSource={routeMetrics.source}
+                  autoStartSignal={activeRideNavSignal}
+                  autoStartActive={Boolean(isRidePickupPhase || isRideInProgress)}
+                  persistentHud={Boolean(isRidePickupPhase || isRideInProgress)}
+                  suppressAutoStartSpeech={Boolean(isRidePickupPhase || isRideInProgress)}
+                  disableAutoArrivalEnd={!isRideInProgress}
+                  allowAutoVoice={true}
+                  onArrived={(dest) => setArrivalCongratulation(dest)}
+                  onConfirmArrival={isRideInProgress ? () => void handleCustomerConfirmArrival() : undefined}
+                  onCancelRide={isRideWaitingForDriver ? () => void handleCancelActiveRide() : undefined}
+                  actionBusy={cancelBusy}
+                  onNavigationStateChange={setVoiceNavActive}
+                />
+              </div>
+            )}
         </div>
       </div>
+
+      {/* Sticky Mobile Ride Bar: 1-Tap Cancel while Requesting; Persistent Live Tracking Status after Driver Accepts */}
+      {activeRide && (
+        <div
+          className={`sm:hidden sticky bottom-0 left-0 right-0 z-40 backdrop-blur-md border-t-2 px-4 py-3 shadow-[0_-4px_16px_rgba(15,23,42,0.12)] flex items-center justify-between gap-3 ${
+            driverNearbyBannerActive && isRidePickupPhase
+              ? 'bg-amber-50/95 border-amber-400'
+              : isRideInProgress
+                ? 'bg-emerald-50/95 border-emerald-400'
+                : 'bg-white/95 border-blue-200'
+          }`}
+        >
+          <div className="min-w-0">
+            <div
+              className={`text-[10px] font-extrabold uppercase tracking-wider ${
+                driverNearbyBannerActive && isRidePickupPhase
+                  ? 'text-amber-800'
+                  : isRideInProgress
+                    ? 'text-emerald-700'
+                    : 'text-blue-700'
+              }`}
+            >
+              {isRideWaitingForDriver
+                ? 'Requesting Driver'
+                : isRidePickupPhase
+                  ? driverNearbyBannerActive
+                    ? 'Driver Nearby · Pickup Zone'
+                    : driverAcceptedFlashRideId === activeRide.id
+                      ? `Driver Accepted · ETA ${approachingMetrics?.etaMins ?? 2}m`
+                      : `Waiting for Arrival · ETA ${approachingMetrics?.etaMins ?? 2}m`
+                  : 'Trip In Progress · Tracking Active'}
+            </div>
+            <div className="text-xs font-extrabold text-blue-950 truncate">
+              {isRideInProgress
+                ? `→ ${activeRide.dropoffName}`
+                : `${activeRide.pickupName} → ${activeRide.dropoffName}`}
+            </div>
+          </div>
+
+          {isRideWaitingForDriver ? (
+            <button
+              type="button"
+              disabled={cancelBusy}
+              onClick={() => void handleCancelActiveRide()}
+              className="min-h-[44px] px-4 rounded-xl bg-red-600 hover:bg-red-700 active:bg-red-800 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0 shadow-sm touch-manipulation cursor-pointer disabled:opacity-60"
+            >
+              <XCircle className="w-4 h-4 shrink-0" />
+              <span>{cancelBusy ? 'Cancelling...' : 'Cancel Ride'}</span>
+            </button>
+          ) : activeRide.driverPhone ? (
+            <a
+              href={`tel:${activeRide.driverPhone.replace(/\s+/g, '')}`}
+              className="min-h-[44px] px-4 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0 shadow-sm"
+            >
+              <Phone className="w-4 h-4 shrink-0" />
+              <span>Call Driver</span>
+            </a>
+          ) : (
+            <span className="min-h-[40px] px-3 rounded-xl bg-blue-700 text-white text-xs font-extrabold inline-flex items-center gap-1 shrink-0">
+              <Navigation className="w-3.5 h-3.5" />
+              <span>Live</span>
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }

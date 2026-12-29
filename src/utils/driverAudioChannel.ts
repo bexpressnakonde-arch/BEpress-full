@@ -535,6 +535,7 @@ function showSystemRideNotification(params: {
   body: string;
   icon?: string;
   tag: string;
+  renotify?: boolean;
   onNotificationOpen?: () => void;
 }): void {
   if (typeof window === 'undefined' || getNotificationPermissionSafe() !== 'granted') {
@@ -542,6 +543,7 @@ function showSystemRideNotification(params: {
   }
 
   activeOfferTag = params.tag;
+  const allowRenotify = Boolean(params.renotify);
 
   const fallbackDirectNotification = () => {
     try {
@@ -552,7 +554,7 @@ function showSystemRideNotification(params: {
         badge: './pwa-192x192.png',
         tag: params.tag,
         requireInteraction: true,
-        renotify: true,
+        renotify: allowRenotify,
       } as NotificationOptions);
       notif.onclick = () => {
         try {
@@ -595,7 +597,7 @@ function showSystemRideNotification(params: {
             body: params.body,
             icon: params.icon || './pwa-192x192.png',
             tag: params.tag,
-            renotify: true,
+            renotify: allowRenotify,
             requireInteraction: true,
             vibrate: [500, 150, 500, 150, 700, 200, 500],
           });
@@ -609,7 +611,7 @@ function showSystemRideNotification(params: {
             icon: params.icon || './pwa-192x192.png',
             badge: './pwa-192x192.png',
             tag: params.tag,
-            renotify: true,
+            renotify: allowRenotify,
             requireInteraction: true,
             vibrate: [500, 150, 500, 150, 700, 200, 500],
             data: {
@@ -846,10 +848,63 @@ export function primeDriverAudioChannel(): void {
   }
 }
 
+const DELIVERED_OFFER_ALERTS_KEY = 'bexpress_delivered_offer_alerts_v1';
+const deliveredOfferAlertIds = new Set<string>();
+
+function hasDeliveredOfferAlert(rideId: string): boolean {
+  if (!rideId) return false;
+  if (deliveredOfferAlertIds.has(rideId)) return true;
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.sessionStorage?.getItem(DELIVERED_OFFER_ALERTS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (typeof item === 'string' && item) deliveredOfferAlertIds.add(item);
+          }
+        }
+      }
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }
+  return deliveredOfferAlertIds.has(rideId);
+}
+
+function recordDeliveredOfferAlert(rideId: string): void {
+  if (!rideId) return;
+  deliveredOfferAlertIds.add(rideId);
+  if (deliveredOfferAlertIds.size > 150) {
+    const trimmed = Array.from(deliveredOfferAlertIds).slice(-120);
+    deliveredOfferAlertIds.clear();
+    for (const id of trimmed) deliveredOfferAlertIds.add(id);
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage?.setItem(
+        DELIVERED_OFFER_ALERTS_KEY,
+        JSON.stringify(Array.from(deliveredOfferAlertIds))
+      );
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
+}
+
 function processDriverAudioEvent(event: DriverAudioEvent): void {
   try {
     switch (event.type) {
       case 'incoming_offer': {
+        const safeRideId = String(event?.rideId || '').trim();
+        // Hard one-shot deduplication guard: a given ride offer can NEVER ring or notify twice
+        if (safeRideId && hasDeliveredOfferAlert(safeRideId)) {
+          return;
+        }
+        if (safeRideId) {
+          recordDeliveredOfferAlert(safeRideId);
+        }
+
         resumeBackgroundAudioContext();
         const safeCustomer = String(event?.customerName || 'Passenger').trim() || 'Passenger';
         const safePickup = String(event?.pickupName || 'Pickup Location').trim() || 'Pickup Location';
@@ -858,7 +913,6 @@ function processDriverAudioEvent(event: DriverAudioEvent): void {
           typeof event?.priceZmw === 'number' && Number.isFinite(event.priceZmw)
             ? event.priceZmw
             : 0;
-        const safeRideId = String(event?.rideId || '').trim();
 
         if (!ringtoneMuted) {
           // Play HTML5 <audio> loud WAV ringtone (works in mobile background!) + Web Audio/speech prompt
@@ -866,13 +920,14 @@ function processDriverAudioEvent(event: DriverAudioEvent): void {
           startDriverRideRingtone(safeCustomer);
         }
 
-        // Send high-priority Service Worker OS notification with phone vibration & tap-to-open
+        // Send high-priority Service Worker OS notification ONCE (renotify: false prevents repeat alerts)
         showSystemRideNotification({
           rideId: safeRideId,
           title: `NEW RIDE (K${safePrice}) · ${safeCustomer}`,
-          body: `Pickup: ${safePickup} → ${safeDropoff}. Tap to Accept or Deny now!`,
+          body: `Pickup: ${safePickup} → ${safeDropoff}. Tap to Accept or Decline now!`,
           icon: event?.customerPhoto || './pwa-192x192.png',
           tag: `bexpress-ride-${safeRideId || 'offer'}`,
+          renotify: false,
           onNotificationOpen: event?.onNotificationOpen,
         });
         return;
@@ -915,6 +970,9 @@ function processDriverAudioEvent(event: DriverAudioEvent): void {
       }
 
       case 'silence_offer': {
+        if (event.rideId) {
+          recordDeliveredOfferAlert(String(event.rideId).trim());
+        }
         stopDriverRideRingtone();
         stopHtml5BackgroundRingtone();
         safeCloseActiveNotification(event.rideId ? `bexpress-ride-${event.rideId}` : undefined);

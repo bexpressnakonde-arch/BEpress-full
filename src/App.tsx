@@ -5,7 +5,7 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { collection, doc, limit, onSnapshot, query, updateDoc, where } from 'firebase/firestore';
+import { collection, doc, limit, onSnapshot, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
 import { Award, BellRing, Briefcase, CheckCircle2, ExternalLink, LogIn, LogOut, X } from 'lucide-react';
 import { AdminView } from './components/AdminView';
 import { AndroidInstallBanner } from './components/AndroidInstallBanner';
@@ -23,11 +23,18 @@ import {
   DEFAULT_APP_CONFIG,
   DEFAULT_PRICING,
   MAIN_ADMIN_EMAIL,
+  haversineKm,
   isSubscriptionCurrentlyActive,
 } from './data/nakondePlaces';
 import { auth, db, googleProvider } from './firebase';
 import { detectEmbedContext, notifyParentWindow } from './utils/embedCompat';
 import { emitDriverAudioEvent, setDriverAudioChannelOnline } from './utils/driverAudioChannel';
+import {
+  PICKUP_ZONE_RADIUS_METERS,
+  closePassengerProximityNotification,
+  setPassengerTrackingActive,
+  triggerPassengerDriverNearbyAlert,
+} from './utils/passengerAlertChannel';
 import {
   hasDriverHandledOffer,
   hasDriverNotifiedOffer,
@@ -72,14 +79,26 @@ const ADMIN_TASK_LABELS: Record<AdminTaskKey, string> = {
   app_controls: 'App Controls CMS',
 };
 
+function resolveInitialRideIdFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const rideId = (params.get('rideId') || '').trim();
+    return rideId || null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveInitialPage(embedCtx: ReturnType<typeof detectEmbedContext>): AppPage {
   if (typeof window === 'undefined') return 'intro';
   try {
-    const hashRaw = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase() as AppPage;
-    if (VALID_PAGES.has(hashRaw)) return hashRaw;
     const params = new URLSearchParams(window.location.search);
     const paramPage = (params.get('page') || params.get('view') || '').trim().toLowerCase() as AppPage;
     if (VALID_PAGES.has(paramPage)) return paramPage;
+    const hashRaw = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase() as AppPage;
+    if (VALID_PAGES.has(hashRaw)) return hashRaw;
+    if ((params.get('rideId') || '').trim()) return 'driver';
   } catch {
     // Ignore malformed query/hash
   }
@@ -114,6 +133,17 @@ function AppContent() {
   const [adminFocusSection, setAdminFocusSection] = useState<AdminTaskKey | undefined>(undefined);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const [bgDriverOffer, setBgDriverOffer] = useState<RideRecord | null>(null);
+  const [bgPassengerRide, setBgPassengerRide] = useState<RideRecord | null>(null);
+  const [focusedDriverRideId, setFocusedDriverRideId] = useState<string | null>(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const view = (params.get('view') || params.get('page') || '').trim().toLowerCase();
+      if (view === 'customer' || window.location.hash.toLowerCase().includes('customer')) {
+        return null;
+      }
+    }
+    return resolveInitialRideIdFromUrl();
+  });
 
   useEffect(() => {
     const onQuotaExceeded = () => setGmpQuotaExceeded(true);
@@ -185,7 +215,12 @@ function AppContent() {
         }
         const offer = valid[0];
         setBgDriverOffer(offer);
-        if (!hasDriverNotifiedOffer(offer.id) && !offer.notificationSent) {
+
+        const alreadyNotifiedRemote =
+          Boolean(offer.notificationSent) ||
+          (Array.isArray(offer.notifiedDriverIds) && offer.notifiedDriverIds.includes(user.uid));
+
+        if (!hasDriverNotifiedOffer(offer.id) && !alreadyNotifiedRemote) {
           markDriverNotifiedOffer(offer.id);
           emitDriverAudioEvent({
             type: 'incoming_offer',
@@ -196,8 +231,24 @@ function AppContent() {
             dropoffName: offer.dropoffName,
             customerPhoto: offer.customerPhoto,
             onNotificationOpen: () => {
+              setFocusedDriverRideId(offer.id);
               navigateToPage('driver');
             },
+          });
+
+          // Persist acknowledgment immediately to Firestore so switching to DriverView or DB updates NEVER re-trigger
+          const prevNotified = Array.isArray(offer.notifiedDriverIds)
+            ? offer.notifiedDriverIds
+            : [];
+          const nextNotified = prevNotified.includes(user.uid)
+            ? prevNotified
+            : [...prevNotified, user.uid].slice(-20);
+          void updateDoc(doc(db, 'rides', offer.id), {
+            notificationSent: true,
+            notifiedDriverIds: nextNotified,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {
+            // Local lock already guards against replay
           });
         }
       },
@@ -206,12 +257,101 @@ function AppContent() {
     return unsub;
   }, [user, signedInUserIsOnlineDriver, page, navigateToPage]);
 
-  // Listen for Service Worker notification clicks to jump straight to Driver dispatch panel
+  // Background passenger active-ride & pickup-zone proximity monitor
+  // Works even when the passenger switches to another tab or puts the app in the background
+  useEffect(() => {
+    if (!user?.uid) {
+      setBgPassengerRide(null);
+      setPassengerTrackingActive(false);
+      return;
+    }
+    const q = query(
+      collection(db, 'rides'),
+      where('customerId', '==', user.uid),
+      where('status', 'in', ['accepted', 'arriving', 'in_progress']),
+      limit(5)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const activeList: RideRecord[] = [];
+        snap.forEach((docSnap) => {
+          const r = { id: docSnap.id, ...(docSnap.data() as Omit<RideRecord, 'id'>) };
+          if (!isRidePermanentlyCancelled(r.id)) {
+            activeList.push(r);
+          }
+        });
+        const ride = activeList[0] ?? null;
+        setBgPassengerRide(ride);
+
+        const waitingForPickup = Boolean(
+          ride && (ride.status === 'accepted' || ride.status === 'arriving')
+        );
+        setPassengerTrackingActive(waitingForPickup);
+        if (!waitingForPickup && ride?.id) {
+          closePassengerProximityNotification(ride.id);
+        }
+      },
+      () => {}
+    );
+    return unsub;
+  }, [user?.uid]);
+
+  // Trigger high-priority background push notification + ring when assigned driver enters passenger pickup zone
+  useEffect(() => {
+    if (
+      !bgPassengerRide ||
+      !bgPassengerRide.driverId ||
+      (bgPassengerRide.status !== 'accepted' && bgPassengerRide.status !== 'arriving')
+    ) {
+      return;
+    }
+    const driverMatch = onlineDrivers.find((d) => d.uid === bgPassengerRide.driverId);
+    const distMeters =
+      driverMatch &&
+      Number.isFinite(driverMatch.lat) &&
+      Number.isFinite(driverMatch.lng) &&
+      Number.isFinite(bgPassengerRide.pickupLat) &&
+      Number.isFinite(bgPassengerRide.pickupLng)
+        ? Math.round(
+            haversineKm(
+              { lat: driverMatch.lat, lng: driverMatch.lng },
+              { lat: bgPassengerRide.pickupLat, lng: bgPassengerRide.pickupLng }
+            ) * 1000
+          )
+        : null;
+
+    const enteredPickupZone =
+      bgPassengerRide.status === 'arriving' ||
+      (distMeters !== null && distMeters <= PICKUP_ZONE_RADIUS_METERS);
+
+    if (enteredPickupZone) {
+      triggerPassengerDriverNearbyAlert({
+        rideId: bgPassengerRide.id,
+        driverName: bgPassengerRide.driverName,
+        driverCar: bgPassengerRide.driverCar,
+        driverPlate: bgPassengerRide.driverPlate,
+        pickupName: bgPassengerRide.pickupName,
+        distanceMeters: distMeters,
+        driverPhoto: bgPassengerRide.driverPhoto,
+        onNotificationOpen: () => navigateToPage('customer'),
+      });
+    }
+  }, [bgPassengerRide, onlineDrivers, navigateToPage]);
+
+  // Listen for Service Worker notification clicks to load the EXACT rideId straight into DriverView or CustomerView
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
     const onSwMessage = (event: MessageEvent) => {
       if (event?.data?.type === 'OPEN_DRIVER_RIDE_OFFER') {
+        const incomingRideId =
+          typeof event?.data?.rideId === 'string' ? event.data.rideId.trim() : '';
+        if (incomingRideId) {
+          setFocusedDriverRideId(incomingRideId);
+        }
         navigateToPage('driver');
+      } else if (event?.data?.type === 'OPEN_CUSTOMER_ACTIVE_RIDE') {
+        navigateToPage('customer');
       }
     };
     navigator.serviceWorker.addEventListener('message', onSwMessage);
@@ -219,6 +359,21 @@ function AppContent() {
       navigator.serviceWorker.removeEventListener('message', onSwMessage);
     };
   }, [navigateToPage]);
+
+  const handleFocusedDriverRideConsumed = useCallback(() => {
+    setFocusedDriverRideId(null);
+    if (typeof window !== 'undefined') {
+      try {
+        const url = new URL(window.location.href);
+        if (url.searchParams.has('rideId')) {
+          url.searchParams.delete('rideId');
+          window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash || '#driver'}`);
+        }
+      } catch {
+        // Ignore history restrictions in embedded frames
+      }
+    }
+  }, []);
 
   useEffect(() => {
     notifyParentWindow({ type: 'ready', page });
@@ -778,10 +933,44 @@ function AppContent() {
           </div>
           <button
             type="button"
-            onClick={() => navigateToPage('driver')}
+            onClick={() => {
+              setFocusedDriverRideId(bgDriverOffer.id);
+              navigateToPage('driver');
+            }}
             className="px-3 py-1 rounded-lg bg-blue-950 hover:bg-blue-900 text-white text-xs font-extrabold shrink-0"
           >
-            Open Driver Panel
+            Open Ride Offer
+          </button>
+        </div>
+      )}
+
+      {/* Persistent Active Passenger Ride Banner when passenger is viewing another tab */}
+      {bgPassengerRide && page !== 'customer' && page !== 'driver' && (
+        <div
+          className={`px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0 z-40 shadow-sm ${
+            bgPassengerRide.status === 'arriving'
+              ? 'bg-amber-400 text-slate-950'
+              : bgPassengerRide.status === 'in_progress'
+                ? 'bg-emerald-700 text-white'
+                : 'bg-blue-700 text-white'
+          }`}
+        >
+          <div className="flex items-center gap-2 text-xs font-extrabold min-w-0">
+            <BellRing className="w-4 h-4 shrink-0" />
+            <span className="truncate">
+              {bgPassengerRide.status === 'arriving'
+                ? `Driver Nearby! ${bgPassengerRide.driverName || 'Your driver'} is in your pickup zone at ${bgPassengerRide.pickupName}`
+                : bgPassengerRide.status === 'in_progress'
+                  ? `Active Trip in Progress → ${bgPassengerRide.dropoffName}`
+                  : `Waiting for Arrival · ${bgPassengerRide.driverName || 'Your driver'} is on the way`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigateToPage('customer')}
+            className="px-3 py-1 rounded-lg bg-blue-950 hover:bg-blue-900 text-white text-xs font-extrabold shrink-0"
+          >
+            Track Live Ride
           </button>
         </div>
       )}
@@ -828,6 +1017,8 @@ function AppContent() {
             user={user}
             pricing={pricing}
             appConfig={appConfig}
+            focusedRideId={focusedDriverRideId}
+            onFocusedRideConsumed={handleFocusedDriverRideConsumed}
             onRequireAuth={() => setShowAuthModal(true)}
             onSubscriptionRequested={handleOptimisticSubCreated}
             onReturnHome={() => navigateToPage('driver')}

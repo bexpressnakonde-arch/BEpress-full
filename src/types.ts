@@ -251,6 +251,7 @@ export interface PromoCodePublic {
 }
 
 export type RideStatus =
+  | 'pending'
   | 'searching'
   | 'offered'
   | 'accepted'

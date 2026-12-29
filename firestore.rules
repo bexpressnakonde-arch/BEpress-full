@@ -1080,7 +1080,7 @@ service cloud.firestore {
         isAdmin() ||
         resource.data.customerId == request.auth.uid ||
         resource.data.driverId == request.auth.uid ||
-        (resource.data.status == 'offered' && resource.data.currentOfferDriverId == request.auth.uid)
+        (resource.data.status in ['pending', 'offered'] && resource.data.currentOfferDriverId == request.auth.uid)
       );
       allow create: if isVerifiedUser() && isValidId(rideId) &&
         isValidRide(incoming()) &&
@@ -1104,8 +1104,9 @@ service cloud.firestore {
               'endedLocationName', 'endedLat', 'endedLng', 'updatedAt'
             ])) ||
           (existing().status != 'completed' && existing().status != 'cancelled' && (
-            // Action: Customer dispatches next driver or cancels pending/active ride (even before driver accepts)
+            // Action: Customer dispatches next driver or cancels pre-acceptance ride (once accepted, only driver cancellation or completion ends the ride)
             (existing().customerId == request.auth.uid &&
+              existing().status in ['pending', 'searching', 'offered'] &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
                 'notificationSent', 'updatedAt'
@@ -1121,12 +1122,12 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'endedLat', 'endedLng', 'endedLocationName', 'updatedAt']) &&
               incoming().status == 'completed') ||
             // Action: Offered Driver marks booking notification delivered once (prevents notification loops)
-            (existing().status == 'offered' &&
+            (existing().status in ['pending', 'offered'] &&
               existing().currentOfferDriverId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly(['notificationSent', 'notifiedDriverIds', 'updatedAt']) &&
               incoming().notificationSent == true) ||
             // Action: Offered Approved Driver accepts ride (enters immediate Blue pickup navigation)
-            (existing().status == 'offered' &&
+            (existing().status in ['pending', 'offered'] &&
               existing().currentOfferDriverId == request.auth.uid &&
               exists(/databases/$(database)/documents/drivers/$(request.auth.uid)) &&
               get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.status == 'active' &&
@@ -1141,7 +1142,7 @@ service cloud.firestore {
               incoming().status in ['accepted', 'arriving'] &&
               incoming().driverId == request.auth.uid) ||
             // Action: Offered Driver denies/rejects ride (permanently cancels or reassigns)
-            (existing().status == 'offered' &&
+            (existing().status in ['pending', 'offered'] &&
               existing().currentOfferDriverId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'currentOfferDriverId', 'offeredDriverIds', 'notificationSent', 'updatedAt'

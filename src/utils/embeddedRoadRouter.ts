@@ -234,13 +234,13 @@ export function snapPointToEmbeddedRoad(
 
 /**
  * Checks whether a lat/lng coordinate lies within the bounding box of the custom map's
- * drivable road network (padded by `padDeg`, default ~5 km). Used to guarantee routing
+ * drivable road network (padded by `padDeg`, default ~9 km). Used to guarantee routing
  * stays locked to the custom map roads and never drifts onto mismatched external APIs.
  */
 export function isWithinCustomMapBounds(
   coord?: Partial<LatLngLiteral> | null,
   roads?: MapPolylineFeature[] | null,
-  padDeg = 0.045
+  padDeg = 0.08
 ): boolean {
   const safeCoord = normalizeGeoCoord(coord);
   if (!safeCoord || !Array.isArray(roads) || roads.length === 0) return false;
@@ -436,9 +436,23 @@ export function computeEmbeddedRoadRoute(
     }
   }
 
-  // 2. Link true crossings & T-junctions between different roads so the street grid is fully navigable
-  // (Crucial so Admin-added roads & side streets connect cleanly into highways and arterials!)
+  // 2. Link true crossings & T-junctions between different roads AND track all split points per segment
+  // so multiple junctions/snaps on the same custom road segment chain sequentially along the exact road geometry!
   const baseSegmentCount = segments.length;
+  const segmentSplits: Array<Array<{ t: number; nodeId: number }>> = Array.from(
+    { length: baseSegmentCount },
+    () => []
+  );
+
+  const recordSegmentSplit = (segIdx: number, t: number, nodeId: number) => {
+    const clampedT = Math.max(0, Math.min(1, t));
+    const list = segmentSplits[segIdx];
+    if (!list) return;
+    if (!list.some((item) => item.nodeId === nodeId)) {
+      list.push({ t: clampedT, nodeId });
+    }
+  };
+
   for (let i = 0; i < baseSegmentCount; i += 1) {
     const segA = segments[i];
     for (let j = i + 1; j < baseSegmentCount; j += 1) {
@@ -463,15 +477,13 @@ export function computeEmbeddedRoadRoute(
       if (crossing) {
         const jNode = addNode(crossing.point.lat, crossing.point.lng, segA.roadId);
         nodes[jNode].roadIds.add(segB.roadId);
-        addBidirectionalEdge(jNode, segA.nodeA, segA.roadName, segA.roadKind);
-        addBidirectionalEdge(jNode, segA.nodeB, segA.roadName, segA.roadKind);
-        addBidirectionalEdge(jNode, segB.nodeA, segB.roadName, segB.roadKind);
-        addBidirectionalEdge(jNode, segB.nodeB, segB.roadName, segB.roadKind);
+        recordSegmentSplit(i, crossing.tA, jNode);
+        recordSegmentSplit(j, crossing.tB, jNode);
       }
     }
   }
 
-  // Also link T-junction endpoints where a road endpoint meets another road's segment within 85m
+  // Also link T-junction endpoints where a road endpoint meets another road's segment within 115m
   // so recently added Admin side roads & extensions seamlessly join the main street network
   const junctionNodeCount = nodes.length;
   for (let nIdx = 0; nIdx < junctionNodeCount; nIdx += 1) {
@@ -490,8 +502,7 @@ export function computeEmbeddedRoadRoute(
       const proj = projectPointOntoSegment(node, seg.a, seg.b);
       if (proj.distanceMeters <= 115) {
         const snapNode = addNode(proj.point.lat, proj.point.lng, seg.roadId);
-        addBidirectionalEdge(snapNode, seg.nodeA, seg.roadName, seg.roadKind);
-        addBidirectionalEdge(snapNode, seg.nodeB, seg.roadName, seg.roadKind);
+        recordSegmentSplit(sIdx, proj.t, snapNode);
         if (snapNode !== nIdx) {
           addBidirectionalEdge(nIdx, snapNode, seg.roadName, seg.roadKind, 1.05);
         }
@@ -503,18 +514,28 @@ export function computeEmbeddedRoadRoute(
   const snapCoordinate = (
     coord: LatLngLiteral,
     tag: string
-  ): { nodeId: number; point: LatLngLiteral; distanceMeters: number; seg: RoadSegment } | null => {
+  ): {
+    nodeId: number;
+    point: LatLngLiteral;
+    distanceMeters: number;
+    seg: RoadSegment;
+    segIdx: number;
+    t: number;
+  } | null => {
     let bestProj: { point: LatLngLiteral; t: number; distanceMeters: number } | null = null;
     let bestSeg: RoadSegment | null = null;
+    let bestSegIdx = -1;
 
-    for (const seg of segments) {
+    for (let idx = 0; idx < segments.length; idx += 1) {
+      const seg = segments[idx];
       const proj = projectPointOntoSegment(coord, seg.a, seg.b);
       if (!bestProj || proj.distanceMeters < bestProj.distanceMeters) {
         bestProj = proj;
         bestSeg = seg;
+        bestSegIdx = idx;
       }
     }
-    if (!bestProj || !bestSeg) return null;
+    if (!bestProj || !bestSeg || bestSegIdx < 0) return null;
 
     const snapNodeId = nodes.length;
     nodes.push({
@@ -524,18 +545,40 @@ export function computeEmbeddedRoadRoute(
       roadIds: new Set([tag, bestSeg.roadId]),
     });
     adj.push([]);
-    addBidirectionalEdge(snapNodeId, bestSeg.nodeA, bestSeg.roadName, bestSeg.roadKind);
-    addBidirectionalEdge(snapNodeId, bestSeg.nodeB, bestSeg.roadName, bestSeg.roadKind);
+    recordSegmentSplit(bestSegIdx, bestProj.t, snapNodeId);
     return {
       nodeId: snapNodeId,
       point: bestProj.point,
       distanceMeters: bestProj.distanceMeters,
       seg: bestSeg,
+      segIdx: bestSegIdx,
+      t: bestProj.t,
     };
   };
 
   const startSnap = snapCoordinate(origin, '__start__');
   const endSnap = snapCoordinate(destination, '__end__');
+
+  // Chain every split point (crossings, T-junctions, origin snap, destination snap) in exact order
+  // along each custom road segment so polylines trace every road turn with zero backtracking!
+  for (let sIdx = 0; sIdx < baseSegmentCount; sIdx += 1) {
+    const splits = segmentSplits[sIdx];
+    if (!splits || splits.length === 0) continue;
+    const seg = segments[sIdx];
+    const orderedChain = [
+      { t: 0, nodeId: seg.nodeA },
+      ...splits,
+      { t: 1, nodeId: seg.nodeB },
+    ].sort((x, y) => x.t - y.t);
+
+    for (let k = 0; k < orderedChain.length - 1; k += 1) {
+      const u = orderedChain[k].nodeId;
+      const v = orderedChain[k + 1].nodeId;
+      if (u !== v) {
+        addBidirectionalEdge(u, v, seg.roadName, seg.roadKind);
+      }
+    }
+  }
 
   if (
     !startSnap ||
@@ -567,20 +610,6 @@ export function computeEmbeddedRoadRoute(
       destinationSnapMeters: endSnap?.distanceMeters ?? Infinity,
       roadNamesUsed: [],
     };
-  }
-
-  // If both endpoints snapped onto the exact same road segment, connect them directly along that road
-  if (
-    startSnap.seg.roadId === endSnap.seg.roadId &&
-    startSnap.seg.nodeA === endSnap.seg.nodeA &&
-    startSnap.seg.nodeB === endSnap.seg.nodeB
-  ) {
-    addBidirectionalEdge(
-      startSnap.nodeId,
-      endSnap.nodeId,
-      startSnap.seg.roadName,
-      startSnap.seg.roadKind
-    );
   }
 
   // 4. Dijkstra shortest path from startSnap.nodeId -> endSnap.nodeId
@@ -721,9 +750,9 @@ export function computeEmbeddedRoadRoute(
   }
 
   const startConnector: [LatLngLiteral, LatLngLiteral] | null =
-    startSnap.distanceMeters > 12 ? [origin, startSnap.point] : null;
+    startSnap.distanceMeters > 3 ? [origin, startSnap.point] : null;
   const endConnector: [LatLngLiteral, LatLngLiteral] | null =
-    endSnap.distanceMeters > 12 ? [endSnap.point, destination] : null;
+    endSnap.distanceMeters > 3 ? [endSnap.point, destination] : null;
 
   const polylinePoints: LatLngLiteral[] = [];
   if (startConnector) polylinePoints.push(origin);

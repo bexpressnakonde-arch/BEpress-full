@@ -47,6 +47,7 @@ interface NavigationDirectionsCardProps {
   onConfirmArrival?: () => void;
   onCancelRide?: () => void;
   actionBusy?: boolean;
+  persistentHud?: boolean;
   onNavigationStateChange?: (active: boolean) => void;
   className?: string;
 }
@@ -97,11 +98,12 @@ export function NavigationDirectionsCard({
   onConfirmArrival,
   onCancelRide,
   actionBusy = false,
+  persistentHud = false,
   onNavigationStateChange,
   className = '',
 }: NavigationDirectionsCardProps) {
   const [expanded, setExpanded] = useState(false);
-  const [navActive, setNavActive] = useState(Boolean(autoStartActive));
+  const [navActive, setNavActive] = useState(Boolean(autoStartActive || persistentHud));
   const [navEnded, setNavEnded] = useState(false);
   const [arrivedAtDest, setArrivedAtDest] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
@@ -175,13 +177,21 @@ export function NavigationDirectionsCard({
     [resolvedDestName, voiceEnabled, onNavigationStateChange, onArrived]
   );
 
-  // Auto-activate navigation immediately whenever autoStartActive is true or parent increments autoStartSignal
+  // Auto-activate navigation immediately whenever autoStartActive or persistentHud is true
   useEffect(() => {
+    if (persistentHud && !arrivedAtDest) {
+      if (!navActive || navEnded) {
+        setNavEnded(false);
+        setNavActive(true);
+        onNavigationStateChange?.(true);
+      }
+      return;
+    }
     if (autoStartActive && !navActive && !navEnded) {
       setNavActive(true);
       onNavigationStateChange?.(true);
     }
-  }, [autoStartActive, navActive, navEnded, onNavigationStateChange]);
+  }, [autoStartActive, persistentHud, arrivedAtDest, navActive, navEnded, onNavigationStateChange]);
 
   useEffect(() => {
     if (autoStartSignal > lastStartSignalRef.current) {
@@ -474,7 +484,7 @@ export function NavigationDirectionsCard({
               <Navigation className="w-3.5 h-3.5 text-emerald-600 fill-emerald-600" />
               <span>{arrivedAtDest ? 'Restart Navigation' : 'Start Voice Navigation'}</span>
             </button>
-          ) : (
+          ) : !persistentHud ? (
             <button
               type="button"
               onClick={() => handleEndNavigation(false)}
@@ -483,6 +493,11 @@ export function NavigationDirectionsCard({
               <Square className="w-3 h-3 fill-white" />
               <span>End Navigation</span>
             </button>
+          ) : (
+            <span className="min-h-[38px] px-3 py-1.5 rounded-xl bg-black/25 border border-white/20 text-white font-extrabold text-[11px] inline-flex items-center gap-1.5">
+              <Navigation className="w-3.5 h-3.5 text-amber-300" />
+              <span>{isTripStarted ? 'Drop-off HUD Active' : 'Pickup HUD Locked'}</span>
+            </span>
           )}
 
           {currentStep && voiceSupported && (
@@ -496,7 +511,7 @@ export function NavigationDirectionsCard({
             </button>
           )}
 
-          {steps.length > 0 && !arrivedAtDest && (
+          {steps.length > 0 && !arrivedAtDest && (!persistentHud || activeStepIdx < steps.length - 1) && (
             <button
               type="button"
               onClick={handleNextStep}
