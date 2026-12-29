@@ -568,12 +568,12 @@ export function AdminView({
   }, []);
 
   const totalActiveRidesCount = useMemo(() => {
-    const liveStatuses = new Set(['searching', 'offered', 'accepted', 'arriving', 'in_progress']);
+    const liveStatuses = new Set(['searching', 'offered', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']);
     return rides.filter((r) => liveStatuses.has(r.status)).length;
   }, [rides]);
 
   const activeCarRequestsForMap = useMemo(() => {
-    const liveStatuses = new Set(['searching', 'offered', 'accepted', 'arriving', 'in_progress']);
+    const liveStatuses = new Set(['searching', 'offered', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']);
     return rides
       .filter(
         (r) =>
@@ -3885,7 +3885,7 @@ export function AdminView({
                       const liveDriver = ride.driverId
                         ? onlineDriversPublic.find((d) => d.uid === ride.driverId)
                         : undefined;
-                      const isGreenNav = ride.status === 'in_progress';
+                      const isGreenNav = ride.status === 'picked_up' || ride.status === 'in_progress';
                       const vehicleIcon: RealIconName =
                         (ride.driverVehicleType || ride.requestedVehicleType) === 'truck'
                           ? 'truck'
@@ -4002,7 +4002,9 @@ export function AdminView({
                 const selectedRideDriver = selectedVerifiedRide?.driverId
                   ? onlineDriversPublic.find((d) => d.uid === selectedVerifiedRide.driverId) ?? null
                   : null;
-                const selectedRideTripStarted = selectedVerifiedRide?.status === 'in_progress';
+                const selectedRideTripStarted =
+                  selectedVerifiedRide?.status === 'picked_up' ||
+                  selectedVerifiedRide?.status === 'in_progress';
                 const adminRouteOrigin = selectedVerifiedRide
                   ? selectedRideDriver
                     ? { lat: selectedRideDriver.lat, lng: selectedRideDriver.lng }

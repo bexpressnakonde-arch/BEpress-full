@@ -254,8 +254,10 @@ export type RideStatus =
   | 'pending'
   | 'searching'
   | 'offered'
+  | 'assigned'
   | 'accepted'
   | 'arriving'
+  | 'picked_up'
   | 'in_progress'
   | 'completed'
   | 'cancelled';
@@ -285,6 +287,12 @@ export interface RideRecord {
   distanceKm: number;
   durationMins: number;
   priceZmw: number;
+  actualDistanceKm?: number;
+  actualDurationMins?: number;
+  finalFareZmw?: number;
+  fareBaseZmw?: number;
+  fareDistanceZmw?: number;
+  fareTimeZmw?: number;
   peakHourApplied?: boolean;
   peakSurchargeZmw?: number;
   firstTimePromoApplied?: boolean;
@@ -293,6 +301,8 @@ export interface RideRecord {
   promoDiscountZmw?: number;
   promoCommissionZmw?: number;
   status: RideStatus;
+  dispatchLocked?: boolean;
+  assignedAt?: number;
   pickedUpAt?: number;
   completedAt?: number;
   endedLat?: number;

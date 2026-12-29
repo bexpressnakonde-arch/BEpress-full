@@ -36,6 +36,12 @@ import {
   triggerPassengerDriverNearbyAlert,
 } from './utils/passengerAlertChannel';
 import {
+  flushOfflineRideTransitions,
+  isActiveTrackingStatus,
+  isPickupPhaseStatus,
+  loadRideRecoverySnapshot,
+} from './utils/rideStateEngine';
+import {
   hasDriverHandledOffer,
   hasDriverNotifiedOffer,
   isRidePermanentlyCancelled,
@@ -133,6 +139,7 @@ function AppContent() {
   const [adminFocusSection, setAdminFocusSection] = useState<AdminTaskKey | undefined>(undefined);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const [bgDriverOffer, setBgDriverOffer] = useState<RideRecord | null>(null);
+  const [bgDriverActiveRide, setBgDriverActiveRide] = useState<RideRecord | null>(null);
   const [bgPassengerRide, setBgPassengerRide] = useState<RideRecord | null>(null);
   const [focusedDriverRideId, setFocusedDriverRideId] = useState<string | null>(() => {
     if (typeof window !== 'undefined') {
@@ -145,6 +152,14 @@ function AppContent() {
     return resolveInitialRideIdFromUrl();
   });
 
+  // Non-Interference Lock: Active navigation ALWAYS overrides passive views ('intro', 'home', 'promos')
+  // until the active ride transitions to 'completed' or 'cancelled'.
+  const activeNavLockPage: 'driver' | 'customer' | null = bgDriverActiveRide
+    ? 'driver'
+    : bgPassengerRide
+      ? 'customer'
+      : null;
+
   useEffect(() => {
     const onQuotaExceeded = () => setGmpQuotaExceeded(true);
     window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
@@ -152,20 +167,60 @@ function AppContent() {
   }, []);
 
   // Sync URL hash & notify third-party host containers for smooth Android Back button & iframe embedding
-  const navigateToPage = useCallback((nextPage: AppPage) => {
-    setPage(nextPage);
-    try {
-      if (typeof window !== 'undefined' && nextPage !== 'intro') {
-        const targetHash = `#${nextPage}`;
-        if (window.location.hash !== targetHash) {
-          window.history.pushState({ page: nextPage }, '', targetHash);
+  const navigateToPage = useCallback(
+    (nextPage: AppPage) => {
+      const isPassivePage = nextPage === 'intro' || nextPage === 'home' || nextPage === 'promos';
+      const resolvedPage: AppPage =
+        activeNavLockPage && isPassivePage ? activeNavLockPage : nextPage;
+      setPage(resolvedPage);
+      try {
+        if (typeof window !== 'undefined' && resolvedPage !== 'intro') {
+          const targetHash = `#${resolvedPage}`;
+          if (window.location.hash !== targetHash) {
+            window.history.pushState({ page: resolvedPage }, '', targetHash);
+          }
         }
+      } catch {
+        // Ignore history errors in sandboxed iframes
       }
-    } catch {
-      // Ignore history errors in sandboxed iframes
+      notifyParentWindow({ type: 'navigate', page: resolvedPage });
+    },
+    [activeNavLockPage]
+  );
+
+  // Immediately clear active navigation lock and redirect back to home/booking screen on cancel or completion
+  const handleImmediateReturnToScreen = useCallback(
+    (role: 'driver' | 'customer', targetPage: AppPage) => {
+      if (role === 'driver') {
+        setBgDriverActiveRide(null);
+      } else {
+        setBgPassengerRide(null);
+        setPassengerTrackingActive(false);
+      }
+      setPage(targetPage);
+      try {
+        if (typeof window !== 'undefined' && targetPage !== 'intro') {
+          const targetHash = `#${targetPage}`;
+          if (window.location.hash !== targetHash) {
+            window.history.pushState({ page: targetPage }, '', targetHash);
+          }
+        }
+      } catch {
+        // Ignore history errors in sandboxed iframes
+      }
+      notifyParentWindow({ type: 'navigate', page: targetPage });
+    },
+    []
+  );
+
+  // Immediately override passive views whenever an active driver or passenger navigation session is live
+  useEffect(() => {
+    if (!activeNavLockPage) return;
+    if (page === 'intro' || page === 'home' || page === 'promos') {
+      setIntroAutoAdvance(false);
+      navigateToPage(activeNavLockPage);
     }
-    notifyParentWindow({ type: 'navigate', page: nextPage });
-  }, []);
+  }, [activeNavLockPage, page, navigateToPage]);
 
   // Keep the driver's background audio/MediaSession/WakeLock voiceover channel warm even when
   // the online driver temporarily switches to Home/Customer/Promos or minimizes the app.
@@ -183,8 +238,9 @@ function AppContent() {
   }, [page, signedInUserIsOnlineDriver]);
 
   // Background one-shot ride offer listener when an online driver is on another tab or app is minimized
+  // Strictly suppressed while driver already has an active locked ride (preventing double assignment/interference)
   useEffect(() => {
-    if (!user || !signedInUserIsOnlineDriver || page === 'driver') {
+    if (!user || !signedInUserIsOnlineDriver || page === 'driver' || bgDriverActiveRide) {
       setBgDriverOffer(null);
       return;
     }
@@ -201,7 +257,14 @@ function AppContent() {
         const valid: RideRecord[] = [];
         snap.forEach((docSnap) => {
           const offer = { id: docSnap.id, ...(docSnap.data() as Omit<RideRecord, 'id'>) };
-          if (isRidePermanentlyCancelled(offer.id) || hasDriverHandledOffer(offer.id)) return;
+          if (
+            offer.dispatchLocked === true ||
+            (typeof offer.driverId === 'string' && offer.driverId.trim() !== '') ||
+            isRidePermanentlyCancelled(offer.id) ||
+            hasDriverHandledOffer(offer.id)
+          ) {
+            return;
+          }
           if (typeof offer.offerExpiresAt === 'number' && offer.offerExpiresAt > 0 && offer.offerExpiresAt <= now) {
             markDriverHandledOffer(offer.id);
             return;
@@ -260,6 +323,69 @@ function AppContent() {
   // Background passenger active-ride & pickup-zone proximity monitor
   // Works even when the passenger switches to another tab or puts the app in the background
   useEffect(() => {
+    void flushOfflineRideTransitions();
+    const onOnline = () => {
+      void flushOfflineRideTransitions();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, []);
+
+  // Hydrate recovered active rides immediately on startup/reconnect so passive views never flash
+  useEffect(() => {
+    if (!user?.uid) {
+      setBgDriverActiveRide(null);
+      setBgPassengerRide(null);
+      return;
+    }
+    const driverRecovered = loadRideRecoverySnapshot('driver', user.uid);
+    if (
+      driverRecovered?.ride &&
+      isActiveTrackingStatus(driverRecovered.ride.status) &&
+      !isRidePermanentlyCancelled(driverRecovered.ride.id)
+    ) {
+      setBgDriverActiveRide((curr) => curr ?? driverRecovered.ride);
+    }
+    const passengerRecovered = loadRideRecoverySnapshot('customer', user.uid);
+    if (
+      passengerRecovered?.ride &&
+      isActiveTrackingStatus(passengerRecovered.ride.status) &&
+      !isRidePermanentlyCancelled(passengerRecovered.ride.id)
+    ) {
+      setBgPassengerRide((curr) => curr ?? passengerRecovered.ride);
+    }
+  }, [user?.uid]);
+
+  // Global active driver ride monitor (enforces Non-Interference & prevents passive view override)
+  useEffect(() => {
+    if (!user?.uid) {
+      setBgDriverActiveRide(null);
+      return;
+    }
+    const q = query(
+      collection(db, 'rides'),
+      where('driverId', '==', user.uid),
+      where('status', 'in', ['assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
+      limit(5)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const activeList: RideRecord[] = [];
+        snap.forEach((docSnap) => {
+          const r = { id: docSnap.id, ...(docSnap.data() as Omit<RideRecord, 'id'>) };
+          if (!isRidePermanentlyCancelled(r.id)) {
+            activeList.push(r);
+          }
+        });
+        setBgDriverActiveRide(activeList[0] ?? null);
+      },
+      () => {}
+    );
+    return unsub;
+  }, [user?.uid]);
+
+  useEffect(() => {
     if (!user?.uid) {
       setBgPassengerRide(null);
       setPassengerTrackingActive(false);
@@ -268,7 +394,7 @@ function AppContent() {
     const q = query(
       collection(db, 'rides'),
       where('customerId', '==', user.uid),
-      where('status', 'in', ['accepted', 'arriving', 'in_progress']),
+      where('status', 'in', ['assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
       limit(5)
     );
     const unsub = onSnapshot(
@@ -284,9 +410,7 @@ function AppContent() {
         const ride = activeList[0] ?? null;
         setBgPassengerRide(ride);
 
-        const waitingForPickup = Boolean(
-          ride && (ride.status === 'accepted' || ride.status === 'arriving')
-        );
+        const waitingForPickup = Boolean(ride && isPickupPhaseStatus(ride.status));
         setPassengerTrackingActive(waitingForPickup);
         if (!waitingForPickup && ride?.id) {
           closePassengerProximityNotification(ride.id);
@@ -297,13 +421,9 @@ function AppContent() {
     return unsub;
   }, [user?.uid]);
 
-  // Trigger high-priority background push notification + ring when assigned driver enters passenger pickup zone
+  // Trigger high-priority background push notification + ring when assigned driver enters passenger pickup zone (0 mins ETA)
   useEffect(() => {
-    if (
-      !bgPassengerRide ||
-      !bgPassengerRide.driverId ||
-      (bgPassengerRide.status !== 'accepted' && bgPassengerRide.status !== 'arriving')
-    ) {
+    if (!bgPassengerRide || !bgPassengerRide.driverId || !isPickupPhaseStatus(bgPassengerRide.status)) {
       return;
     }
     const driverMatch = onlineDrivers.find((d) => d.uid === bgPassengerRide.driverId);
@@ -323,6 +443,7 @@ function AppContent() {
 
     const enteredPickupZone =
       bgPassengerRide.status === 'arriving' ||
+      bgPassengerRide.pickupEtaMins === 0 ||
       (distMeters !== null && distMeters <= PICKUP_ZONE_RADIUS_METERS);
 
     if (enteredPickupZone) {
@@ -822,7 +943,12 @@ function AppContent() {
           {/* Zone 1: Brand Wordmark + Custom Shield Logo */}
           <button
             type="button"
+            disabled={Boolean(activeNavLockPage)}
             onClick={() => {
+              if (activeNavLockPage) {
+                navigateToPage(activeNavLockPage);
+                return;
+              }
               if (appConfig.showIntroPage && !embedCtx.isEmbeddedApp) {
                 setIntroAutoAdvance(false);
                 setPage('intro');
@@ -830,7 +956,7 @@ function AppContent() {
                 navigateToPage('home');
               }
             }}
-            className="flex items-center gap-2 whitespace-nowrap shrink-0 text-left"
+            className="flex items-center gap-2 whitespace-nowrap shrink-0 text-left disabled:opacity-75 disabled:cursor-not-allowed"
           >
             <img
               src={BRAND_MARK_IMAGE}
@@ -843,17 +969,27 @@ function AppContent() {
             </span>
           </button>
 
-          {/* Zone 2: Page & Role Navigation Links */}
+          {/* Zone 2: Page & Role Navigation Links (Passive tabs locked while Active Navigation is live) */}
           <nav className="flex items-center gap-1 bg-blue-50 border border-blue-100 p-1 rounded-xl overflow-x-auto max-w-full">
             {navItems.map((tab) => {
               const active = page === tab.id;
+              const isPassiveTab = tab.id === 'home' || tab.id === 'promos';
+              const isLockedOut = Boolean(activeNavLockPage && isPassiveTab);
+              const isLockedActiveNav = Boolean(activeNavLockPage && tab.id === activeNavLockPage);
               const pendingAdminBadge =
                 tab.id === 'admin' && isAppAdmin ? totalAdminAlarmCount : 0;
               return (
                 <button
                   key={tab.id}
                   type="button"
+                  disabled={isLockedOut}
+                  title={
+                    isLockedOut
+                      ? 'Active navigation is locked until the current ride completes or is cancelled'
+                      : undefined
+                  }
                   onClick={() => {
+                    if (isLockedOut) return;
                     if (tab.id === 'admin') {
                       if (pendingAdminBadge > 0 && canAdminAccess('alerts')) {
                         setAdminFocusSection('alerts');
@@ -866,13 +1002,20 @@ function AppContent() {
                     navigateToPage(tab.id);
                   }}
                   className={`px-2 sm:px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'bg-blue-700 text-white shadow-sm'
-                      : 'text-blue-900 hover:bg-blue-100/70'
+                    isLockedOut
+                      ? 'text-slate-400 opacity-50 cursor-not-allowed'
+                      : active
+                        ? 'bg-blue-700 text-white shadow-sm'
+                        : 'text-blue-900 hover:bg-blue-100/70'
                   }`}
                 >
                   <RealIcon name={tab.icon} alt={tab.label} className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
                   <span>{tab.label}</span>
+                  {isLockedActiveNav && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-emerald-500 text-slate-950 font-mono text-[9px] font-extrabold leading-none">
+                      NAV
+                    </span>
+                  )}
                   {pendingAdminBadge > 0 && (
                     <span className="px-1.5 py-0.5 rounded-md bg-red-600 text-white font-mono text-[10px] font-extrabold leading-none inline-flex items-center gap-0.5">
                       <BellRing className="w-2.5 h-2.5" />
@@ -950,7 +1093,7 @@ function AppContent() {
           className={`px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0 z-40 shadow-sm ${
             bgPassengerRide.status === 'arriving'
               ? 'bg-amber-400 text-slate-950'
-              : bgPassengerRide.status === 'in_progress'
+              : bgPassengerRide.status === 'picked_up' || bgPassengerRide.status === 'in_progress'
                 ? 'bg-emerald-700 text-white'
                 : 'bg-blue-700 text-white'
           }`}
@@ -960,9 +1103,11 @@ function AppContent() {
             <span className="truncate">
               {bgPassengerRide.status === 'arriving'
                 ? `Driver Nearby! ${bgPassengerRide.driverName || 'Your driver'} is in your pickup zone at ${bgPassengerRide.pickupName}`
-                : bgPassengerRide.status === 'in_progress'
-                  ? `Active Trip in Progress → ${bgPassengerRide.dropoffName}`
-                  : `Waiting for Arrival · ${bgPassengerRide.driverName || 'Your driver'} is on the way`}
+                : bgPassengerRide.status === 'picked_up'
+                  ? `Pickup Confirmed · Route Active → ${bgPassengerRide.dropoffName}`
+                  : bgPassengerRide.status === 'in_progress'
+                    ? `Active Trip Navigation → ${bgPassengerRide.dropoffName}`
+                    : `Waiting for Arrival · ${bgPassengerRide.driverName || 'Your driver'} is on the way`}
             </span>
           </div>
           <button
@@ -1010,7 +1155,7 @@ function AppContent() {
             initialCategory={preferredCategory}
             onRequireAuth={() => setShowAuthModal(true)}
             onOpenPromos={() => navigateToPage('promos')}
-            onReturnHome={() => navigateToPage('home')}
+            onReturnHome={() => handleImmediateReturnToScreen('customer', 'home')}
           />
         ) : page === 'driver' ? (
           <DriverView
@@ -1021,7 +1166,7 @@ function AppContent() {
             onFocusedRideConsumed={handleFocusedDriverRideConsumed}
             onRequireAuth={() => setShowAuthModal(true)}
             onSubscriptionRequested={handleOptimisticSubCreated}
-            onReturnHome={() => navigateToPage('driver')}
+            onReturnHome={() => handleImmediateReturnToScreen('driver', 'driver')}
           />
         ) : page === 'promos' ? (
           <PromoCreatorsView
@@ -1047,10 +1192,10 @@ function AppContent() {
       </div>
 
       <OfflineIndicator />
-      {(page === 'home' || page === 'promos') && <AndroidInstallBanner />}
+      {!activeNavLockPage && (page === 'home' || page === 'promos') && <AndroidInstallBanner />}
 
-      {/* Congratulations Pop-up when an Assistant Admin is Approved by Main Admin */}
-      {showAssistantCongratsModal && helperAdminProfile && (
+      {/* Congratulations Pop-up when an Assistant Admin is Approved by Main Admin (suppressed during Active Navigation) */}
+      {!activeNavLockPage && showAssistantCongratsModal && helperAdminProfile && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => void handleAcknowledgeAssistantCongrats(false)}

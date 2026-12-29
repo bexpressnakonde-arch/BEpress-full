@@ -13,6 +13,8 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -21,15 +23,28 @@ const app = initializeApp(firebaseConfig);
 
 function createResilientFirestore(): Firestore {
   try {
-    // Auto-detect long polling ensures reliable real-time sync in Android/iOS WebViews,
-    // third-party iframes, and restricted mobile carrier networks.
+    // Persistent IndexedDB local cache + auto-detect long polling ensures ride state
+    // survives network drops, mobile carrier switches, and full app restarts without losing transitions.
     return initializeFirestore(
       app,
-      { experimentalAutoDetectLongPolling: true },
+      {
+        experimentalAutoDetectLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
       firebaseConfig.firestoreDatabaseId
     );
   } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    try {
+      return initializeFirestore(
+        app,
+        { experimentalAutoDetectLongPolling: true },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
   }
 }
 

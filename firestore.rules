@@ -300,9 +300,10 @@ service cloud.firestore {
           'pickupName', 'pickupLat', 'pickupLng',
           'dropoffName', 'dropoffLat', 'dropoffLng',
           'distanceKm', 'durationMins', 'priceZmw',
+          'actualDistanceKm', 'actualDurationMins', 'finalFareZmw', 'fareBaseZmw', 'fareDistanceZmw', 'fareTimeZmw',
           'peakHourApplied', 'peakSurchargeZmw',
           'promoCode', 'promoOwnerUid', 'promoDiscountZmw', 'promoCommissionZmw', 'firstTimePromoApplied',
-          'status', 'pickedUpAt', 'completedAt', 'endedLat', 'endedLng', 'endedLocationName', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
+          'status', 'dispatchLocked', 'assignedAt', 'pickedUpAt', 'completedAt', 'endedLat', 'endedLng', 'endedLocationName', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
           'notificationSent', 'notifiedDriverIds',
           'pickupEtaMins', 'pickupDistanceKm', 'pickupRouteMode',
           'paymentMethod', 'paidMarkedByDriver', 'rating', 'ratingComment',
@@ -329,6 +330,12 @@ service cloud.firestore {
         data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 500 &&
         data.durationMins is number && data.durationMins >= 0 && data.durationMins <= 720 &&
         data.priceZmw is number && data.priceZmw >= 0 && data.priceZmw <= 10000 &&
+        (!('actualDistanceKm' in data.keys()) || (data.actualDistanceKm is number && data.actualDistanceKm >= 0 && data.actualDistanceKm <= 500)) &&
+        (!('actualDurationMins' in data.keys()) || (data.actualDurationMins is number && data.actualDurationMins >= 0 && data.actualDurationMins <= 720)) &&
+        (!('finalFareZmw' in data.keys()) || (data.finalFareZmw is number && data.finalFareZmw >= 0 && data.finalFareZmw <= 10000)) &&
+        (!('fareBaseZmw' in data.keys()) || (data.fareBaseZmw is number && data.fareBaseZmw >= 0 && data.fareBaseZmw <= 5000)) &&
+        (!('fareDistanceZmw' in data.keys()) || (data.fareDistanceZmw is number && data.fareDistanceZmw >= 0 && data.fareDistanceZmw <= 10000)) &&
+        (!('fareTimeZmw' in data.keys()) || (data.fareTimeZmw is number && data.fareTimeZmw >= 0 && data.fareTimeZmw <= 5000)) &&
         (!('peakHourApplied' in data.keys()) || data.peakHourApplied is bool) &&
         (!('peakSurchargeZmw' in data.keys()) || (data.peakSurchargeZmw is number && data.peakSurchargeZmw >= 0 && data.peakSurchargeZmw <= 2000)) &&
         data.promoCode is string && data.promoCode.size() <= 24 &&
@@ -336,7 +343,9 @@ service cloud.firestore {
         data.promoDiscountZmw is number && data.promoDiscountZmw >= 0 && data.promoDiscountZmw <= 2000 &&
         data.promoCommissionZmw is number && data.promoCommissionZmw >= 0 && data.promoCommissionZmw <= 500 &&
         (!('firstTimePromoApplied' in data.keys()) || data.firstTimePromoApplied is bool) &&
-        data.status in ['pending', 'searching', 'offered', 'accepted', 'arriving', 'in_progress', 'completed', 'cancelled'] &&
+        data.status in ['pending', 'searching', 'offered', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress', 'completed', 'cancelled'] &&
+        (!('dispatchLocked' in data.keys()) || data.dispatchLocked is bool) &&
+        (!('assignedAt' in data.keys()) || (data.assignedAt is number && data.assignedAt >= 0)) &&
         data.pickedUpAt is number && data.pickedUpAt >= 0 &&
         (!('completedAt' in data.keys()) || (data.completedAt is number && data.completedAt >= 0)) &&
         ((!('endedLat' in data.keys()) && !('endedLng' in data.keys())) ||
@@ -1104,59 +1113,88 @@ service cloud.firestore {
               'endedLocationName', 'endedLat', 'endedLng', 'updatedAt'
             ])) ||
           (existing().status != 'completed' && existing().status != 'cancelled' && (
-            // Action: Customer dispatches next driver or cancels pre-acceptance ride (once accepted, only driver cancellation or completion ends the ride)
+            // Action: Customer dispatches next driver on timeout ONLY while unlocked & pre-acceptance
             (existing().customerId == request.auth.uid &&
               existing().status in ['pending', 'searching', 'offered'] &&
+              existing().driverId == '' &&
+              (!('dispatchLocked' in existing().keys()) || existing().dispatchLocked == false) &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
                 'notificationSent', 'updatedAt'
               ]) &&
-              incoming().status in ['searching', 'offered', 'cancelled']) ||
+              incoming().status in ['searching', 'offered']) ||
+            // Action: Customer cancels ride at ANY point before completion (immediately terminates without re-dispatch)
+            (existing().customerId == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
+                'dispatchLocked', 'notificationSent', 'updatedAt'
+              ]) &&
+              incoming().status == 'cancelled') ||
             // Action: Customer streams live GPS pickup movement while waiting for driver pickup
             (existing().customerId == request.auth.uid &&
-              existing().status in ['pending', 'searching', 'offered', 'accepted', 'arriving'] &&
+              existing().status in ['pending', 'searching', 'offered', 'assigned', 'accepted', 'arriving'] &&
               incoming().diff(existing()).affectedKeys().hasOnly(['pickupLat', 'pickupLng', 'updatedAt'])) ||
-            // Action: Customer confirms arrival / ends active ride to release driver and return home
-            (existing().customerId == request.auth.uid &&
-              existing().status in ['accepted', 'arriving', 'in_progress'] &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'endedLat', 'endedLng', 'endedLocationName', 'updatedAt']) &&
-              incoming().status == 'completed') ||
             // Action: Offered Driver marks booking notification delivered once (prevents notification loops)
             (existing().status in ['pending', 'offered'] &&
+              (!('dispatchLocked' in existing().keys()) || existing().dispatchLocked == false) &&
               existing().currentOfferDriverId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly(['notificationSent', 'notifiedDriverIds', 'updatedAt']) &&
               incoming().notificationSent == true) ||
-            // Action: Offered Approved Driver accepts ride (enters immediate Blue pickup navigation)
-            (existing().status in ['pending', 'offered'] &&
-              existing().currentOfferDriverId == request.auth.uid &&
+            // Action: Atomic Single-Driver Claim (prevents race conditions & locks dispatch state immutably)
+            (existing().status in ['pending', 'searching', 'offered'] &&
+              existing().driverId == '' &&
+              (!('dispatchLocked' in existing().keys()) || existing().dispatchLocked == false) &&
+              (existing().currentOfferDriverId == '' || existing().currentOfferDriverId == request.auth.uid) &&
               exists(/databases/$(database)/documents/drivers/$(request.auth.uid)) &&
               get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.status == 'active' &&
               get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.subscriptionStatus == 'active' &&
               get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.subscriptionEndDate > request.time.toMillis() &&
               incoming().diff(existing()).affectedKeys().hasOnly([
-                'status', 'driverId', 'driverName', 'driverPhone', 'driverMomo',
+                'status', 'dispatchLocked', 'assignedAt', 'driverId', 'driverName', 'driverPhone', 'driverMomo',
                 'driverVehicleType', 'driverCar', 'driverPlate', 'driverPhoto',
-                'currentOfferDriverId', 'notificationSent',
+                'currentOfferDriverId', 'offerExpiresAt', 'notificationSent',
                 'pickupEtaMins', 'pickupDistanceKm', 'pickupRouteMode', 'updatedAt'
               ]) &&
-              incoming().status in ['accepted', 'arriving'] &&
-              incoming().driverId == request.auth.uid) ||
-            // Action: Offered Driver denies/rejects ride (permanently cancels or reassigns)
+              incoming().status in ['assigned', 'accepted', 'arriving'] &&
+              incoming().driverId == request.auth.uid &&
+              incoming().currentOfferDriverId == '') ||
+            // Action: Offered Driver denies/rejects ride (only while unlocked & offered to them)
             (existing().status in ['pending', 'offered'] &&
+              existing().driverId == '' &&
+              (!('dispatchLocked' in existing().keys()) || existing().dispatchLocked == false) &&
               existing().currentOfferDriverId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'currentOfferDriverId', 'offeredDriverIds', 'notificationSent', 'updatedAt'
               ]) &&
               incoming().status in ['searching', 'cancelled']) ||
-            // Action: Assigned Driver chooses pickup command, advances trip status, completes at destination, or cancels active ride
+            // Action: Assigned Driver advances trip status strictly in order:
+            //   1) Pickup Lock (assigned/accepted/arriving) -> Confirm Pickup (picked_up)
+            //   2) Driver-Initiated Drop-off Navigation (picked_up -> in_progress)
+            //   3) Driver-Only End-of-Trip Execution at Destination (picked_up/in_progress -> completed)
+            //   or Driver cancels at any point prior to completion (cancelled)
             (existing().driverId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly([
-                'status', 'pickedUpAt', 'completedAt', 'endedLat', 'endedLng', 'endedLocationName',
+                'status', 'dispatchLocked', 'pickedUpAt', 'completedAt',
+                'endedLat', 'endedLng', 'endedLocationName',
+                'distanceKm', 'durationMins', 'priceZmw',
+                'actualDistanceKm', 'actualDurationMins', 'finalFareZmw',
+                'fareBaseZmw', 'fareDistanceZmw', 'fareTimeZmw',
+                'promoDiscountZmw', 'peakSurchargeZmw',
                 'pickupEtaMins', 'pickupDistanceKm', 'pickupRouteMode',
                 'currentOfferDriverId', 'notificationSent',
                 'paymentMethod', 'paidMarkedByDriver', 'updatedAt'
               ]) &&
-              incoming().status in ['accepted', 'arriving', 'in_progress', 'completed', 'cancelled'])
+              (
+                (incoming().status in ['assigned', 'accepted', 'arriving'] &&
+                  existing().status in ['assigned', 'accepted', 'arriving']) ||
+                (incoming().status == 'picked_up' &&
+                  existing().status in ['assigned', 'accepted', 'arriving', 'picked_up']) ||
+                (incoming().status == 'in_progress' &&
+                  existing().status in ['picked_up', 'in_progress']) ||
+                (incoming().status == 'completed' &&
+                  existing().status in ['picked_up', 'in_progress']) ||
+                incoming().status == 'cancelled'
+              ))
           )) ||
           // Action: Driver marks direct cash/MoMo payment received after trip completion
           (existing().status == 'completed' &&

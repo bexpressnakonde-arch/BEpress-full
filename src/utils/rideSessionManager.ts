@@ -45,8 +45,10 @@ const ACTIVE_RIDE_STATUSES = new Set<string>([
   'pending',
   'searching',
   'offered',
+  'assigned',
   'accepted',
   'arriving',
+  'picked_up',
   'in_progress',
 ]);
 
@@ -271,6 +273,7 @@ export async function terminateRidePermanently(params: {
         status: 'cancelled',
         currentOfferDriverId: '',
         offerExpiresAt: 0,
+        dispatchLocked: false,
         notificationSent: true,
         updatedAt: serverTimestamp(),
       });
@@ -304,6 +307,7 @@ export async function terminateRidePermanently(params: {
     await updateDoc(doc(db, 'rides', ride.id), {
       status: 'cancelled',
       currentOfferDriverId: '',
+      dispatchLocked: false,
       notificationSent: true,
       updatedAt: serverTimestamp(),
     });
@@ -432,11 +436,36 @@ export function computeSafeDriveMetrics(
   origin?: Partial<LatLngLiteral> | null,
   destination?: Partial<LatLngLiteral> | null,
   routeMetrics?: RouteMetrics | null,
-  vehicleType?: VehicleType | null
+  vehicleType?: VehicleType | null,
+  options?: { allowZeroPickupEta?: boolean; pickupZoneMeters?: number }
 ): SafeDriveMetrics {
   const safeOrigin = extractValidCoord(origin);
   const safeDest = extractValidCoord(destination);
   const hasValidCoords = Boolean(safeOrigin && safeDest);
+  const pickupZoneRadius = options?.pickupZoneMeters ?? 250;
+
+  const directMeters =
+    safeOrigin && safeDest
+      ? Math.max(0, Math.round(distanceBetweenMeters(safeOrigin, safeDest)))
+      : null;
+
+  // Zero-minute ETA once driver enters the designated pickup zone
+  if (
+    options?.allowZeroPickupEta &&
+    directMeters !== null &&
+    directMeters <= pickupZoneRadius
+  ) {
+    const distKm = Math.max(0, Number(safeFormatNumber(directMeters / 1000, 2, '0.0')));
+    return {
+      distanceKm: distKm,
+      distanceMeters: directMeters,
+      etaMins: 0,
+      distanceLabel: directMeters < 1000 ? `${directMeters} m` : `${safeFormatNumber(distKm, 1, '0.1')} km`,
+      etaLabel: '0 mins (Nearby)',
+      source: routeMetrics?.source === 'google_routes' ? 'google_routes' : 'direct_estimate',
+      hasValidCoords: true,
+    };
+  }
 
   const rawRouteDist = routeMetrics?.distanceKm;
   const validRouteDist =
@@ -455,7 +484,7 @@ export function computeSafeDriveMetrics(
     const roundedMins = Math.max(1, Math.round(validRouteMins));
     return {
       distanceKm: roundedDist,
-      distanceMeters: Math.max(0, Math.round(roundedDist * 1000)),
+      distanceMeters: directMeters ?? Math.max(0, Math.round(roundedDist * 1000)),
       etaMins: roundedMins,
       distanceLabel: `${safeFormatNumber(roundedDist, 1, '0.1')} km`,
       etaLabel: roundedMins === 1 ? '1 min' : `${roundedMins} mins`,
@@ -487,7 +516,7 @@ export function computeSafeDriveMetrics(
 
   return {
     distanceKm: roadKm,
-    distanceMeters: Math.max(0, Math.round(distanceBetweenMeters(safeOrigin, safeDest))),
+    distanceMeters: directMeters ?? Math.max(0, Math.round(roadKm * 1000)),
     etaMins,
     distanceLabel: `${safeFormatNumber(roadKm, 1, '0.1')} km`,
     etaLabel: etaMins === 1 ? '1 min' : `${etaMins} mins`,
@@ -512,7 +541,7 @@ export function computeSafePassengerProximity(
   driverCoord?: Partial<LatLngLiteral> | null,
   ride?: Partial<RideRecord> | null
 ): SafePassengerProximity | null {
-  if (!ride || ride?.status === 'in_progress') return null;
+  if (!ride || ride?.status === 'picked_up' || ride?.status === 'in_progress') return null;
   const safeDriver = extractValidCoord(driverCoord);
   const safePickup = extractRidePointCoord(ride, 'pickup');
   if (!safeDriver || !safePickup) return null;
