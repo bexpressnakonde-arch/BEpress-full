@@ -99,10 +99,8 @@ import {
 import {
   clearActiveRideBrowserStorage,
   computeSafeDriveMetrics,
-  hasCustomerAnnouncedAcceptance,
   isRidePermanentlyCancelled,
   isRideStatusActive,
-  markCustomerAnnouncedAcceptance,
   markRidePermanentlyCancelled,
   recordActiveRideSession,
   safeFormatNumber,
@@ -116,6 +114,7 @@ import {
   setPassengerTrackingActive,
   stopPassengerArrivalRingtone,
   triggerPassengerDriverNearbyAlert,
+  triggerPassengerRideAcceptedAlert,
 } from '../utils/passengerAlertChannel';
 import {
   DRIVER_ACCEPTANCE_TIMEOUT_MS,
@@ -175,9 +174,38 @@ export function CustomerView({
   const [showPermissionPrompt, setShowPermissionPrompt] = useState(true);
   const [gpsPermissionState, setGpsPermissionState] =
     useState<PhoneLocationPermissionState>('prompt');
-  const [customerPhone, setCustomerPhone] = useState('');
+  const [customerPhone, setCustomerPhone] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      const uidKey = user?.uid ? `bexpress_customer_phone_v1_${user.uid}` : '';
+      const saved =
+        (uidKey ? window.localStorage.getItem(uidKey) : null) ||
+        window.localStorage.getItem('bexpress_customer_phone_v1_last') ||
+        '';
+      return saved.trim();
+    } catch {
+      return '';
+    }
+  });
+  const [phoneDraft, setPhoneDraft] = useState<string>('');
+  const [isEditingPhone, setIsEditingPhone] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const uidKey = user?.uid ? `bexpress_customer_phone_v1_${user.uid}` : '';
+      const saved =
+        (uidKey ? window.localStorage.getItem(uidKey) : null) ||
+        window.localStorage.getItem('bexpress_customer_phone_v1_last') ||
+        '';
+      return !saved.trim();
+    } catch {
+      return true;
+    }
+  });
+  const [phoneSaving, setPhoneSaving] = useState(false);
   const [voiceNavActive, setVoiceNavActive] = useState(false);
   const [arrivalCongratulation, setArrivalCongratulation] = useState<string | null>(null);
+  const acceptedUiFlashedIdsRef = useRef<Set<string>>(new Set());
+  const syncedPickupRideKeyRef = useRef<string>('');
   const stopGpsWatchRef = useRef<(() => void) | null>(null);
   const latestPhoneFixRef = useRef<PhoneLocationFix | null>(null);
   const lastCustomerMoveMsRef = useRef<number>(0);
@@ -602,27 +630,134 @@ export function CustomerView({
     };
   }, [runGpsScan, user?.uid]);
 
-  // Ensure customer profile doc exists when signed in
+  // Persist & hydrate the passenger's saved phone number across localStorage and Firestore
+  const persistCustomerPhoneNumber = useCallback(
+    async (rawPhone: string) => {
+      const cleaned = rawPhone.trim().slice(0, 32);
+      setCustomerPhone(cleaned);
+      setPhoneDraft(cleaned);
+      if (cleaned) {
+        setIsEditingPhone(false);
+      }
+      if (typeof window !== 'undefined') {
+        try {
+          if (cleaned) {
+            window.localStorage.setItem('bexpress_customer_phone_v1_last', cleaned);
+            if (user?.uid) {
+              window.localStorage.setItem(`bexpress_customer_phone_v1_${user.uid}`, cleaned);
+            }
+          }
+        } catch {
+          // Ignore storage restrictions
+        }
+      }
+      if (!user?.uid || !cleaned) return;
+      setPhoneSaving(true);
+      try {
+        const customerRef = doc(db, 'users_customers', user.uid);
+        const snap = await getDoc(customerRef);
+        if (snap.exists()) {
+          await updateDoc(customerRef, {
+            phone: cleaned,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(customerRef, {
+            uid: user.uid,
+            name: user.displayName || 'Nakonde Rider',
+            phone: cleaned,
+            email: user.email || '',
+            photoUrl: user.photoURL || '',
+            role: 'customer',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch {
+        // Local storage already persisted the number cleanly
+      } finally {
+        setPhoneSaving(false);
+      }
+    },
+    [user]
+  );
+
+  // Hydrate saved customer profile & phone number when signed in (never overwriting saved phone with empty)
   useEffect(() => {
-    if (!user) return;
-    const customerRef = doc(db, 'users_customers', user.uid);
-    setDoc(
-      customerRef,
-      {
-        uid: user.uid,
-        name: user.displayName || 'Nakonde Rider',
-        phone: customerPhone || user.phoneNumber || '',
-        email: user.email || '',
-        photoUrl: user.photoURL || '',
-        role: 'customer',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    ).catch(() => {
-      // ignore if existing doc has immutable createdAt
-    });
-  }, [user, customerPhone]);
+    if (!user?.uid) return;
+    let cancelled = false;
+
+    const loadOrCreateProfile = async () => {
+      let localSaved = '';
+      if (typeof window !== 'undefined') {
+        try {
+          localSaved = (
+            window.localStorage.getItem(`bexpress_customer_phone_v1_${user.uid}`) ||
+            window.localStorage.getItem('bexpress_customer_phone_v1_last') ||
+            ''
+          ).trim();
+        } catch {
+          localSaved = '';
+        }
+      }
+      if (localSaved && !cancelled) {
+        setCustomerPhone((curr) => curr || localSaved);
+        setIsEditingPhone(false);
+      }
+
+      try {
+        const customerRef = doc(db, 'users_customers', user.uid);
+        const snap = await getDoc(customerRef);
+        if (cancelled) return;
+        if (snap.exists()) {
+          const data = snap.data() as { phone?: string };
+          const remotePhone = typeof data?.phone === 'string' ? data.phone.trim() : '';
+          const resolvedPhone = remotePhone || localSaved || (user.phoneNumber || '').trim();
+          if (resolvedPhone) {
+            setCustomerPhone(resolvedPhone);
+            setPhoneDraft(resolvedPhone);
+            setIsEditingPhone(false);
+            try {
+              window.localStorage.setItem(`bexpress_customer_phone_v1_${user.uid}`, resolvedPhone);
+              window.localStorage.setItem('bexpress_customer_phone_v1_last', resolvedPhone);
+            } catch {
+              // Non-fatal
+            }
+            if (!remotePhone && localSaved) {
+              void updateDoc(customerRef, {
+                phone: localSaved,
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+          }
+        } else {
+          const initialPhone = localSaved || (user.phoneNumber || '').trim();
+          await setDoc(customerRef, {
+            uid: user.uid,
+            name: user.displayName || 'Nakonde Rider',
+            phone: initialPhone,
+            email: user.email || '',
+            photoUrl: user.photoURL || '',
+            role: 'customer',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          if (initialPhone && !cancelled) {
+            setCustomerPhone(initialPhone);
+            setPhoneDraft(initialPhone);
+            setIsEditingPhone(false);
+          }
+        }
+      } catch {
+        // Non-fatal offline fallback
+      }
+    };
+
+    void loadOrCreateProfile();
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, user?.displayName, user?.email, user?.photoURL, user?.phoneNumber]);
 
   // Continuously capture phone/device compass orientation & rotation for customer marker
   // and stream rotation updates to the backend so phone turns mirror live on laptop/driver maps.
@@ -1295,13 +1430,28 @@ export function CustomerView({
     if (
       waitingForArrival &&
       activeRide.driverId &&
-      !hasCustomerAnnouncedAcceptance(activeRide.id)
+      !acceptedUiFlashedIdsRef.current.has(activeRide.id)
     ) {
-      markCustomerAnnouncedAcceptance(activeRide.id);
+      acceptedUiFlashedIdsRef.current.add(activeRide.id);
       setDriverAcceptedFlashRideId(activeRide.id);
-      const etaMins = approachingMetrics?.etaMins ?? 2;
+      const fallbackEtaMins =
+        typeof activeRide.pickupEtaMins === 'number' &&
+        Number.isFinite(activeRide.pickupEtaMins) &&
+        activeRide.pickupEtaMins > 0
+          ? activeRide.pickupEtaMins
+          : 3;
+      const etaMins = Math.max(1, Math.round(approachingMetrics?.etaMins ?? fallbackEtaMins));
       const vehLabel = formatVehicleTypeLabel(activeRide.driverVehicleType || 'car');
-      speakApproachingDriver(vehLabel, activeRide.driverName || 'Your driver', Math.max(1, etaMins), true);
+      triggerPassengerRideAcceptedAlert({
+        rideId: activeRide.id,
+        driverName: activeRide.driverName || 'your driver',
+        driverCar: activeRide.driverCar,
+        driverPlate: activeRide.driverPlate,
+        vehicleLabel: vehLabel,
+        pickupName: activeRide.pickupName,
+        etaMins,
+        driverPhoto: activeRide.driverPhoto,
+      });
       setActiveRideNavSignal((n) => n + 1);
       window.setTimeout(() => {
         customerMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1323,7 +1473,12 @@ export function CustomerView({
     activeRide?.status,
     activeRide?.driverId,
     activeRide?.driverName,
+    activeRide?.driverCar,
+    activeRide?.driverPlate,
+    activeRide?.driverPhoto,
     activeRide?.driverVehicleType,
+    activeRide?.pickupName,
+    activeRide?.pickupEtaMins,
     activeRide?.dropoffName,
     approachingMetrics?.etaMins,
     routeMetrics?.steps,
@@ -1373,31 +1528,71 @@ export function CustomerView({
     approachingMetrics?.distanceMeters,
   ]);
 
-  // Stream live customer GPS coordinates to the active ride doc while waiting for pickup
+  // Stream synchronized live customer GPS coordinates to the active ride doc AND live backend stream
+  // so once a driver accepts, the driver's map immediately shows the customer's live GPS location.
   useEffect(() => {
-    if (!user?.uid || !activeRide?.id || !userLocation || !livePickupSynced) return;
+    if (!user?.uid || !activeRide?.id || !userLocation) return;
+    const isGpsLive = gpsStatus === 'active' || livePickupSynced;
+    if (!isGpsLive) return;
     if (
       !isPreAcceptanceStatus(activeRide.status) &&
       !isPickupPhaseStatus(activeRide.status)
     ) {
       return;
     }
-    const now = Date.now();
-    if (now - lastRidePickupSyncMsRef.current < 4500) return;
-    const movedMeters =
-      haversineKm(
-        { lat: activeRide.pickupLat, lng: activeRide.pickupLng },
-        userLocation
-      ) * 1000;
-    if (movedMeters < 10) return;
 
+    const syncPhaseKey = `${activeRide.id}:${activeRide.status === 'assigned' || activeRide.status === 'accepted' ? 'accepted' : 'waiting'}`;
+    const isFirstSyncForPhase = syncedPickupRideKeyRef.current !== syncPhaseKey;
+    const now = Date.now();
+    if (!isFirstSyncForPhase && now - lastRidePickupSyncMsRef.current < 4000) return;
+
+    const movedMeters =
+      Number.isFinite(activeRide.pickupLat) && Number.isFinite(activeRide.pickupLng)
+        ? haversineKm(
+            { lat: activeRide.pickupLat, lng: activeRide.pickupLng },
+            userLocation
+          ) * 1000
+        : Infinity;
+    if (!isFirstSyncForPhase && movedMeters < 4) return;
+
+    syncedPickupRideKeyRef.current = syncPhaseKey;
     lastRidePickupSyncMsRef.current = now;
+
+    // Publish to fast live backend presence stream (SSE) for instant Driver Map pin sync
+    void publishLivePresenceToBackend({
+      user,
+      role: 'customer',
+      displayName: user.displayName || 'Nakonde Rider',
+      lat: userLocation.lat,
+      lng: userLocation.lng,
+      heading: customerHeading ?? 0,
+      rotationDeg: customerRotationDegRef.current ?? customerHeading ?? 0,
+      speedKmh: customerSpeedKmh,
+      isMoving: customerIsMoving,
+      accuracyMeters: gpsAccuracyMeters ?? null,
+      source: 'gps',
+    });
+
     updateDoc(doc(db, 'rides', activeRide.id), {
       pickupLat: userLocation.lat,
       pickupLng: userLocation.lng,
       updatedAt: serverTimestamp(),
     }).catch(() => {});
-  }, [user?.uid, activeRide?.id, activeRide?.status, activeRide?.pickupLat, activeRide?.pickupLng, userLocation, livePickupSynced]);
+  }, [
+    user?.uid,
+    user?.displayName,
+    activeRide?.id,
+    activeRide?.status,
+    activeRide?.pickupLat,
+    activeRide?.pickupLng,
+    userLocation,
+    gpsStatus,
+    livePickupSynced,
+    customerHeading,
+    customerSpeedKmh,
+    customerIsMoving,
+    gpsAccuracyMeters,
+  ]);
 
   // Driver Acceptance Timeout (30s): atomically revoke unaccepted offer & silently re-dispatch
   // to the next nearest available driver WITHOUT alerting the passenger.
@@ -1490,14 +1685,49 @@ export function CustomerView({
         maxDrivers: 15,
       });
 
-      const allocated = proximityAllocation?.nearestDriver?.driver;
-      const firstDriver =
-        allocated &&
-        allocated.uid !== user.uid &&
-        escalatedSelection.rankedMatches.some((m) => m.driver.uid === allocated.uid)
-          ? allocated
-          : escalatedSelection.match?.driver ?? null;
-      const wasEscalated = escalatedSelection.escalated;
+      // Persist any newly typed phone number automatically so it stays locked for future rides
+      const effectivePhone = (
+        (isEditingPhone ? phoneDraft : customerPhone) ||
+        customerPhone ||
+        user.phoneNumber ||
+        ''
+      )
+        .trim()
+        .slice(0, 32);
+      if (effectivePhone && (effectivePhone !== customerPhone || isEditingPhone)) {
+        void persistCustomerPhoneNumber(effectivePhone);
+      }
+
+      const allocated = proximityAllocation?.nearestDriver;
+      const allocatedDriver = allocated?.driver;
+      const useAllocated =
+        Boolean(
+          allocatedDriver &&
+            allocatedDriver.uid !== user.uid &&
+            escalatedSelection.rankedMatches.some((m) => m.driver.uid === allocatedDriver.uid)
+        );
+      const firstDriver = useAllocated
+        ? allocatedDriver!
+        : escalatedSelection.match?.driver ?? null;
+      const wasEscalated = !useAllocated && escalatedSelection.escalated;
+
+      // Compute exact arrival minutes and pickup distance for the matched nearest / extended online driver
+      let matchedPickupDistanceKm = 0;
+      let matchedPickupEtaMins = 0;
+      if (useAllocated && allocated) {
+        matchedPickupDistanceKm = Math.max(0.1, Number(allocated.distanceKm.toFixed(2)));
+        matchedPickupEtaMins = Math.max(1, Math.round(allocated.etaMinutes));
+      } else if (escalatedSelection.match && firstDriver) {
+        const roadKm = Math.max(0.1, escalatedSelection.match.distanceKm * 1.25);
+        const speedKmh =
+          firstDriver.vehicleType === 'motorcycle'
+            ? 30
+            : firstDriver.vehicleType === 'truck'
+              ? 24
+              : 28;
+        matchedPickupDistanceKm = Number(roadKm.toFixed(2));
+        matchedPickupEtaMins = Math.max(1, Math.round((roadKm / speedKmh) * 60));
+      }
 
       // 3. Create brand-new Firestore ride document strictly compliant with firestore.rules isValidRide()
       const newRideRef = doc(collection(db, 'rides'));
@@ -1511,7 +1741,7 @@ export function CustomerView({
       const payload = {
         customerId: user.uid,
         customerName: (user.displayName || 'Nakonde Rider').trim().slice(0, 100) || 'Nakonde Rider',
-        customerPhone: (customerPhone || user.phoneNumber || '').trim().slice(0, 32),
+        customerPhone: effectivePhone,
         customerPhoto: (user.photoURL || '').slice(0, 500),
         requestedVehicleType: reqVehicle,
         rideCategory: estimatedMetrics.category,
@@ -1519,7 +1749,7 @@ export function CustomerView({
         driverName: '',
         driverPhone: '',
         driverMomo: '',
-        driverVehicleType: reqVehicle,
+        driverVehicleType: firstDriver?.vehicleType || reqVehicle,
         driverCar: '',
         driverPlate: '',
         driverPhoto: '',
@@ -1548,8 +1778,8 @@ export function CustomerView({
         offeredDriverIds: firstDriver ? [firstDriver.uid] : [],
         notificationSent: false,
         notifiedDriverIds: [],
-        pickupEtaMins: 0,
-        pickupDistanceKm: 0,
+        pickupEtaMins: Math.min(180, Math.max(0, matchedPickupEtaMins)),
+        pickupDistanceKm: Math.min(500, Math.max(0, matchedPickupDistanceKm)),
         pickupRouteMode: 'pending_choice' as const,
         paymentMethod: 'pending' as const,
         paidMarkedByDriver: false,
@@ -1561,11 +1791,12 @@ export function CustomerView({
 
       await setDoc(newRideRef, payload);
       recordActiveRideSession(newRideRef.id, 'customer');
+      const etaLabel = matchedPickupEtaMins > 0 ? ` · ~${matchedPickupEtaMins} min to reach you` : '';
       setBoundaryNotice(
         firstDriver
           ? wasEscalated
-            ? `Escalated & matched to closest online driver: ${firstDriver.displayName} (${firstDriver.carPlate})!`
-            : `Ride request sent to ${firstDriver.displayName} (${firstDriver.carPlate})!`
+            ? `Extended to nearest online driver: ${firstDriver.displayName} (${firstDriver.carPlate})${etaLabel}`
+            : `Ride request sent to ${firstDriver.displayName} (${firstDriver.carPlate})${etaLabel}`
           : 'Booking created — continuously scanning for the next online driver...'
       );
     } catch (err) {
@@ -2680,18 +2911,72 @@ export function CustomerView({
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {/* Optional phone for driver callback */}
+                  {/* Persistent auto-saved contact phone number (locked until customer clicks Change) */}
                   <div>
                     <label className="block text-xs font-bold text-blue-950/70 mb-1">
                       Your Phone Number (so driver can call you)
                     </label>
-                    <input
-                      type="tel"
-                      value={customerPhone}
-                      onChange={(e) => setCustomerPhone(e.target.value)}
-                      placeholder="e.g. 0977 123 456"
-                      className="w-full min-h-[42px] px-3.5 py-2 bg-blue-50/50 focus:bg-white border border-blue-200 focus:border-blue-600 rounded-xl text-sm font-medium outline-none transition-colors"
-                    />
+                    {customerPhone.trim() && !isEditingPhone ? (
+                      <div className="min-h-[42px] px-3.5 py-2 bg-emerald-50/70 border border-emerald-200 rounded-xl flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex items-center gap-2">
+                          <Phone className="w-4 h-4 text-emerald-700 shrink-0" />
+                          <div className="min-w-0">
+                            <div className="text-sm font-extrabold font-mono text-blue-950 truncate">
+                              {customerPhone}
+                            </div>
+                            <div className="text-[10px] font-semibold text-emerald-700">
+                              Saved automatically for future rides
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPhoneDraft(customerPhone);
+                            setIsEditingPhone(true);
+                          }}
+                          className="shrink-0 px-3 py-1.5 rounded-lg bg-white hover:bg-blue-50 border border-blue-200 text-blue-700 font-extrabold text-xs transition-colors"
+                        >
+                          Change
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex gap-2">
+                        <input
+                          type="tel"
+                          value={phoneDraft}
+                          onChange={(e) => setPhoneDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && phoneDraft.trim()) {
+                              e.preventDefault();
+                              void persistCustomerPhoneNumber(phoneDraft);
+                            }
+                          }}
+                          placeholder="e.g. 0977 123 456"
+                          className="flex-1 min-h-[42px] px-3.5 py-2 bg-blue-50/50 focus:bg-white border border-blue-200 focus:border-blue-600 rounded-xl text-sm font-medium outline-none transition-colors"
+                        />
+                        <button
+                          type="button"
+                          disabled={phoneSaving || !phoneDraft.trim()}
+                          onClick={() => void persistCustomerPhoneNumber(phoneDraft)}
+                          className="min-h-[42px] px-3.5 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white font-bold text-xs rounded-xl whitespace-nowrap"
+                        >
+                          {phoneSaving ? '...' : 'Save'}
+                        </button>
+                        {customerPhone.trim() && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPhoneDraft(customerPhone);
+                              setIsEditingPhone(false);
+                            }}
+                            className="min-h-[42px] px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl"
+                          >
+                            Keep
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* Promo Code Input when Admin enables Promo Codes */}
@@ -2846,37 +3131,98 @@ export function CustomerView({
                     </div>
                   </div>
 
-                  {proximityAllocation?.nearestDriver && (
-                    <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0">
-                        <div className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-700">
-                          {proximityAllocation.source === 'routes_matrix'
-                            ? 'Nearest Driver · Live Travel Time Matrix'
-                            : 'Nearest Driver · Estimated Travel Time'}
-                        </div>
-                        <div className="font-extrabold text-blue-950 truncate">
-                          {proximityAllocation.nearestDriver.driver.displayName} ·{' '}
-                          {proximityAllocation.nearestDriver.driver.carModel} (
-                          {proximityAllocation.nearestDriver.driver.carPlate})
-                        </div>
-                      </div>
-                      <div className="shrink-0 text-right font-mono">
-                        <div className="text-xs font-extrabold text-emerald-800">
-                          {proximityAllocation.nearestDriver.etaMinutes} min
-                        </div>
-                        <div className="text-[10px] text-slate-500">
-                          {proximityAllocation.nearestDriver.distanceKm.toFixed(1)} km
-                        </div>
-                      </div>
-                    </div>
-                  )}
+                  {(() => {
+                    const fallbackEsc =
+                      !proximityAllocation?.nearestDriver && pickup && freeStationaryDrivers.length > 0
+                        ? selectBestDriverWithEscalation(pickup, freeStationaryDrivers, {
+                            requestedVehicleType: estimatedMetrics.vehicleType,
+                            selfUid: user?.uid,
+                            allowSelfFallback: false,
+                            escalateToAnyOnlineDriver: true,
+                          })
+                        : null;
+                    const displayMatch = proximityAllocation?.nearestDriver
+                      ? {
+                          driver: proximityAllocation.nearestDriver.driver,
+                          etaMinutes: Math.max(1, Math.round(proximityAllocation.nearestDriver.etaMinutes)),
+                          distanceKm: proximityAllocation.nearestDriver.distanceKm,
+                          escalated: proximityAllocation.escalated,
+                          label:
+                            proximityAllocation.escalated
+                              ? 'Extended to Nearest Online Driver'
+                              : proximityAllocation.source === 'routes_matrix'
+                                ? 'Nearest Driver · Exact Road Arrival Time'
+                                : 'Nearest Driver · Live Arrival Time',
+                        }
+                      : fallbackEsc?.match
+                        ? (() => {
+                            const roadKm = Math.max(0.1, fallbackEsc.match.distanceKm * 1.25);
+                            const speedKmh =
+                              fallbackEsc.match.driver.vehicleType === 'motorcycle'
+                                ? 30
+                                : fallbackEsc.match.driver.vehicleType === 'truck'
+                                  ? 24
+                                  : 28;
+                            return {
+                              driver: fallbackEsc.match.driver,
+                              etaMinutes: Math.max(1, Math.round((roadKm / speedKmh) * 60)),
+                              distanceKm: roadKm,
+                              escalated: fallbackEsc.escalated,
+                              label: fallbackEsc.escalated
+                                ? 'Extended to Nearest Online Driver'
+                                : 'Nearest Online Driver · Live Arrival Time',
+                            };
+                          })()
+                        : null;
 
-                  {proximityLoading && !proximityAllocation?.nearestDriver && freeStationaryDrivers.length > 0 && (
-                    <div className="bg-blue-50/80 border border-blue-200 rounded-xl px-3 py-2 text-[11px] font-semibold text-blue-800">
-                      Calculating travel-time distance matrix for {freeStationaryDrivers.length} online vehicle
-                      {freeStationaryDrivers.length === 1 ? '' : 's'}...
-                    </div>
-                  )}
+                    if (displayMatch) {
+                      return (
+                        <div
+                          className={`rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs border ${
+                            displayMatch.escalated
+                              ? 'bg-blue-50/90 border-blue-200'
+                              : 'bg-emerald-50/80 border-emerald-200'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div
+                              className={`text-[10px] font-extrabold uppercase tracking-wider ${
+                                displayMatch.escalated ? 'text-blue-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {displayMatch.label}
+                            </div>
+                            <div className="font-extrabold text-blue-950 truncate">
+                              {displayMatch.driver.displayName} · {displayMatch.driver.carModel} (
+                              {displayMatch.driver.carPlate})
+                            </div>
+                          </div>
+                          <div className="shrink-0 text-right font-mono">
+                            <div
+                              className={`text-xs font-extrabold ${
+                                displayMatch.escalated ? 'text-blue-900' : 'text-emerald-800'
+                              }`}
+                            >
+                              ~{displayMatch.etaMinutes} min to reach you
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              {displayMatch.distanceKm.toFixed(1)} km away
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (proximityLoading && freeStationaryDrivers.length > 0) {
+                      return (
+                        <div className="bg-blue-50/80 border border-blue-200 rounded-xl px-3 py-2 text-[11px] font-semibold text-blue-800">
+                          Calculating exact arrival minutes for {freeStationaryDrivers.length} online vehicle
+                          {freeStationaryDrivers.length === 1 ? '' : 's'}...
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
 
                   {bookingError && (
                     <div className="bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-red-700">

@@ -1013,12 +1013,46 @@ export function DriverView({
           updatedAt: serverTimestamp(),
         });
         await batch.commit();
+        if (safeOnline) {
+          void publishDriverLocationToBackend({
+            user,
+            lat: safeCoords.lat,
+            lng: safeCoords.lng,
+            heading: 0,
+            rotationDeg: driverRotationDegRef.current ?? 0,
+            speedKmh: 0,
+            accuracyMeters: null,
+            isMoving: false,
+            vehicleType: driver?.vehicleType || 'car',
+            rideCategory: resolveDriverRideCategory(driver),
+            displayName: driver?.name || 'Driver',
+            photoUrl: driver?.driverPhoto || user.photoURL,
+            carModel: driver?.carModel || 'Vehicle',
+            carPlate: driver?.carPlate || '',
+            source: 'gps',
+          });
+        }
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `drivers/${user.uid}`);
       }
     },
     [user, driver, subActive]
   );
+
+  // Automatically arm background phone ringing on first user gesture whenever the driver is online
+  useEffect(() => {
+    if (!driver?.isOnline || driver.status !== 'active' || !subActive) return;
+    setDriverAudioChannelOnline(true);
+    const armOnce = () => {
+      primeDriverAudioChannel();
+    };
+    window.addEventListener('pointerdown', armOnce, { passive: true, once: true });
+    window.addEventListener('touchstart', armOnce, { passive: true, once: true });
+    return () => {
+      window.removeEventListener('pointerdown', armOnce);
+      window.removeEventListener('touchstart', armOnce);
+    };
+  }, [driver?.isOnline, driver?.status, subActive]);
 
   const handleMarkParkedStationary = async () => {
     if (!user?.uid || !driver || driver?.status !== 'active') return;
@@ -4331,10 +4365,30 @@ export function DriverView({
             }}
             pickup={(() => {
               const rideRef = activeRide ?? incomingOffer;
-              const coord = extractRidePointCoord(rideRef, 'pickup');
-              if (!rideRef || !coord) return null;
+              const baseCoord = extractRidePointCoord(rideRef, 'pickup');
+              if (!rideRef || !baseCoord) return null;
+              const liveCustRec =
+                activeRide &&
+                activeRide.customerId &&
+                isPickupPhaseStatus(activeRide.status)
+                  ? liveBackendLocations[activeRide.customerId]
+                  : undefined;
+              const hasFreshCustomerGps = Boolean(
+                liveCustRec &&
+                  liveCustRec.role === 'customer' &&
+                  Date.now() - liveCustRec.updatedAt <= 5 * 60 * 1000 &&
+                  isValidGeoCoord({ lat: liveCustRec.lat, lng: liveCustRec.lng })
+              );
+              const coord = hasFreshCustomerGps
+                ? { lat: liveCustRec!.lat, lng: liveCustRec!.lng }
+                : baseCoord;
+              const custLabel = activeRide
+                ? hasFreshCustomerGps
+                  ? `Customer Live GPS · ${activeRide.customerName || 'Passenger'}`
+                  : `${activeRide.customerName || 'Customer'} Pickup · ${activeRide.pickupName || 'Location'}`
+                : rideRef?.pickupName || 'Customer Pickup';
               return {
-                name: rideRef?.pickupName || 'Customer Pickup',
+                name: custLabel,
                 lat: coord.lat,
                 lng: coord.lng,
               };
@@ -4350,18 +4404,42 @@ export function DriverView({
               };
             })()}
             routeOrigin={activeRide ? currentDriverCoords : null}
-            routeDestination={
-              activeRide
-                ? extractRidePointCoord(
-                    activeRide,
-                    isDropoffPhaseStatus(activeRide?.status) ? 'dropoff' : 'pickup'
-                  )
-                : null
-            }
+            routeDestination={(() => {
+              if (!activeRide) return null;
+              if (isDropoffPhaseStatus(activeRide?.status)) {
+                return extractRidePointCoord(activeRide, 'dropoff');
+              }
+              const liveCustRec = activeRide.customerId
+                ? liveBackendLocations[activeRide.customerId]
+                : undefined;
+              if (
+                liveCustRec &&
+                liveCustRec.role === 'customer' &&
+                Date.now() - liveCustRec.updatedAt <= 5 * 60 * 1000 &&
+                isValidGeoCoord({ lat: liveCustRec.lat, lng: liveCustRec.lng })
+              ) {
+                return { lat: liveCustRec.lat, lng: liveCustRec.lng };
+              }
+              return extractRidePointCoord(activeRide, 'pickup');
+            })()}
             isTripStarted={isDropoffPhaseStatus(activeRide?.status)}
             onRouteComputed={setActiveTripRouteMetrics}
             onlineDrivers={liveOnlineFleetDrivers}
-            passengerProximity={computeSafePassengerProximity(currentDriverCoords, activeRide)}
+            passengerProximity={(() => {
+              if (!activeRide) return null;
+              const liveCustRec =
+                activeRide.customerId && isPickupPhaseStatus(activeRide.status)
+                  ? liveBackendLocations[activeRide.customerId]
+                  : undefined;
+              const hydratedRide =
+                liveCustRec &&
+                liveCustRec.role === 'customer' &&
+                Date.now() - liveCustRec.updatedAt <= 5 * 60 * 1000 &&
+                isValidGeoCoord({ lat: liveCustRec.lat, lng: liveCustRec.lng })
+                  ? { ...activeRide, pickupLat: liveCustRec.lat, pickupLng: liveCustRec.lng }
+                  : activeRide;
+              return computeSafePassengerProximity(currentDriverCoords, hydratedRide);
+            })()}
             showDriverNamesOnMap={true}
             assignedDriver={{
               uid: driver?.uid ?? '',
@@ -4378,17 +4456,30 @@ export function DriverView({
               isMoving: driverIsMoving || Boolean(driver?.isMoving),
               speedKmh: driverSpeedKmh || driver?.speedKmh || 0,
             }}
-            focusTarget={
-              activeRide
-                ? resolveSafeCoordOrFallback(
-                    currentDriverCoords,
-                    extractRidePointCoord(
-                      activeRide,
-                      isDropoffPhaseStatus(activeRide?.status) ? 'dropoff' : 'pickup'
-                    )
-                  )
-                : currentDriverCoords
-            }
+            focusTarget={(() => {
+              if (!activeRide) return currentDriverCoords;
+              if (isDropoffPhaseStatus(activeRide?.status)) {
+                return resolveSafeCoordOrFallback(
+                  currentDriverCoords,
+                  extractRidePointCoord(activeRide, 'dropoff')
+                );
+              }
+              const liveCustRec = activeRide.customerId
+                ? liveBackendLocations[activeRide.customerId]
+                : undefined;
+              const liveCustCoord =
+                liveCustRec &&
+                liveCustRec.role === 'customer' &&
+                Date.now() - liveCustRec.updatedAt <= 5 * 60 * 1000 &&
+                isValidGeoCoord({ lat: liveCustRec.lat, lng: liveCustRec.lng })
+                  ? { lat: liveCustRec.lat, lng: liveCustRec.lng }
+                  : null;
+              return resolveSafeCoordOrFallback(
+                currentDriverCoords,
+                liveCustCoord,
+                extractRidePointCoord(activeRide, 'pickup')
+              );
+            })()}
             onMapClickSelect={(coords) => {
               if (activeRide) return;
               const safeTap = normalizeGeoCoord(coords);

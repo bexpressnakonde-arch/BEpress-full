@@ -27,7 +27,11 @@ import {
 } from './data/nakondePlaces';
 import { auth, db, googleProvider } from './firebase';
 import { detectEmbedContext, notifyParentWindow } from './utils/embedCompat';
-import { emitDriverAudioEvent, setDriverAudioChannelOnline } from './utils/driverAudioChannel';
+import {
+  emitDriverAudioEvent,
+  primeDriverAudioChannel,
+  setDriverAudioChannelOnline,
+} from './utils/driverAudioChannel';
 import { refreshLiveDriverCoordinates, useLiveDriverPool } from './utils/liveDriverPool';
 import {
   clearNotifiedSubscriptionKey,
@@ -39,6 +43,7 @@ import {
   closePassengerProximityNotification,
   setPassengerTrackingActive,
   triggerPassengerDriverNearbyAlert,
+  triggerPassengerRideAcceptedAlert,
 } from './utils/passengerAlertChannel';
 import {
   dispatchSearchingRideAtomically,
@@ -243,10 +248,18 @@ function AppContent() {
   useEffect(() => {
     if (page === 'driver') {
       setBgDriverOffer(null);
-      return;
     }
     if (signedInUserIsOnlineDriver) {
       setDriverAudioChannelOnline(true);
+      const unlockOnce = () => {
+        primeDriverAudioChannel();
+      };
+      window.addEventListener('pointerdown', unlockOnce, { passive: true, once: true });
+      window.addEventListener('touchstart', unlockOnce, { passive: true, once: true });
+      return () => {
+        window.removeEventListener('pointerdown', unlockOnce);
+        window.removeEventListener('touchstart', unlockOnce);
+      };
     }
   }, [page, signedInUserIsOnlineDriver]);
 
@@ -567,6 +580,59 @@ function AppContent() {
     );
     return unsub;
   }, [user?.uid]);
+
+  // Trigger once-per-ride passenger acceptance alert (voiceover + background OS notification)
+  // stating the driver's name and exact remaining minutes to arrive and pick up the passenger.
+  useEffect(() => {
+    if (!bgPassengerRide || !bgPassengerRide.driverId || !isPickupPhaseStatus(bgPassengerRide.status)) {
+      return;
+    }
+    const driverMatch = onlineDrivers.find((d) => d.uid === bgPassengerRide.driverId);
+    const roadKm =
+      driverMatch &&
+      Number.isFinite(driverMatch.lat) &&
+      Number.isFinite(driverMatch.lng) &&
+      Number.isFinite(bgPassengerRide.pickupLat) &&
+      Number.isFinite(bgPassengerRide.pickupLng)
+        ? haversineKm(
+            { lat: driverMatch.lat, lng: driverMatch.lng },
+            { lat: bgPassengerRide.pickupLat, lng: bgPassengerRide.pickupLng }
+          ) * 1.25
+        : null;
+    const rideVehicleType =
+      bgPassengerRide.driverVehicleType || bgPassengerRide.requestedVehicleType || 'car';
+    const speedKmh =
+      rideVehicleType === 'motorcycle'
+        ? 30
+        : rideVehicleType === 'truck'
+          ? 24
+          : 28;
+    const computedEtaMins =
+      typeof bgPassengerRide.pickupEtaMins === 'number' &&
+      Number.isFinite(bgPassengerRide.pickupEtaMins) &&
+      bgPassengerRide.pickupEtaMins > 0
+        ? Math.max(1, Math.round(bgPassengerRide.pickupEtaMins))
+        : roadKm !== null
+          ? Math.max(1, Math.round((roadKm / speedKmh) * 60))
+          : 3;
+
+    triggerPassengerRideAcceptedAlert({
+      rideId: bgPassengerRide.id,
+      driverName: bgPassengerRide.driverName || driverMatch?.displayName || 'your driver',
+      driverCar: bgPassengerRide.driverCar || driverMatch?.carModel,
+      driverPlate: bgPassengerRide.driverPlate || driverMatch?.carPlate,
+      vehicleLabel:
+        rideVehicleType === 'motorcycle'
+          ? 'motorbike'
+          : rideVehicleType === 'truck'
+            ? 'ride truck'
+            : 'taxi car',
+      pickupName: bgPassengerRide.pickupName,
+      etaMins: computedEtaMins,
+      driverPhoto: bgPassengerRide.driverPhoto || driverMatch?.driverPhoto,
+      onNotificationOpen: () => navigateToPage('customer'),
+    });
+  }, [bgPassengerRide, onlineDrivers, navigateToPage]);
 
   // Trigger high-priority background push notification + ring when assigned driver enters passenger pickup zone (0 mins ETA)
   useEffect(() => {

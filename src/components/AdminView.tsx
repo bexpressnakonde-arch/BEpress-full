@@ -78,6 +78,7 @@ import {
 } from '../data/nakondePlaces';
 import { OperationType, db, handleFirestoreError } from '../firebase';
 import { safeCopyText } from '../utils/embedCompat';
+import { useLiveDriverPool } from '../utils/liveDriverPool';
 import {
   buildNormalizedPendingPromoPayload,
   isActivePromo,
@@ -1406,11 +1407,26 @@ export function AdminView({
     });
   }, [isAuthorized]);
 
+  const adminLivePool = useLiveDriverPool(isAuthorized && user?.uid ? user.uid : null);
+
   const driversAsPublic: DriverPublic[] = useMemo(
     () =>
       drivers.map((d) => {
-        const live = liveBackendLocations[d.uid];
-        const hasFreshLive = Boolean(live && live.role === 'driver' && Date.now() - live.updatedAt <= 90_000);
+        const localLive = liveBackendLocations[d.uid];
+        const poolLive = adminLivePool.liveBackendLocations[d.uid];
+        const live =
+          poolLive && (!localLive || poolLive.updatedAt >= localLive.updatedAt)
+            ? poolLive
+            : localLive;
+        const hasFreshLive = Boolean(
+          live && live.role === 'driver' && Date.now() - live.updatedAt <= 5 * 60 * 1000
+        );
+        const liveHeading =
+          hasFreshLive && Number.isFinite(live!.heading) ? live!.heading : d.heading;
+        const liveRotation =
+          hasFreshLive && typeof live!.rotationDeg === 'number' && Number.isFinite(live!.rotationDeg)
+            ? live!.rotationDeg
+            : liveHeading;
         return {
           uid: d.uid,
           displayName: d.name,
@@ -1422,21 +1438,22 @@ export function AdminView({
           driverPhoto: d.driverPhoto,
           isOnline: d.isOnline,
           isBusy: d.isBusy ?? false,
-          isMoving: hasFreshLive ? Boolean(live.isMoving) : (d.isMoving ?? false),
-          speedKmh: hasFreshLive && Number.isFinite(live.speedKmh) ? live.speedKmh : (d.speedKmh ?? 0),
+          isMoving: hasFreshLive ? Boolean(live!.isMoving) : (d.isMoving ?? false),
+          speedKmh: hasFreshLive && Number.isFinite(live!.speedKmh) ? live!.speedKmh : (d.speedKmh ?? 0),
           status: d.status,
           subscriptionPlan: d.subscriptionPlan || 'none',
           subscriptionStatus: d.subscriptionStatus,
           subscriptionEndDate: d.subscriptionEndDate,
-          lat: hasFreshLive && Number.isFinite(live.lat) ? live.lat : d.lat,
-          lng: hasFreshLive && Number.isFinite(live.lng) ? live.lng : d.lng,
-          heading: hasFreshLive && Number.isFinite(live.heading) ? live.heading : d.heading,
+          lat: hasFreshLive && Number.isFinite(live!.lat) ? live!.lat : d.lat,
+          lng: hasFreshLive && Number.isFinite(live!.lng) ? live!.lng : d.lng,
+          heading: liveHeading,
+          rotationDeg: liveRotation,
           ratingAvg: d.ratingAvg,
           ratingCount: d.ratingCount,
           totalRides: d.totalRides,
         };
       }),
-    [drivers, liveBackendLocations]
+    [drivers, liveBackendLocations, adminLivePool.liveBackendLocations]
   );
 
   const onlineDriversPublic = useMemo(

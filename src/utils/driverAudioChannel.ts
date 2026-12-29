@@ -679,9 +679,25 @@ function runSilentAudioKeepAlivePulse(): void {
   }
 }
 
+function primeRingtoneElementInGesture(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const ringUrl = getPhoneRingtoneWavUrl();
+    if (ringUrl && !ringtoneAudioEl) {
+      ringtoneAudioEl = new Audio(ringUrl);
+      ringtoneAudioEl.preload = 'auto';
+      ringtoneAudioEl.setAttribute('playsinline', 'true');
+      ringtoneAudioEl.setAttribute('webkit-playsinline', 'true');
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
 function handleUserInteractionUnlock(): void {
   if (!channelOnline) return;
   resumeBackgroundAudioContext();
+  primeRingtoneElementInGesture();
   if (bgStandbyEnabled) {
     startSilentBackgroundMediaKeepAlive();
     void acquireScreenWakeLock();
@@ -842,6 +858,7 @@ export function setDriverAudioMuted(muted: boolean): void {
  */
 export function primeDriverAudioChannel(): void {
   resumeBackgroundAudioContext();
+  primeRingtoneElementInGesture();
   if (channelOnline && bgStandbyEnabled) {
     startSilentBackgroundMediaKeepAlive();
     void acquireScreenWakeLock();
@@ -923,7 +940,7 @@ function processDriverAudioEvent(event: DriverAudioEvent): void {
         // Send high-priority Service Worker OS notification ONCE (renotify: false prevents repeat alerts)
         showSystemRideNotification({
           rideId: safeRideId,
-          title: `NEW RIDE (K${safePrice}) · ${safeCustomer}`,
+          title: `New Ride from ${safeCustomer} (K${safePrice})`,
           body: `Pickup: ${safePickup} → ${safeDropoff}. Tap to Accept or Decline now!`,
           icon: event?.customerPhoto || './pwa-192x192.png',
           tag: `bexpress-ride-${safeRideId || 'offer'}`,

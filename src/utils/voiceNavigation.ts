@@ -473,14 +473,16 @@ export function speakNavigationStart(
 
 export function speakApproachingDriver(
   _vehicleLabel: string,
-  _driverName: string,
+  driverName: string,
   etaMins: number,
   enabled = true
 ): void {
+  const safeDriver = String(driverName || 'your driver').trim() || 'your driver';
   const safeMins = Math.max(1, Math.round(Number.isFinite(etaMins) ? etaMins : 1));
   const minsText = safeMins === 1 ? '1 minute' : `${safeMins} minutes`;
+  const verb = safeMins === 1 ? 'is' : 'are';
   speakNavigationText(
-    `Driver accepted your request, arriving in ${minsText}.`,
+    `Your ride has been accepted by ${safeDriver}. ${minsText} ${verb} remaining for the driver to come and pick you up.`,
     { enabled, chime: 'start', force: true }
   );
 }
@@ -615,7 +617,7 @@ export function startDriverRideRingtone(passengerName?: string): void {
     window.setTimeout(() => {
       if (!ringtoneActive) return;
       speakNavigationText(
-        `New ride request from ${passengerName.trim()}. Tap accept or deny now.`,
+        `New ride from ${passengerName.trim()}. Tap accept or decline now.`,
         { enabled: true, force: true }
       );
     }, 900);

@@ -1,7 +1,12 @@
 import {
+  speakApproachingDriver,
   speakDriverNearbyAtPickup,
   unlockVoiceNavigationAudio,
 } from './voiceNavigation';
+import {
+  hasCustomerAnnouncedAcceptance,
+  markCustomerAnnouncedAcceptance,
+} from './rideSessionManager';
 
 /**
  * Designated pickup zone radius (in meters).
@@ -545,6 +550,147 @@ export function triggerPassengerDriverNearbyAlert(params: PassengerProximityAler
               requireInteraction: true,
               renotify: false,
               vibrate: [500, 150, 500, 150, 650],
+              data: {
+                rideId: safeRideId,
+                targetView: 'customer',
+                url: `./?view=customer&rideId=${encodeURIComponent(safeRideId)}#customer`,
+              },
+            } as NotificationOptions);
+            return;
+          }
+
+          showFallbackNotification();
+        })
+        .catch(() => {
+          showFallbackNotification();
+        });
+    } else {
+      showFallbackNotification();
+    }
+  }
+
+  return true;
+}
+
+export interface PassengerRideAcceptedAlertParams {
+  rideId: string;
+  driverName?: string | null;
+  driverCar?: string | null;
+  driverPlate?: string | null;
+  vehicleLabel?: string | null;
+  pickupName?: string | null;
+  etaMins?: number | null;
+  driverPhoto?: string | null;
+  onNotificationOpen?: () => void;
+}
+
+/**
+ * Fires a high-priority once-per-ride notification + voiceover when a driver accepts
+ * a passenger's ride request, explicitly stating the driver's name and remaining arrival minutes
+ * (works even when the passenger's tab is in the background).
+ */
+export function triggerPassengerRideAcceptedAlert(
+  params: PassengerRideAcceptedAlertParams
+): boolean {
+  const safeRideId = String(params?.rideId || '').trim();
+  if (!safeRideId || hasCustomerAnnouncedAcceptance(safeRideId)) {
+    return false;
+  }
+  markCustomerAnnouncedAcceptance(safeRideId);
+
+  const safeDriver =
+    String(params.driverName || 'your B-Express driver').trim() || 'your B-Express driver';
+  const safeCar = String(params.driverCar || '').trim();
+  const safePlate = String(params.driverPlate || '').trim();
+  const safeVehicleLabel = String(params.vehicleLabel || 'ride').trim() || 'ride';
+  const safeMins = Math.max(
+    1,
+    Math.round(
+      typeof params.etaMins === 'number' && Number.isFinite(params.etaMins) && params.etaMins > 0
+        ? params.etaMins
+        : 3
+    )
+  );
+  const minsText = safeMins === 1 ? '1 minute' : `${safeMins} minutes`;
+  const verb = safeMins === 1 ? 'is' : 'are';
+  const vehicleSummary = [safeCar, safePlate].filter(Boolean).join(' · ');
+
+  const title = `Ride Accepted by ${safeDriver} (${safeMins} min)`;
+  const body = `Your ride has been accepted by ${safeDriver}${vehicleSummary ? ` (${vehicleSummary})` : ''}. ${minsText} ${verb} remaining for the driver to come and pick you up.`;
+  const tag = `bexpress-accepted-${safeRideId}`;
+
+  // 1. Audible voiceover + short alert chime + vibration
+  try {
+    startPassengerArrivalRingtone(1);
+  } catch {
+    // Non-fatal
+  }
+  speakApproachingDriver(safeVehicleLabel, safeDriver, safeMins, true);
+
+  // 2. OS / Service Worker notification so the passenger is notified even in background
+  if (typeof window !== 'undefined' && getNotificationPermissionSafe() === 'granted') {
+    const showFallbackNotification = () => {
+      try {
+        const notif = new Notification(title, {
+          body,
+          icon: params.driverPhoto || './pwa-192x192.png',
+          badge: './pwa-192x192.png',
+          tag,
+          requireInteraction: true,
+          renotify: false,
+        } as NotificationOptions);
+        notif.onclick = () => {
+          try {
+            window.focus();
+          } catch {
+            // Non-fatal
+          }
+          try {
+            params.onNotificationOpen?.();
+          } catch {
+            // Non-fatal
+          }
+          notif.close();
+        };
+      } catch {
+        // Non-fatal
+      }
+    };
+
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      void navigator.serviceWorker
+        .getRegistration()
+        .then(async (reg) => {
+          const activeReg =
+            reg ||
+            (await Promise.race<ServiceWorkerRegistration | null>([
+              navigator.serviceWorker.ready,
+              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 900)),
+            ]));
+
+          if (activeReg?.active) {
+            activeReg.active.postMessage({
+              type: 'SHOW_PASSENGER_ARRIVAL_ALERT',
+              rideId: safeRideId,
+              title,
+              body,
+              icon: params.driverPhoto || './pwa-192x192.png',
+              tag,
+              requireInteraction: true,
+              vibrate: [350, 120, 350],
+            });
+            return;
+          }
+
+          if (activeReg && typeof activeReg.showNotification === 'function') {
+            await activeReg.showNotification(title, {
+              body,
+              icon: params.driverPhoto || './pwa-192x192.png',
+              badge: './pwa-192x192.png',
+              tag,
+              requireInteraction: true,
+              renotify: false,
+              vibrate: [350, 120, 350],
               data: {
                 rideId: safeRideId,
                 targetView: 'customer',
