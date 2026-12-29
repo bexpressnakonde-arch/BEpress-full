@@ -486,7 +486,7 @@ export function AdminView({
   // UI Helpers
   const [subFilter, setSubFilter] = useState<'pending' | 'active' | 'expired'>('pending');
   const [driverFilter, setDriverFilter] = useState<'all' | 'active' | 'pending' | 'expired'>('all');
-  const [rideFilter, setRideFilter] = useState<'all' | 'active' | 'completed' | 'cancelled'>('all');
+  const [rideFilter, setRideFilter] = useState<'all' | 'active' | 'completed'>('all');
   const [adminMapFocus, setAdminMapFocus] = useState<{ lat: number; lng: number }>(NAKONDE_CENTER);
   const [adminMapFocusZoom, setAdminMapFocusZoom] = useState<number | null>(null);
   const [adminLocation, setAdminLocation] = useState<{ lat: number; lng: number } | null>(null);
@@ -851,9 +851,6 @@ export function AdminView({
   const [confirmDeleteAlertId, setConfirmDeleteAlertId] = useState<string | null>(null);
   const [confirmClearAllAlerts, setConfirmClearAllAlerts] = useState(false);
   const [clearingAllAlerts, setClearingAllAlerts] = useState(false);
-  const [confirmDeleteRideId, setConfirmDeleteRideId] = useState<string | null>(null);
-  const [confirmDeleteAllCancelled, setConfirmDeleteAllCancelled] = useState(false);
-  const [deletingCancelledBatch, setDeletingCancelledBatch] = useState(false);
   const [editingRideId, setEditingRideId] = useState<string | null>(null);
   const [rideDetailsModalId, setRideDetailsModalId] = useState<string | null>(null);
   const [copiedContactTag, setCopiedContactTag] = useState<string | null>(null);
@@ -2399,70 +2396,6 @@ export function AdminView({
     }
   };
 
-  const handleDeleteRide = async (ride: RideRecord) => {
-    if (!isAuthorized) return;
-    try {
-      // Hard permanent deletion from Firestore
-      await deleteDoc(doc(db, 'rides', ride.id));
-
-      // If this ride was active and assigned to a driver, immediately release the driver back Online & free
-      const activeStatuses = new Set(['searching', 'offered', 'accepted', 'arriving', 'in_progress']);
-      if (ride.driverId && activeStatuses.has(ride.status)) {
-        let drvRecord = drivers.find((d) => d.uid === ride.driverId);
-        if (!drvRecord) {
-          try {
-            const drvSnap = await getDoc(doc(db, 'drivers', ride.driverId));
-            if (drvSnap.exists()) {
-              drvRecord = drvSnap.data() as DriverProfile;
-            }
-          } catch {
-            // Fall back to releasing busy lock
-          }
-        }
-        const driverCanBeOnline = Boolean(
-          drvRecord &&
-            drvRecord.status === 'active' &&
-            isSubscriptionCurrentlyActive(
-              drvRecord.subscriptionStatus,
-              drvRecord.subscriptionEndDate,
-              Date.now()
-            )
-        );
-        const releasePayload = {
-          isOnline: driverCanBeOnline,
-          isBusy: false,
-          isMoving: false,
-          speedKmh: 0,
-          updatedAt: serverTimestamp(),
-        };
-        await Promise.allSettled([
-          updateDoc(doc(db, 'drivers', ride.driverId), releasePayload),
-          updateDoc(doc(db, 'drivers_public', ride.driverId), releasePayload),
-        ]);
-      }
-
-      setRides((prev) => prev.filter((r) => r.id !== ride.id));
-      setConfirmDeleteRideId(null);
-      if (editingRideId === ride.id) {
-        setEditingRideId(null);
-      }
-      if (rideDetailsModalId === ride.id) {
-        setRideDetailsModalId(null);
-      }
-      if (adminVerifiedRideId === ride.id) {
-        setAdminVerifiedRideId(null);
-        setAdminVerifiedLocation(null);
-      }
-      setAdminActionMsg(
-        `Permanently deleted ${ride.status} ride record for ${ride.customerName}${ride.driverName ? ` / ${ride.driverName}` : ''}.`
-      );
-    } catch (err) {
-      setConfirmDeleteRideId(null);
-      setAdminActionMsg(formatDeleteErrorMessage(err, `ride for ${ride.customerName}`));
-      console.error('Delete ride failed:', err);
-    }
-  };
-
   const handleDeleteDriver = async (drv: DriverProfile) => {
     if (!isAuthorized) return;
     setDeletingDriverId(drv.uid);
@@ -2473,16 +2406,14 @@ export function AdminView({
       await purgeLinkedDocsBestEffort([doc(db, 'drivers_public', drv.uid)]);
       void purgeLivePresenceAsAdmin(user, drv.uid);
 
-      // Step 2: Permanently purge ALL linked subscriptions, receipts, admin sub codes, alerts & orphaned active rides
+      // Step 2: Permanently purge linked subscriptions, receipts, admin sub codes & alerts (ride cancellations are strictly Driver/Customer only)
       const deletedSubIds = new Set<string>();
       const deletedAlertIds = new Set<string>();
-      const deletedRideIds = new Set<string>();
       try {
-        const [subSnap, receiptSnap, alertSnap, rideSnap, adminCodeSnap] = await Promise.all([
+        const [subSnap, receiptSnap, alertSnap, adminCodeSnap] = await Promise.all([
           getDocs(query(collection(db, 'subscriptions'), where('driverId', '==', drv.uid), limit(200))),
           getDocs(query(collection(db, 'subscription_receipts'), where('driverId', '==', drv.uid), limit(200))),
           getDocs(query(collection(db, 'admin_alerts'), where('uid', '==', drv.uid), limit(200))),
-          getDocs(query(collection(db, 'rides'), where('driverId', '==', drv.uid), limit(200))),
           isMainAdmin
             ? getDocs(query(collection(db, 'admin_subscription_codes'), where('driverId', '==', drv.uid), limit(200)))
             : Promise.resolve(null),
@@ -2499,14 +2430,6 @@ export function AdminView({
         for (const d of alertSnap.docs) {
           linkedRefs.push(doc(db, 'admin_alerts', d.id));
           deletedAlertIds.add(d.id);
-        }
-        const activeRideStatuses = new Set(['searching', 'offered', 'accepted', 'arriving', 'in_progress']);
-        for (const d of rideSnap.docs) {
-          const rData = d.data() as Partial<RideRecord>;
-          if (rData.status && activeRideStatuses.has(rData.status)) {
-            linkedRefs.push(doc(db, 'rides', d.id));
-            deletedRideIds.add(d.id);
-          }
         }
         if (adminCodeSnap) {
           for (const d of adminCodeSnap.docs) {
@@ -2526,9 +2449,6 @@ export function AdminView({
       }
       if (deletedAlertIds.size > 0) {
         setAdminAlerts((prev) => prev.filter((a) => !deletedAlertIds.has(a.id)));
-      }
-      if (deletedRideIds.size > 0) {
-        setRides((prev) => prev.filter((r) => !deletedRideIds.has(r.id)));
       }
       setConfirmDeleteDriverId(null);
       setAdminActionMsg(
@@ -2786,39 +2706,6 @@ export function AdminView({
       console.error('Clear all alerts failed:', err);
     } finally {
       setClearingAllAlerts(false);
-    }
-  };
-
-  // Permanently delete ALL cancelled rides directly from Firestore in safe chunks so none ever reappear
-  const handleDeleteAllCancelledRides = async () => {
-    if (!isAuthorized) return;
-    setDeletingCancelledBatch(true);
-    try {
-      let totalDeleted = 0;
-      for (let round = 0; round < 10; round++) {
-        const snap = await getDocs(
-          query(collection(db, 'rides'), where('status', '==', 'cancelled'), limit(400))
-        );
-        if (snap.empty) break;
-        const res = await commitDeletesInSafeChunks(
-          snap.docs.map((d) => doc(db, 'rides', d.id))
-        );
-        totalDeleted += res.deletedCount;
-        if (res.deletedCount === 0 || snap.size < 400) break;
-      }
-      setRides((prev) => prev.filter((r) => r.status !== 'cancelled'));
-      setConfirmDeleteAllCancelled(false);
-      setAdminActionMsg(
-        totalDeleted > 0
-          ? `Permanently deleted all ${totalDeleted} cancelled ride${totalDeleted === 1 ? '' : 's'} from the system.`
-          : 'No cancelled rides remain in the system.'
-      );
-    } catch (err) {
-      setConfirmDeleteAllCancelled(false);
-      setAdminActionMsg(formatDeleteErrorMessage(err, 'cancelled rides'));
-      console.error('Delete all cancelled rides failed:', err);
-    } finally {
-      setDeletingCancelledBatch(false);
     }
   };
 
@@ -6132,17 +6019,15 @@ export function AdminView({
           );
         })()}
 
-        {/* Section 4: All Rides & Pickups Ledger (Confirmed/Completed Keeper, Dual Faces, Exact Ended Point & Full Delete) */}
+        {/* Section 4: All Rides & Pickups Ledger (Confirmed/Completed Keeper, Dual Faces & Exact Ended Point — cancellations automated exclusively by Driver & Customer) */}
         {activeSection === 'rides' && (() => {
           const activeRidesCount = rides.filter(
             (r) => r.status !== 'completed' && r.status !== 'cancelled'
           ).length;
           const completedRidesCount = rides.filter((r) => r.status === 'completed').length;
-          const cancelledRidesCount = rides.filter((r) => r.status === 'cancelled').length;
           const visibleRides = rides.filter((r) => {
             if (rideFilter === 'active') return r.status !== 'completed' && r.status !== 'cancelled';
             if (rideFilter === 'completed') return r.status === 'completed';
-            if (rideFilter === 'cancelled') return r.status === 'cancelled';
             return true;
           });
           const inspectedRide = editingRideId
@@ -6181,7 +6066,7 @@ export function AdminView({
                     Rides &amp; Pickups Ledger ({rides.length})
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Click <strong>Details</strong> on any ride to view full <strong>Customer &amp; Driver details</strong> (photos, phones, emails, NRC, license, vehicle, MoMo, payment &amp; GPS), or click <strong>Edit</strong> to inspect on the map.
+                    Click <strong>Details</strong> on any ride to view full <strong>Customer &amp; Driver details</strong>, or click <strong>Edit</strong> to inspect on the map. Ride cancellations are automated and permitted exclusively by the Driver and Customer.
                   </p>
                 </div>
 
@@ -6192,7 +6077,6 @@ export function AdminView({
                         { id: 'all', label: `All (${rides.length})` },
                         { id: 'active', label: `Live (${activeRidesCount})` },
                         { id: 'completed', label: `Completed (${completedRidesCount})` },
-                        { id: 'cancelled', label: `Cancelled (${cancelledRidesCount})` },
                       ] as const
                     ).map((tab) => (
                       <button
@@ -6207,40 +6091,6 @@ export function AdminView({
                       </button>
                     ))}
                   </div>
-
-                  {cancelledRidesCount > 0 && (
-                    confirmDeleteAllCancelled ? (
-                      <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1">
-                        <button
-                          type="button"
-                          disabled={deletingCancelledBatch}
-                          onClick={() => void handleDeleteAllCancelledRides()}
-                          className="px-2.5 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded-lg text-xs font-extrabold inline-flex items-center gap-1 whitespace-nowrap"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          {deletingCancelledBatch
-                            ? 'Deleting...'
-                            : `Confirm Delete ${cancelledRidesCount}`}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteAllCancelled(false)}
-                          className="px-2 py-1 text-xs font-bold text-slate-600 hover:text-slate-900"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteAllCancelled(true)}
-                        className="px-3 py-2 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Delete All Cancelled ({cancelledRidesCount})
-                      </button>
-                    )
-                  )}
                 </div>
               </div>
 
@@ -6582,38 +6432,9 @@ export function AdminView({
                           onClick={() => setEditingRideId(null)}
                           className="px-3.5 py-2 border border-blue-200 hover:bg-blue-50 text-slate-700 rounded-xl text-xs font-bold"
                         >
-                          Cancel
+                          Close
                         </button>
                       </div>
-
-                      {confirmDeleteRideId === inspectedRide.id ? (
-                        <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1">
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteRide(inspectedRide)}
-                            className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-extrabold inline-flex items-center gap-1"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            Confirm Delete Ride
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteRideId(null)}
-                            className="px-2 py-1 text-xs font-bold text-slate-600"
-                          >
-                            No
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteRideId(inspectedRide.id)}
-                          className="px-3.5 py-2 bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          Delete Ride Record
-                        </button>
-                      )}
                     </div>
                   </div>
                 );
@@ -6865,35 +6686,6 @@ export function AdminView({
                                 <Pencil className="w-3 h-3" />
                                 {isSelectedForEdit ? 'Editing' : 'Edit & Map'}
                               </button>
-
-                              {confirmDeleteRideId === r.id ? (
-                                <div className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleDeleteRide(r)}
-                                    className="px-2 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-[11px] font-extrabold whitespace-nowrap"
-                                  >
-                                    Confirm
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmDeleteRideId(null)}
-                                    className="px-1.5 py-1 border border-slate-200 rounded text-[11px] font-bold text-slate-600"
-                                  >
-                                    No
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteRideId(r.id)}
-                                  className="inline-flex items-center gap-1 px-2 py-1 bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 rounded text-[11px] font-bold whitespace-nowrap transition-colors"
-                                  title="Delete ride record"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                  Delete
-                                </button>
-                              )}
                             </div>
                           </td>
                         </tr>

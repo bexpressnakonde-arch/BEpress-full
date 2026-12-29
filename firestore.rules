@@ -1171,12 +1171,11 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'ratingComment', 'updatedAt']) &&
             incoming().rating >= 1 && incoming().rating <= 5)
         );
-      allow delete: if isValidId(rideId) && (
-        (isVerifiedUser() &&
-          resource.data.customerId == request.auth.uid &&
-          resource.data.status in ['pending', 'searching', 'offered']) ||
-        hasAdminTask('rides') || hasAdminTask('overview') || hasAdminTask('drivers') || hasAdminTask('alerts')
-      );
+      // Ride cancellation/deletion is exclusively permitted for the ride's Customer and Driver (never Admin)
+      allow delete: if isValidId(rideId) &&
+        isVerifiedUser() &&
+        resource.data.customerId == request.auth.uid &&
+        resource.data.status in ['pending', 'searching', 'offered'];
     }
 
     match /subscriptions/{subscriptionId} {
