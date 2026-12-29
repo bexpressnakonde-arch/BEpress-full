@@ -4453,6 +4453,13 @@ export function AdminView({
                                 {formatVehicleTypeLabel(sub.vehicleType)}
                               </span>
                             )}
+                            {(sub.status === 'pending' || sub.status === 'code_issued') &&
+                              (sub.momoReference?.toUpperCase().includes('EXPIRED') ||
+                                matchingDriver?.status === 'blocked') && (
+                                <span className="px-2 py-0.5 rounded bg-red-700 text-white text-[10px] font-extrabold uppercase">
+                                  Urgent Renewal · Dispatch Locked
+                                </span>
+                              )}
                             {isSubExpiredOrRejected && (
                               <span className="px-2 py-0.5 rounded bg-red-100 text-red-800 text-[10px] font-extrabold uppercase">
                                 {sub.status === 'rejected' ? 'Rejected' : 'Expired'}

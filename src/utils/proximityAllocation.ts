@@ -44,12 +44,34 @@ export interface DriverProximityMatch {
   source: 'routes_matrix' | 'estimated';
 }
 
+export type DispatchEscalationTier =
+  | 'immediate_radius'
+  | 'expanded_category'
+  | 'system_wide_any_vehicle'
+  | 'none';
+
 export interface ProximityAllocationResult {
   nearestDriver: DriverProximityMatch | null;
   rankedDrivers: DriverProximityMatch[];
+  escalationTier: DispatchEscalationTier;
+  escalated: boolean;
   source: 'routes_matrix' | 'estimated';
   computedAt: number;
 }
+
+export interface EscalatedDriverSelection {
+  match: DriverProximityMatch | null;
+  rankedMatches: DriverProximityMatch[];
+  tier: DispatchEscalationTier;
+  escalated: boolean;
+}
+
+/**
+ * Immediate radius (5 km) scanned first around the passenger's pickup coordinates.
+ * If no matching driver is detected within this radius, dispatch automatically escalates
+ * to scan any online driver in the system regardless of distance.
+ */
+export const IMMEDIATE_DISPATCH_RADIUS_KM = 5;
 
 const ROAD_DETOUR_FACTOR = 1.24;
 
@@ -302,40 +324,10 @@ export async function computeDistanceMatrixForVehicles(
   }
 }
 
-/**
- * Synchronous nearest-neighbor dispatch helper incorporating live GPS coordinates
- * AND live vehicle orientation/rotation alignment toward the pickup location.
- * Strictly filters to approved, online, active-subscription, non-busy drivers.
- */
-export function findNearestAvailableDrivers(
+function rankDriverPoolSynchronously(
   target: LatLngLiteral,
-  activeDrivers: DriverPublic[],
-  options?: {
-    requestedVehicleType?: 'any' | VehicleType;
-    excludeDriverIds?: Set<string>;
-    selfUid?: string;
-    maxDrivers?: number;
-  }
+  pool: DriverPublic[]
 ): DriverProximityMatch[] {
-  if (!isValidGeoCoord(target)) return [];
-  const reqType = options?.requestedVehicleType ?? 'any';
-  const excludeIds = options?.excludeDriverIds ?? new Set<string>();
-  const maxDrivers = Math.max(1, Math.min(25, options?.maxDrivers ?? 5));
-  const nowMs = Date.now();
-
-  const eligiblePool = activeDrivers.filter((d) => {
-    if (!isApprovedAvailableDriver(d, nowMs)) return false;
-    if (excludeIds.has(d.uid)) return false;
-    const drvType: VehicleType = d.vehicleType || 'car';
-    if (reqType !== 'any' && drvType !== reqType) return false;
-    return true;
-  });
-
-  const nonSelfPool = options?.selfUid
-    ? eligiblePool.filter((d) => d.uid !== options.selfUid)
-    : eligiblePool;
-  const pool = nonSelfPool.length > 0 ? nonSelfPool : eligiblePool;
-
   return pool
     .map((driver) => {
       const straightMeters = Math.round(
@@ -376,15 +368,151 @@ export function findNearestAvailableDrivers(
         a.straightMeters - b.straightMeters ||
         a.durationSeconds - b.durationSeconds
     )
-    .slice(0, maxDrivers)
     .map(({ straightMeters: _s, ...match }) => match);
 }
 
 /**
- * Nearest-neighbor proximity allocation function:
- * Given a pickup target and approved online vehicles, computes live road distance + travel-time matrix
- * combined with live vehicle orientation/rotation alignment toward the passenger, returning the
- * closest & best-oriented available approved driver first.
+ * Resolves the escalated candidate pool for a pickup coordinate:
+ *  Tier 1 ('immediate_radius'): Requested vehicle category within immediateRadiusKm (default 5 km).
+ *  Tier 2 ('expanded_category'): Requested vehicle category at ANY distance across the system.
+ *  Tier 3 ('system_wide_any_vehicle'): ANY online approved driver across motorbikes, taxis, and ride trucks, regardless of distance.
+ */
+function resolveEscalatedDriverPool(
+  target: LatLngLiteral,
+  activeDrivers: DriverPublic[],
+  options?: {
+    requestedVehicleType?: 'any' | VehicleType;
+    excludeDriverIds?: Set<string>;
+    selfUid?: string;
+    allowSelfFallback?: boolean;
+    immediateRadiusKm?: number;
+    escalateToAnyOnlineDriver?: boolean;
+  }
+): {
+  pool: DriverPublic[];
+  tier: DispatchEscalationTier;
+} {
+  if (!isValidGeoCoord(target)) {
+    return { pool: [], tier: 'none' };
+  }
+  const reqType = options?.requestedVehicleType ?? 'any';
+  const excludeIds = options?.excludeDriverIds ?? new Set<string>();
+  const immediateRadiusKm =
+    typeof options?.immediateRadiusKm === 'number' && options.immediateRadiusKm > 0
+      ? options.immediateRadiusKm
+      : IMMEDIATE_DISPATCH_RADIUS_KM;
+  const escalateAnyVehicle = options?.escalateToAnyOnlineDriver !== false;
+  const nowMs = Date.now();
+
+  const allApproved = activeDrivers.filter((d) => {
+    if (!isApprovedAvailableDriver(d, nowMs)) return false;
+    if (excludeIds.has(d.uid)) return false;
+    return true;
+  });
+
+  const nonSelfAll = options?.selfUid
+    ? allApproved.filter((d) => d.uid !== options.selfUid)
+    : allApproved;
+  const basePool =
+    nonSelfAll.length > 0
+      ? nonSelfAll
+      : options?.allowSelfFallback
+        ? allApproved
+        : [];
+
+  if (basePool.length === 0) {
+    return { pool: [], tier: 'none' };
+  }
+
+  const categoryMatches =
+    reqType === 'any'
+      ? basePool
+      : basePool.filter((d) => (d.vehicleType || 'car') === reqType);
+
+  // Tier 1: Closest matching driver(s) within immediate radius
+  const immediateMatches = categoryMatches.filter(
+    (d) => haversineKm(target, { lat: d.lat, lng: d.lng }) <= immediateRadiusKm
+  );
+  if (immediateMatches.length > 0) {
+    return { pool: immediateMatches, tier: 'immediate_radius' };
+  }
+
+  // Tier 2: Automatic escalation — scan ALL matching-category online drivers regardless of distance
+  if (categoryMatches.length > 0) {
+    return { pool: categoryMatches, tier: 'expanded_category' };
+  }
+
+  // Tier 3: Automatic system-wide escalation — scan ANY online driver across motorbikes, taxis, and ride trucks regardless of distance
+  if (escalateAnyVehicle) {
+    return { pool: basePool, tier: 'system_wide_any_vehicle' };
+  }
+
+  return { pool: [], tier: 'none' };
+}
+
+/**
+ * Synchronous dynamic GPS matcher with automatic radius & system-wide escalation.
+ * Guarantees that if no driver is within the immediate radius (or exact vehicle category),
+ * it automatically escalates to assign the closest online driver anywhere in the system.
+ */
+export function selectBestDriverWithEscalation(
+  target: LatLngLiteral,
+  activeDrivers: DriverPublic[],
+  options?: {
+    requestedVehicleType?: 'any' | VehicleType;
+    excludeDriverIds?: Set<string>;
+    selfUid?: string;
+    allowSelfFallback?: boolean;
+    immediateRadiusKm?: number;
+    escalateToAnyOnlineDriver?: boolean;
+    maxDrivers?: number;
+  }
+): EscalatedDriverSelection {
+  const maxDrivers = Math.max(1, Math.min(25, options?.maxDrivers ?? 10));
+  const { pool, tier } = resolveEscalatedDriverPool(target, activeDrivers, options);
+  if (pool.length === 0 || tier === 'none') {
+    return {
+      match: null,
+      rankedMatches: [],
+      tier: 'none',
+      escalated: false,
+    };
+  }
+  const rankedMatches = rankDriverPoolSynchronously(target, pool).slice(0, maxDrivers);
+  return {
+    match: rankedMatches[0] ?? null,
+    rankedMatches,
+    tier,
+    escalated: tier !== 'immediate_radius',
+  };
+}
+
+/**
+ * Synchronous nearest-neighbor dispatch helper incorporating live GPS coordinates
+ * AND live vehicle orientation/rotation alignment toward the pickup location,
+ * with automatic escalation across distance and vehicle categories.
+ */
+export function findNearestAvailableDrivers(
+  target: LatLngLiteral,
+  activeDrivers: DriverPublic[],
+  options?: {
+    requestedVehicleType?: 'any' | VehicleType;
+    excludeDriverIds?: Set<string>;
+    selfUid?: string;
+    allowSelfFallback?: boolean;
+    immediateRadiusKm?: number;
+    escalateToAnyOnlineDriver?: boolean;
+    maxDrivers?: number;
+  }
+): DriverProximityMatch[] {
+  return selectBestDriverWithEscalation(target, activeDrivers, options).rankedMatches;
+}
+
+/**
+ * Nearest-neighbor proximity allocation function with automatic system-wide escalation:
+ * Given a pickup target and live online vehicles across motorbikes, taxis, and ride trucks,
+ * queries the immediate radius first and automatically escalates to any online driver
+ * regardless of distance so ride requests can always be matched.
  */
 export async function allocateNearestDriverByTravelTime(
   target: LatLngLiteral,
@@ -393,32 +521,29 @@ export async function allocateNearestDriverByTravelTime(
     requestedVehicleType?: 'any' | VehicleType;
     excludeDriverIds?: Set<string>;
     selfUid?: string;
+    allowSelfFallback?: boolean;
+    immediateRadiusKm?: number;
+    escalateToAnyOnlineDriver?: boolean;
     maxDrivers?: number;
     signal?: AbortSignal;
   }
 ): Promise<ProximityAllocationResult> {
-  const reqType = options?.requestedVehicleType ?? 'any';
-  const excludeIds = options?.excludeDriverIds ?? new Set<string>();
-  const maxDrivers = Math.max(1, Math.min(25, options?.maxDrivers ?? 5));
-  const nowMs = Date.now();
-
-  const eligiblePool = activeDrivers.filter((d) => {
-    if (!isApprovedAvailableDriver(d, nowMs)) return false;
-    if (excludeIds.has(d.uid)) return false;
-    const drvType: VehicleType = d.vehicleType || 'car';
-    if (reqType !== 'any' && drvType !== reqType) return false;
-    return true;
+  const maxDrivers = Math.max(1, Math.min(25, options?.maxDrivers ?? 10));
+  const { pool, tier } = resolveEscalatedDriverPool(target, activeDrivers, {
+    requestedVehicleType: options?.requestedVehicleType,
+    excludeDriverIds: options?.excludeDriverIds,
+    selfUid: options?.selfUid,
+    allowSelfFallback: options?.allowSelfFallback ?? true,
+    immediateRadiusKm: options?.immediateRadiusKm,
+    escalateToAnyOnlineDriver: options?.escalateToAnyOnlineDriver ?? true,
   });
 
-  const nonSelfPool = options?.selfUid
-    ? eligiblePool.filter((d) => d.uid !== options.selfUid)
-    : eligiblePool;
-  const pool = nonSelfPool.length > 0 ? nonSelfPool : eligiblePool;
-
-  if (pool.length === 0) {
+  if (pool.length === 0 || tier === 'none') {
     return {
       nearestDriver: null,
       rankedDrivers: [],
+      escalationTier: 'none',
+      escalated: false,
       source: 'estimated',
       computedAt: Date.now(),
     };
@@ -482,6 +607,8 @@ export async function allocateNearestDriverByTravelTime(
   return {
     nearestDriver: trimmed[0] ?? null,
     rankedDrivers: trimmed,
+    escalationTier: tier,
+    escalated: tier !== 'immediate_radius',
     source,
     computedAt: Date.now(),
   };

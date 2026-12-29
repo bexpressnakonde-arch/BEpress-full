@@ -56,7 +56,6 @@ import { OperationType, db, handleFirestoreError } from '../firebase';
 import type {
   AppConfig,
   DriverProfile,
-  DriverPublic,
   LatLngLiteral,
   PricingSettings,
   PromoCodePublic,
@@ -89,15 +88,11 @@ import {
   startWhatsAppStylePhoneGps,
 } from '../utils/phoneLocation';
 import {
-  type LiveDriverStreamRecord,
   clearDriverLocationOnBackend,
   publishDriverLocationToBackend,
-  subscribeToLiveDriverStream,
 } from '../utils/driverLocationStream';
-import {
-  subscribeToDatabaseLiveLocations,
-  subscribeToGpsPermissionChanges,
-} from '../utils/liveGpsTracker';
+import { subscribeToGpsPermissionChanges } from '../utils/liveGpsTracker';
+import { useLiveDriverPool } from '../utils/liveDriverPool';
 import {
   requestDeviceOrientationAccess,
   startDeviceOrientationTracker,
@@ -119,7 +114,8 @@ import {
   clearRideRecoverySnapshot,
   commitRideTransitionResilient,
   computeFinalizedTripFare,
-  flushOfflineRideTransitions,
+  evaluateDriverSubscriptionLock,
+  fetchActiveRideForReconnection,
   isActiveTrackingStatus,
   isDropoffPhaseStatus,
   isPickupPhaseStatus,
@@ -214,11 +210,10 @@ export function DriverView({
   const [savingProfile, setSavingProfile] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Online Fleet & Subscriptions
-  const [onlineFleetDrivers, setOnlineFleetDrivers] = useState<DriverPublic[]>([]);
-  const [liveBackendLocations, setLiveBackendLocations] = useState<
-    Record<string, LiveDriverStreamRecord>
-  >({});
+  // Continuous UI-independent Online Fleet Pool (Motorbikes, Taxis, Ride Trucks) & Driver Trips/Subscriptions
+  const liveDriverPool = useLiveDriverPool(user?.uid);
+  const liveOnlineFleetDrivers = liveDriverPool.allOnlineDrivers;
+  const liveBackendLocations = liveDriverPool.liveBackendLocations;
   const [driverTrips, setDriverTrips] = useState<RideRecord[]>([]);
   const [subscriptions, setSubscriptions] = useState<SubscriptionRecord[]>([]);
 
@@ -287,7 +282,10 @@ export function DriverView({
     ts: 0,
   });
 
-  // Restore exact mid-ride state & traveled distance immediately upon app restart / network drop recovery
+  // Authoritative Reconnection Recovery:
+  // Restore exact mid-ride state & traveled distance immediately on app restart, and upon
+  // reconnecting ('online' / foreground 'visibilitychange'), immediately fetch the live
+  // active ride from Firestore rather than defaulting to the idle state.
   useEffect(() => {
     if (!user?.uid) {
       setRecoveredActiveRide(null);
@@ -300,12 +298,35 @@ export function DriverView({
         tripTraveledMetersRef.current = Math.max(0, snap.telemetry.traveledMeters);
       }
     }
-    void flushOfflineRideTransitions();
+
+    const restoreDriverRideFromServer = async () => {
+      const res = await fetchActiveRideForReconnection('driver', user.uid);
+      if (res.ride && isActiveTrackingStatus(res.ride.status) && !isRidePermanentlyCancelled(res.ride.id)) {
+        setRecoveredActiveRide(res.ride);
+        setDriverTrips((prev) => {
+          const exists = prev.some((r) => r.id === res.ride!.id);
+          return exists
+            ? prev.map((r) => (r.id === res.ride!.id ? res.ride! : r))
+            : [res.ride!, ...prev];
+        });
+      }
+    };
+
+    void restoreDriverRideFromServer();
     const onOnline = () => {
-      void flushOfflineRideTransitions();
+      void restoreDriverRideFromServer();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void restoreDriverRideFromServer();
+      }
     };
     window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [user?.uid]);
 
   // Live 1-second clock
@@ -349,39 +370,6 @@ export function DriverView({
       (err) => {
         setLoadingProfile(false);
         handleFirestoreError(err, OperationType.GET, `drivers/${user.uid}`);
-      }
-    );
-    return unsub;
-  }, [user]);
-
-  // Listen to ALL online active drivers so the Driver Map also displays every online Taxi, Motorbike & Truck with its tier
-  useEffect(() => {
-    if (!user) {
-      setOnlineFleetDrivers([]);
-      return;
-    }
-    const q = query(
-      collection(db, 'drivers_public'),
-      where('status', '==', 'active'),
-      where('isOnline', '==', true),
-      where('subscriptionStatus', '==', 'active'),
-      limit(100)
-    );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const list = snap.docs
-          .map((d) => d.data() as DriverPublic)
-          .filter(
-            (d) =>
-              Number.isFinite(d.lat) &&
-              Number.isFinite(d.lng) &&
-              isSubscriptionCurrentlyActive(d.subscriptionStatus, d.subscriptionEndDate, Date.now())
-          );
-        setOnlineFleetDrivers(list);
-      },
-      () => {
-        // Non-fatal fallback if offline
       }
     );
     return unsub;
@@ -496,6 +484,14 @@ export function DriverView({
     const unsub = onSnapshot(
       q,
       (snap) => {
+        if (
+          snap.empty &&
+          snap.metadata.fromCache &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === false
+        ) {
+          return;
+        }
         const list = snap.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<RideRecord, 'id'>),
@@ -1396,81 +1392,46 @@ export function DriverView({
 
   // Cross-device Google account sync: if the driver is logged in on a laptop while their phone
   // streams live GPS + compass rotation under the same Google account, reflect it automatically.
+  const ownRemoteDriverRecord = user?.uid ? liveBackendLocations[user.uid] : undefined;
   useEffect(() => {
-    if (!user?.uid) return;
-    const myUid = user.uid;
-    const applyOwnRemoteDriverFeed = (record: LiveDriverStreamRecord) => {
-      if (record?.uid !== myUid || record?.role !== 'driver') return;
-      if ((record?.updatedAt ?? 0) <= localDriverGpsTimestampRef.current + 1500) return;
-      const safeRecordCoord = normalizeGeoCoord({ lat: record?.lat, lng: record?.lng });
-      if (!safeRecordCoord) return;
-      const safeHeading =
-        typeof record?.heading === 'number' && Number.isFinite(record.heading)
-          ? record.heading
-          : 0;
-      const safeRotation =
-        typeof record?.rotationDeg === 'number' && Number.isFinite(record.rotationDeg)
-          ? record.rotationDeg
-          : safeHeading;
-      const safeSpeed =
-        typeof record?.speedKmh === 'number' && Number.isFinite(record.speedKmh)
-          ? record.speedKmh
-          : 0;
-      setLiveDriverCoords(safeRecordCoord);
-      setDriverHeading(safeHeading);
-      driverRotationDegRef.current = safeRotation;
-      setDriverRotationDeg(safeRotation);
-      setDriverIsMoving(Boolean(record?.isMoving));
-      setDriverSpeedKmh(safeSpeed);
-      setGpsStatus('active');
-      if (typeof record?.accuracyMeters === 'number' && Number.isFinite(record.accuracyMeters)) {
-        setGpsAccuracyMeters(record.accuracyMeters);
-      }
-    };
-
-    return subscribeToLiveDriverStream({
-      onSnapshot: (records) => {
-        const nextMap: Record<string, LiveDriverStreamRecord> = {};
-        for (const rec of records) {
-          nextMap[rec.uid] = rec;
-          applyOwnRemoteDriverFeed(rec);
-        }
-        setLiveBackendLocations(nextMap);
-      },
-      onLocationUpdate: (record) => {
-        applyOwnRemoteDriverFeed(record);
-        setLiveBackendLocations((prev) => ({ ...prev, [record.uid]: record }));
-      },
-      onDriverOffline: (uid) => {
-        setLiveBackendLocations((prev) => {
-          if (!prev[uid]) return prev;
-          const next = { ...prev };
-          delete next[uid];
-          return next;
-        });
-      },
+    if (!ownRemoteDriverRecord || ownRemoteDriverRecord.role !== 'driver') return;
+    if ((ownRemoteDriverRecord.updatedAt ?? 0) <= localDriverGpsTimestampRef.current + 1500) {
+      return;
+    }
+    const safeRecordCoord = normalizeGeoCoord({
+      lat: ownRemoteDriverRecord.lat,
+      lng: ownRemoteDriverRecord.lng,
     });
-  }, [user?.uid]);
-
-  // Also subscribe to persisted Firestore `/live_locations` so fleet tracking stays synced across refreshes
-  useEffect(() => {
-    if (!user?.uid) return;
-    return subscribeToDatabaseLiveLocations({
-      mode: 'drivers_only',
-      onUpdate: (dbMap) => {
-        setLiveBackendLocations((prev) => {
-          const merged = { ...prev };
-          for (const [uid, rec] of Object.entries(dbMap)) {
-            const existing = merged[uid];
-            if (!existing || rec.updatedAt >= existing.updatedAt) {
-              merged[uid] = rec;
-            }
-          }
-          return merged;
-        });
-      },
-    });
-  }, [user?.uid]);
+    if (!safeRecordCoord) return;
+    const safeHeading =
+      typeof ownRemoteDriverRecord.heading === 'number' &&
+      Number.isFinite(ownRemoteDriverRecord.heading)
+        ? ownRemoteDriverRecord.heading
+        : 0;
+    const safeRotation =
+      typeof ownRemoteDriverRecord.rotationDeg === 'number' &&
+      Number.isFinite(ownRemoteDriverRecord.rotationDeg)
+        ? ownRemoteDriverRecord.rotationDeg
+        : safeHeading;
+    const safeSpeed =
+      typeof ownRemoteDriverRecord.speedKmh === 'number' &&
+      Number.isFinite(ownRemoteDriverRecord.speedKmh)
+        ? ownRemoteDriverRecord.speedKmh
+        : 0;
+    setLiveDriverCoords(safeRecordCoord);
+    setDriverHeading(safeHeading);
+    driverRotationDegRef.current = safeRotation;
+    setDriverRotationDeg(safeRotation);
+    setDriverIsMoving(Boolean(ownRemoteDriverRecord.isMoving));
+    setDriverSpeedKmh(safeSpeed);
+    setGpsStatus('active');
+    if (
+      typeof ownRemoteDriverRecord.accuracyMeters === 'number' &&
+      Number.isFinite(ownRemoteDriverRecord.accuracyMeters)
+    ) {
+      setGpsAccuracyMeters(ownRemoteDriverRecord.accuracyMeters);
+    }
+  }, [ownRemoteDriverRecord]);
 
   // Observe live browser GPS permission state for the Driver continuous GPS prompt
   useEffect(() => {
@@ -1946,8 +1907,22 @@ export function DriverView({
       ? applyPromoDiscount(baseAmountZmw, activePromo.discountPercent)
       : { finalPriceZmw: baseAmountZmw, discountZmw: 0 };
 
+    const lockCheck = evaluateDriverSubscriptionLock(driver, Date.now());
+    const isExpiredOrInactiveRenewal =
+      lockCheck.isExpiredOrInactive ||
+      driver.status !== 'active' ||
+      !subActive;
+    const lockedDriverStatus: 'pending' | 'blocked' =
+      driver.status === 'pending' ? 'pending' : 'blocked';
+
     setSubmittingPayment(true);
     try {
+      // Immediately pull driver out of active live dispatch pool & silence audio before committing
+      driverMetaRef.current.isOnline = false;
+      setDriverAudioChannelOnline(false);
+      emitDriverAudioEvent({ type: 'stop_all' });
+      void clearDriverLocationOnBackend(user);
+
       if (activePromo && !driver.referralPromoCode) {
         const promoBatch = writeBatch(db);
         promoBatch.update(doc(db, 'drivers', user.uid), {
@@ -1963,13 +1938,17 @@ export function DriverView({
         await promoBatch.commit();
       }
 
-      const newSubRef = doc(collection(db, 'subscriptions'));
+      const existingPendingSub = subscriptions.find((s) => s.status === 'pending');
       const alertRef = doc(collection(db, 'admin_alerts'));
       const batch = writeBatch(db);
       const safeEmail =
         user.email && user.email.trim().length >= 3
           ? user.email.trim().slice(0, 160)
           : 'driver@bexpress.zm';
+      const escalationRefLabel = isExpiredOrInactiveRenewal
+        ? 'EXPIRED RENEWAL ESCALATION'
+        : 'SUBSCRIPTION REQUEST';
+
       const subBase = {
         driverId: user.uid,
         driverName: driver.name,
@@ -1983,7 +1962,7 @@ export function DriverView({
         status: 'pending' as const,
         receiptCode: '',
         receiptImage: '',
-        momoReference: 'SUBSCRIPTION REQUEST',
+        momoReference: escalationRefLabel,
         ...(activePromo
           ? {
               promoCode: activePromo.code,
@@ -1993,42 +1972,67 @@ export function DriverView({
         approvedByAdmin: '',
       };
 
-      batch.set(newSubRef, {
-        ...subBase,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      let targetSubId: string;
+      if (existingPendingSub) {
+        targetSubId = existingPendingSub.id;
+        batch.update(doc(db, 'subscriptions', existingPendingSub.id), {
+          planType: selectedPlan,
+          amountZmw: promoCalc.finalPriceZmw,
+          momoReference: escalationRefLabel,
+          ...(activePromo
+            ? {
+                promoCode: activePromo.code,
+                promoDiscountZmw: promoCalc.discountZmw,
+              }
+            : {}),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const newSubRef = doc(collection(db, 'subscriptions'));
+        targetSubId = newSubRef.id;
+        batch.set(newSubRef, {
+          ...subBase,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
 
+      // Lock active dispatch status immediately on both drivers & drivers_public until Admin grants approval
       batch.update(doc(db, 'drivers', user.uid), {
+        status: lockedDriverStatus,
         subscriptionPlan: selectedPlan,
         subscriptionStatus: 'pending',
         isOnline: false,
+        isBusy: false,
         updatedAt: serverTimestamp(),
       });
       batch.update(doc(db, 'drivers_public', user.uid), {
+        status: lockedDriverStatus,
         subscriptionPlan: selectedPlan,
         subscriptionStatus: 'pending',
         isOnline: false,
+        isBusy: false,
         updatedAt: serverTimestamp(),
       });
+
+      const alertReason = isExpiredOrInactiveRenewal
+        ? `URGENT RENEWAL ESCALATION (EXPIRED/INACTIVE): ${selectedPlan === 'monthly' ? 'Monthly 30d' : 'Weekly 7d'} (K${promoCalc.finalPriceZmw}) — ${driver.name} (${driver.carPlate})`
+        : `New ${selectedPlan === 'monthly' ? 'Monthly (30d)' : 'Weekly (7d)'} subscription request (K${promoCalc.finalPriceZmw}) — ${driver.name} (${driver.carPlate})`;
 
       batch.set(alertRef, {
         uid: user.uid,
         email: safeEmail,
         name: driver.name.slice(0, 100),
         photoUrl: (user.photoURL || '').slice(0, 500),
-        reason: `New ${selectedPlan === 'monthly' ? 'Monthly (30d)' : 'Weekly (7d)'} subscription request (K${promoCalc.finalPriceZmw}) — ${driver.name} (${driver.carPlate})`.slice(
-          0,
-          160
-        ),
+        reason: alertReason.slice(0, 160),
         alertType: 'subscription_approval',
         read: false,
         createdAt: serverTimestamp(),
       });
 
-      // Instant 0ms handoff to Admin Notification Alarm
+      // Instant 0ms handoff to Admin Panel & Immediate Notification Channel
       onSubscriptionRequested?.({
-        id: newSubRef.id,
+        id: targetSubId,
         ...subBase,
         createdAt: Date.now(),
         updatedAt: Date.now(),
@@ -2037,7 +2041,9 @@ export function DriverView({
       await batch.commit();
 
       setPaymentStatusMsg(
-        `Subscription command sent instantly to Admin & the Notification Alarm (${selectedPlan === 'monthly' ? 'Monthly 30 Days' : 'Weekly 7 Days'}). Once Admin approves, your account activates automatically and you will receive your confirmation message here.`
+        isExpiredOrInactiveRenewal
+          ? `Dispatch status locked & renewal escalated immediately to the Admin Panel (${selectedPlan === 'monthly' ? 'Monthly 30 Days' : 'Weekly 7 Days'}). Admin has been notified for rapid review — you will unlock automatically as soon as Admin approves.`
+          : `Subscription request sent immediately to the Admin Panel (${selectedPlan === 'monthly' ? 'Monthly 30 Days' : 'Weekly 7 Days'}). Your dispatch status remains locked until Admin approves.`
       );
     } catch (err) {
       console.error('Failed to submit subscription request:', err);
@@ -2102,15 +2108,8 @@ export function DriverView({
         ts: Date.now(),
       };
 
-      const busyPayload = {
-        isBusy: true,
-        updatedAt: serverTimestamp(),
-      };
-      await Promise.allSettled([
-        updateDoc(doc(db, 'drivers', claim.driverUid), busyPayload),
-        updateDoc(doc(db, 'drivers_public', claim.driverUid), busyPayload),
-      ]);
-
+      // Note: claimRideAtomically already locked rides/{id} + drivers/{uid} + drivers_public/{uid}
+      // (isBusy: true, dispatchLocked: true) in one atomic Firestore transaction.
       setNavAutoStartSignal((n) => n + 1);
       setLiveTrackingLocked(true);
       setTripNotice(
@@ -2915,30 +2914,27 @@ export function DriverView({
   const truckWeeklyFee = getSubscriptionAmountZmw('weekly', pricing, 'truck');
   const truckMonthlyFee = getSubscriptionAmountZmw('monthly', pricing, 'truck');
 
-  // STRICT ADMIN ACTIVATION & EXPIRY GATE:
-  // Prior to Admin accepting/activating the driver's chosen subscription plan,
-  // or once the 7-day / 30-day countdown ends, driver access is automatically deactivated.
-  const isEffectivelyExpired =
-    driver.subscriptionStatus === 'active' &&
-    driver.subscriptionEndDate > 0 &&
-    nowMs >= driver.subscriptionEndDate;
+  // STRICT ADMIN ACTIVATION, RENEWAL ESCALATION & DISPATCH LOCK GATE:
+  // Any driver on an expired, inactive, pending, or blocked subscription state has their
+  // active dispatch status locked and is prevented from proceeding until Admin grants approval.
+  const subLock = evaluateDriverSubscriptionLock(driver, nowMs);
+  const isEffectivelyExpired = subLock.reason === 'expired';
 
   // Non-Interference: Active navigation ALWAYS overrides passive subscription walls until ride finishes.
-  if (!activeRide && (driver.status !== 'active' || isEffectivelyExpired)) {
+  if (!activeRide && subLock.locked) {
+    const isAwaitingAdmin = subLock.isAwaitingAdmin;
     const isBlocked =
-      driver.status === 'blocked' ||
-      driver.subscriptionStatus === 'expired' ||
-      isEffectivelyExpired;
-    const isAwaitingAdmin =
-      (driver.subscriptionStatus === 'pending' || driver.subscriptionStatus === 'code_issued') &&
-      !isBlocked;
+      !isAwaitingAdmin &&
+      (driver.status === 'blocked' ||
+        driver.subscriptionStatus === 'expired' ||
+        isEffectivelyExpired);
     return (
       <div className="flex-1 overflow-y-auto bg-blue-50/40 py-8 px-4 sm:px-6">
         <div className="max-w-xl mx-auto bg-white border-2 border-blue-200 rounded-3xl p-6 sm:p-8 space-y-5 shadow-sm">
           <div className="flex items-center gap-4">
             <div
               className={`w-14 h-14 rounded-2xl bg-white border-2 flex items-center justify-center shrink-0 p-1.5 shadow-xs ${
-                isBlocked ? 'border-red-300' : 'border-blue-200'
+                isBlocked || isAwaitingAdmin ? 'border-red-300' : 'border-blue-200'
               }`}
             >
               <RealIcon name="shield" alt="Status" tile={false} className="w-10 h-10" />
@@ -2946,35 +2942,35 @@ export function DriverView({
             <div>
               <span
                 className={`inline-block text-[11px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-md ${
-                  isBlocked
-                    ? 'bg-red-100 text-red-800'
-                    : isAwaitingAdmin
-                      ? 'bg-sky-100 text-sky-900'
+                  isAwaitingAdmin
+                    ? 'bg-amber-100 text-amber-950'
+                    : isBlocked
+                      ? 'bg-red-100 text-red-800'
                       : 'bg-blue-100 text-blue-800'
                 }`}
               >
-                {isBlocked
-                  ? 'Subscription Done · Automatically Deactivated'
-                  : isAwaitingAdmin
-                    ? 'Request Sent · Awaiting Admin Activation'
-                    : 'Inactive · Subscription Required'}
+                {isAwaitingAdmin
+                  ? 'Dispatch Locked · Awaiting Admin Approval'
+                  : isBlocked
+                    ? 'Subscription Expired · Dispatch Locked'
+                    : 'Inactive · Admin Approval Required'}
               </span>
               <h2 className="text-xl font-extrabold text-blue-950 mt-1">
-                {isBlocked
-                  ? 'Subscription Expired · Renew Now'
-                  : isAwaitingAdmin
-                    ? 'Waiting for Admin to Activate'
+                {isAwaitingAdmin
+                  ? 'Renewal Routed to Admin Panel'
+                  : isBlocked
+                    ? 'Subscription Expired · Renew Now'
                     : 'Choose Subscription Plan'}
               </h2>
             </div>
           </div>
 
           <p className="text-sm text-slate-600 leading-relaxed">
-            {isBlocked
-              ? 'Your subscription days are completed and your account has been automatically deactivated. Select a 7-Day Weekly or 30-Day Monthly plan and click Subscribe Now — once Admin activates you, your countdown will restart immediately.'
-              : isAwaitingAdmin
-                ? 'Your subscription plan has been sent to the Admin Panel. The moment Admin clicks Activate, your driver account will automatically activate and start counting your subscription days.'
-                : 'Choose either 7 Days (Weekly) or 30 Days (Monthly) and click Subscribe Now. The moment Admin accepts and clicks Activate, your driver account activates automatically and starts your day countdown.'}
+            {isAwaitingAdmin
+              ? 'Your active dispatch status is locked while Admin reviews your subscription renewal. An urgent notification has been triggered in the Admin Panel — you cannot go online or accept rides until Admin approval is granted.'
+              : isBlocked
+                ? 'Your subscription period has expired and your dispatch status is locked. Submitting or updating a 7-Day Weekly or 30-Day Monthly renewal routes directly to the Admin Panel with an urgent alert for rapid approval.'
+                : 'Choose either 7 Days (Weekly) or 30 Days (Monthly) and submit your request. Your dispatch status remains locked until Admin reviews and activates your account.'}
           </p>
 
           <div className="bg-blue-50/60 border border-blue-200 rounded-2xl p-4 flex items-center gap-3.5">
@@ -3053,7 +3049,7 @@ export function DriverView({
           </div>
 
           <SubscriptionCalendar
-            driverStatus={isBlocked ? 'blocked' : driver.status}
+            driverStatus={isBlocked || isAwaitingAdmin ? 'blocked' : driver.status}
             subscriptionStatus={isEffectivelyExpired ? 'expired' : driver.subscriptionStatus}
             subscriptionPlan={driver.subscriptionPlan}
             startDate={driver.subscriptionStartDate}
@@ -3068,26 +3064,26 @@ export function DriverView({
             </div>
           )}
 
-          {/* Plan Selection & Subscribe Now Button (Direct Admin Activation) */}
+          {/* Plan Selection & Admin Approval Lock Gate */}
           {isAwaitingAdmin ? (
-            <div className="bg-blue-50 border-2 border-blue-400 rounded-2xl p-4 text-xs text-blue-950 font-semibold space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
+            <div className="bg-amber-50 border-2 border-amber-400 rounded-2xl p-4 text-xs text-amber-950 font-semibold space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span>
-                  Selected Plan:{' '}
+                  Pending Escalated Plan:{' '}
                   <span className="font-extrabold">
                     {driver.subscriptionPlan === 'monthly'
                       ? 'Monthly Subscription (30 Days)'
                       : 'Weekly Subscription (7 Days)'}
                   </span>
                 </span>
-                <span className="px-2 py-0.5 rounded bg-blue-700 text-white text-[10px] font-extrabold uppercase">
-                  Awaiting Admin
+                <span className="px-2 py-0.5 rounded bg-red-700 text-white text-[10px] font-extrabold uppercase">
+                  Dispatch Locked · Pending Admin
                 </span>
               </div>
-              <div className="text-slate-600 font-normal">
-                Your selected plan is showing in the Admin Panel. The moment Admin clicks Activate, your driver account activates automatically and starts counting your subscription days.
+              <div className="text-slate-700 font-normal">
+                Your renewal request has been routed directly to the Admin Panel with an immediate notification. Active dispatch stays locked until Admin grants approval.
               </div>
-              <div className="pt-1 flex items-center justify-between gap-2 border-t border-blue-200">
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-amber-200">
                 <span className="text-blue-950 font-bold">
                   Admin Contact:{' '}
                   <span className="font-mono font-extrabold">
@@ -3234,33 +3230,6 @@ export function DriverView({
     driver ? { lat: driver?.lat, lng: driver?.lng } : null
   );
   const currentDriverCoords: LatLngLiteral = validDriverCoords ?? NAKONDE_CENTER;
-
-  // Real-time merged online fleet for Driver map (SSE/DB coordinates, orientation & rotation overlaid onto Firestore fleet)
-  const liveOnlineFleetDrivers: DriverPublic[] = onlineFleetDrivers.map((d) => {
-    const live = d?.uid ? liveBackendLocations?.[d.uid] : undefined;
-    if (!live || live?.role !== 'driver' || nowMs - (live?.updatedAt ?? 0) > 90_000) return d;
-    const liveHeading =
-      typeof live?.heading === 'number' && Number.isFinite(live.heading) ? live.heading : d?.heading ?? 0;
-    const liveRotation =
-      typeof live?.rotationDeg === 'number' && Number.isFinite(live.rotationDeg)
-        ? live.rotationDeg
-        : typeof d?.rotationDeg === 'number' && Number.isFinite(d.rotationDeg)
-          ? d.rotationDeg
-          : liveHeading;
-    const safeLiveCoord = normalizeGeoCoord({ lat: live?.lat, lng: live?.lng });
-    return {
-      ...d,
-      lat: safeLiveCoord?.lat ?? d?.lat ?? NAKONDE_CENTER.lat,
-      lng: safeLiveCoord?.lng ?? d?.lng ?? NAKONDE_CENTER.lng,
-      heading: liveHeading,
-      rotationDeg: liveRotation,
-      speedKmh:
-        typeof live?.speedKmh === 'number' && Number.isFinite(live.speedKmh)
-          ? live.speedKmh
-          : d?.speedKmh ?? 0,
-      isMoving: Boolean(live?.isMoving),
-    };
-  });
 
   const currentPlanLabel =
     driver?.subscriptionPlan === 'monthly' ? 'Monthly (30 Days)' : 'Weekly (7 Days)';

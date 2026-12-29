@@ -1,14 +1,20 @@
 import {
+  collection,
   doc,
+  getDocs,
+  getDocsFromServer,
+  limit,
+  query,
   runTransaction,
   serverTimestamp,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import {
   applyPromoDiscount,
   calculateNakondeFare,
-  haversineKm,
   isPeakHourActive,
+  isSubscriptionCurrentlyActive,
 } from '../data/nakondePlaces';
 import { db } from '../firebase';
 import type {
@@ -22,6 +28,10 @@ import type {
   VehicleType,
 } from '../types';
 import { PICKUP_ZONE_RADIUS_METERS } from './passengerAlertChannel';
+import {
+  type DispatchEscalationTier,
+  selectBestDriverWithEscalation,
+} from './proximityAllocation';
 import {
   buildSafeRideAcceptancePlan,
   isRidePermanentlyCancelled,
@@ -101,8 +111,10 @@ export type AtomicClaimResult =
 /**
  * Atomically claims a ride inside a Firestore transaction:
  * - Verifies ride is not already locked, assigned, completed, or cancelled
- * - Sets status = 'assigned', dispatchLocked = true, driverId = driverUid, currentOfferDriverId = ''
- * - Immediately removes the request from all other drivers' feeds and prevents double-acceptance
+ * - Verifies driver is active, has an active non-expired subscription, and is not already busy on another locked trip
+ * - Atomically locks rides/{rideId} (status='assigned', dispatchLocked=true, driverId=driverUid, currentOfferDriverId='')
+ *   AND marks drivers/{driverUid} + drivers_public/{driverUid} isBusy=true in the SAME commit,
+ *   immediately removing both the request and driver from the available pool to prevent double-booking.
  */
 export async function claimRideAtomically(params: {
   offer?: Partial<RideRecord> | null;
@@ -118,12 +130,42 @@ export async function claimRideAtomically(params: {
   }
 
   const rideRef = doc(db, 'rides', plan.rideId);
+  const driverRef = doc(db, 'drivers', plan.driverUid);
+  const driverPublicRef = doc(db, 'drivers_public', plan.driverUid);
+
   try {
     const txOutcome = await runTransaction(db, async (tx) => {
-      const snap = await tx.get(rideRef);
+      const [snap, driverSnap, driverPubSnap] = await Promise.all([
+        tx.get(rideRef),
+        tx.get(driverRef),
+        tx.get(driverPublicRef),
+      ]);
+
       if (!snap.exists()) {
         return { ok: false as const, code: 'NOT_FOUND' as const, reason: 'Ride request no longer exists.' };
       }
+
+      if (!driverSnap.exists()) {
+        return {
+          ok: false as const,
+          code: 'INVALID_INPUT' as const,
+          reason: 'Driver profile not found. Complete driver setup before accepting rides.',
+        };
+      }
+
+      const driverData = driverSnap.data() as Partial<DriverProfile>;
+      const nowMs = Date.now();
+      if (
+        driverData.status !== 'active' ||
+        !isSubscriptionCurrentlyActive(driverData.subscriptionStatus, driverData.subscriptionEndDate, nowMs)
+      ) {
+        return {
+          ok: false as const,
+          code: 'OFFER_REVOKED' as const,
+          reason: 'Driver dispatch is locked pending active subscription approval.',
+        };
+      }
+
       const current = snap.data() as Partial<RideRecord>;
       if (current.status === 'cancelled' || current.status === 'completed') {
         return {
@@ -154,14 +196,32 @@ export async function claimRideAtomically(params: {
           reason: 'This ride offer expired and was reassigned.',
         };
       }
+      if (driverData.isBusy === true) {
+        return {
+          ok: false as const,
+          code: 'ALREADY_CLAIMED' as const,
+          reason: 'You already have an active locked ride in progress.',
+        };
+      }
 
+      // Atomic commit: lock the ride to this driver's session AND remove driver from available pool together
       tx.update(rideRef, {
         ...plan.rideUpdatePayload,
         status: 'assigned',
         dispatchLocked: true,
-        assignedAt: Date.now(),
+        assignedAt: nowMs,
         offerExpiresAt: 0,
       });
+      tx.update(driverRef, {
+        isBusy: true,
+        updatedAt: serverTimestamp(),
+      });
+      if (driverPubSnap.exists()) {
+        tx.update(driverPublicRef, {
+          isBusy: true,
+          updatedAt: serverTimestamp(),
+        });
+      }
 
       return { ok: true as const };
     });
@@ -243,20 +303,38 @@ export async function reDispatchTimedOutOfferAtomically(params: {
         lng: Number(current.pickupLng ?? 0),
       };
 
-      const nextDriver = freeDrivers
-        .filter((d) => {
-          if (d.uid === customerId || alreadyOffered.has(d.uid)) return false;
-          if (reqType !== 'any' && (d.vehicleType || 'car') !== reqType) return false;
-          return true;
-        })
-        .sort((a, b) => haversineKm(pickupCoord, a) - haversineKm(pickupCoord, b))[0];
+      // Dynamic GPS matching + automatic radius & system-wide escalation across all online drivers
+      let escalatedSelection = selectBestDriverWithEscalation(pickupCoord, freeDrivers, {
+        requestedVehicleType: reqType,
+        excludeDriverIds: alreadyOffered,
+        selfUid: customerId,
+        allowSelfFallback: false,
+        escalateToAnyOnlineDriver: true,
+      });
+
+      // If every online driver in the pool was already tried, recycle cleanly (excluding current timed-out driver first)
+      if (!escalatedSelection.match && freeDrivers.length > 0) {
+        const onlyExcludeCurrent = new Set<string>(
+          current.currentOfferDriverId ? [current.currentOfferDriverId] : []
+        );
+        escalatedSelection = selectBestDriverWithEscalation(pickupCoord, freeDrivers, {
+          requestedVehicleType: reqType,
+          excludeDriverIds: onlyExcludeCurrent,
+          selfUid: customerId,
+          allowSelfFallback: false,
+          escalateToAnyOnlineDriver: true,
+        });
+      }
+
+      const nextDriver = escalatedSelection.match?.driver ?? null;
 
       if (nextDriver) {
+        const nextOfferedList = Array.from(new Set([...Array.from(alreadyOffered), nextDriver.uid])).slice(-20);
         tx.update(rideRef, {
           status: 'offered',
           currentOfferDriverId: nextDriver.uid,
           offerExpiresAt: now + DRIVER_ACCEPTANCE_TIMEOUT_MS,
-          offeredDriverIds: [...Array.from(alreadyOffered), nextDriver.uid].slice(-20),
+          offeredDriverIds: nextOfferedList,
           notificationSent: false,
           updatedAt: serverTimestamp(),
         });
@@ -275,6 +353,97 @@ export async function reDispatchTimedOutOfferAtomically(params: {
     });
   } catch {
     return 'skipped';
+  }
+}
+
+/**
+ * Atomically dispatches a pending/searching ride to the closest available online driver
+ * using live GPS coordinates, automatically escalating beyond immediate radius and across
+ * all online vehicle categories (motorbikes, taxis, ride trucks) if needed so the request
+ * is never blocked or stranded while any online driver exists in the system.
+ */
+export async function dispatchSearchingRideAtomically(params: {
+  rideId: string;
+  customerId: string;
+  freeDrivers: DriverPublic[];
+}): Promise<{
+  outcome: 'offered' | 'no_driver' | 'skipped';
+  driver?: DriverPublic;
+  tier?: DispatchEscalationTier;
+}> {
+  const { rideId, customerId, freeDrivers } = params;
+  if (!rideId || !customerId || freeDrivers.length === 0) {
+    return { outcome: 'skipped' };
+  }
+
+  const rideRef = doc(db, 'rides', rideId);
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(rideRef);
+      if (!snap.exists()) return { outcome: 'skipped' as const };
+      const current = snap.data() as Partial<RideRecord>;
+
+      if (
+        current.customerId !== customerId ||
+        current.dispatchLocked === true ||
+        (typeof current.driverId === 'string' && current.driverId.trim() !== '') ||
+        (current.status !== 'searching' && current.status !== 'pending')
+      ) {
+        return { outcome: 'skipped' as const };
+      }
+
+      const alreadyOffered = new Set<string>(
+        Array.isArray(current.offeredDriverIds) ? current.offeredDriverIds : []
+      );
+      const reqType = current.requestedVehicleType || 'car';
+      const pickupCoord = {
+        lat: Number(current.pickupLat ?? 0),
+        lng: Number(current.pickupLng ?? 0),
+      };
+
+      let selection = selectBestDriverWithEscalation(pickupCoord, freeDrivers, {
+        requestedVehicleType: reqType,
+        excludeDriverIds: alreadyOffered,
+        selfUid: customerId,
+        allowSelfFallback: false,
+        escalateToAnyOnlineDriver: true,
+      });
+
+      // If all currently online drivers were previously offered in an earlier cycle, recycle so request is fulfilled
+      if (!selection.match && freeDrivers.length > 0) {
+        selection = selectBestDriverWithEscalation(pickupCoord, freeDrivers, {
+          requestedVehicleType: reqType,
+          excludeDriverIds: new Set<string>(),
+          selfUid: customerId,
+          allowSelfFallback: false,
+          escalateToAnyOnlineDriver: true,
+        });
+      }
+
+      const nextDriver = selection.match?.driver ?? null;
+      if (!nextDriver) {
+        return { outcome: 'no_driver' as const };
+      }
+
+      const now = Date.now();
+      const nextOfferedList = Array.from(new Set([...Array.from(alreadyOffered), nextDriver.uid])).slice(-20);
+      tx.update(rideRef, {
+        status: 'offered',
+        currentOfferDriverId: nextDriver.uid,
+        offerExpiresAt: now + DRIVER_ACCEPTANCE_TIMEOUT_MS,
+        offeredDriverIds: nextOfferedList,
+        notificationSent: false,
+        updatedAt: serverTimestamp(),
+      });
+
+      return {
+        outcome: 'offered' as const,
+        driver: nextDriver,
+        tier: selection.tier,
+      };
+    });
+  } catch {
+    return { outcome: 'skipped' };
   }
 }
 
@@ -618,3 +787,202 @@ export function computeFinalizedTripFare(params: {
 export function isTerminalRideStatus(status?: RideStatus | string | null): boolean {
   return status === 'completed' || status === 'cancelled';
 }
+
+// ============================================================================
+// 5. AUTHORITATIVE RECONNECTION RECOVERY (SIGNAL LOSS -> SERVER RESTORE)
+// ============================================================================
+
+export interface ReconnectionRideRecoveryResult {
+  ride: RideRecord | null;
+  authoritative: boolean;
+}
+
+function getRideSortTimestamp(ride: Partial<RideRecord>): number {
+  const updated = ride.updatedAt as { toMillis?: () => number } | number | undefined;
+  const created = ride.createdAt as { toMillis?: () => number } | number | undefined;
+  const updatedMs =
+    typeof updated === 'number'
+      ? updated
+      : typeof updated?.toMillis === 'function'
+        ? updated.toMillis()
+        : 0;
+  const createdMs =
+    typeof created === 'number'
+      ? created
+      : typeof created?.toMillis === 'function'
+        ? created.toMillis()
+        : 0;
+  return Math.max(updatedMs, createdMs, ride.pickedUpAt || 0, ride.assignedAt || 0, ride.offerExpiresAt || 0);
+}
+
+/**
+ * Reconnection Recovery:
+ * Whenever a driver or passenger reconnects after a signal drop (or reloads the app),
+ * immediately flushes any queued offline transitions and fetches the authoritative live
+ * ride state directly from Firestore so the app restores the exact active ride instead
+ * of defaulting to the idle state.
+ */
+export async function fetchActiveRideForReconnection(
+  role: 'driver' | 'customer',
+  userId: string
+): Promise<ReconnectionRideRecoveryResult> {
+  if (!userId) {
+    return { ride: null, authoritative: true };
+  }
+
+  // First replay any offline-queued transitions so server state is up-to-date
+  await flushOfflineRideTransitions();
+
+  const statuses: RideStatus[] =
+    role === 'driver'
+      ? ['assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']
+      : ['pending', 'searching', 'offered', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress'];
+
+  const q = query(
+    collection(db, 'rides'),
+    where(role === 'driver' ? 'driverId' : 'customerId', '==', userId),
+    where('status', 'in', statuses),
+    limit(10)
+  );
+
+  try {
+    let snap;
+    let authoritative = true;
+    try {
+      snap = await getDocsFromServer(q);
+    } catch {
+      snap = await getDocs(q);
+      authoritative = !snap.metadata.fromCache;
+    }
+
+    const candidates: RideRecord[] = [];
+    snap.forEach((docSnap) => {
+      const ride = {
+        id: docSnap.id,
+        ...(docSnap.data() as Omit<RideRecord, 'id'>),
+      };
+      if (!isRidePermanentlyCancelled(ride.id) && !isTerminalRideStatus(ride.status)) {
+        candidates.push(ride);
+      }
+    });
+
+    candidates.sort((a, b) => getRideSortTimestamp(b) - getRideSortTimestamp(a));
+    const live = candidates[0] ?? null;
+
+    if (live) {
+      saveRideRecoverySnapshot(role, userId, live);
+      return { ride: live, authoritative };
+    }
+
+    if (authoritative) {
+      clearRideRecoverySnapshot(role, userId);
+      return { ride: null, authoritative: true };
+    }
+
+    // Still reading from offline cache: preserve existing recovery snapshot instead of resetting to idle
+    const cached = loadRideRecoverySnapshot(role, userId);
+    return {
+      ride: cached?.ride && !isTerminalRideStatus(cached.ride.status) ? cached.ride : null,
+      authoritative: false,
+    };
+  } catch {
+    // Network still unavailable — preserve cached active ride state rather than dropping to idle
+    const cached = loadRideRecoverySnapshot(role, userId);
+    return {
+      ride: cached?.ride && !isTerminalRideStatus(cached.ride.status) ? cached.ride : null,
+      authoritative: false,
+    };
+  }
+}
+
+// ============================================================================
+// 6. SUBSCRIPTION RENEWAL & DISPATCH LOCK GUARD
+// ============================================================================
+
+export interface DriverSubscriptionLockState {
+  locked: boolean;
+  isAwaitingAdmin: boolean;
+  isExpiredOrInactive: boolean;
+  reason: 'active' | 'pending_approval' | 'expired' | 'inactive' | 'blocked';
+}
+
+/**
+ * Evaluates whether a driver's active dispatch status MUST be locked pending Admin approval.
+ * Any driver on an expired, inactive, pending, or blocked state is prevented from dispatching
+ * or going online until Admin explicitly grants approval.
+ */
+export function evaluateDriverSubscriptionLock(
+  driver: Partial<DriverProfile> | null | undefined,
+  nowMs: number = Date.now()
+): DriverSubscriptionLockState {
+  if (!driver) {
+    return {
+      locked: true,
+      isAwaitingAdmin: false,
+      isExpiredOrInactive: true,
+      reason: 'inactive',
+    };
+  }
+
+  const subActive = isSubscriptionCurrentlyActive(
+    driver.subscriptionStatus,
+    driver.subscriptionEndDate,
+    nowMs
+  );
+
+  const isAwaitingAdmin =
+    driver.subscriptionStatus === 'pending' || driver.subscriptionStatus === 'code_issued';
+
+  const isEffectivelyExpired =
+    driver.subscriptionStatus === 'expired' ||
+    (driver.subscriptionStatus === 'active' &&
+      typeof driver.subscriptionEndDate === 'number' &&
+      driver.subscriptionEndDate > 0 &&
+      nowMs >= driver.subscriptionEndDate);
+
+  if (driver.status === 'active' && subActive) {
+    return {
+      locked: false,
+      isAwaitingAdmin: false,
+      isExpiredOrInactive: false,
+      reason: 'active',
+    };
+  }
+
+  if (isAwaitingAdmin) {
+    return {
+      locked: true,
+      isAwaitingAdmin: true,
+      isExpiredOrInactive:
+        driver.status === 'blocked' ||
+        (typeof driver.subscriptionEndDate === 'number' && driver.subscriptionEndDate > 0 && driver.subscriptionEndDate <= nowMs),
+      reason: 'pending_approval',
+    };
+  }
+
+  if (isEffectivelyExpired) {
+    return {
+      locked: true,
+      isAwaitingAdmin: false,
+      isExpiredOrInactive: true,
+      reason: 'expired',
+    };
+  }
+
+  if (driver.status === 'blocked') {
+    return {
+      locked: true,
+      isAwaitingAdmin: false,
+      isExpiredOrInactive: true,
+      reason: 'blocked',
+    };
+  }
+
+  return {
+    locked: true,
+    isAwaitingAdmin: false,
+    isExpiredOrInactive: true,
+    reason: 'inactive',
+  };
+}
+

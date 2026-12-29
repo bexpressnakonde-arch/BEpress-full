@@ -24,11 +24,16 @@ import {
   DEFAULT_PRICING,
   MAIN_ADMIN_EMAIL,
   haversineKm,
-  isSubscriptionCurrentlyActive,
 } from './data/nakondePlaces';
 import { auth, db, googleProvider } from './firebase';
 import { detectEmbedContext, notifyParentWindow } from './utils/embedCompat';
 import { emitDriverAudioEvent, setDriverAudioChannelOnline } from './utils/driverAudioChannel';
+import { refreshLiveDriverCoordinates, useLiveDriverPool } from './utils/liveDriverPool';
+import {
+  clearNotifiedSubscriptionKey,
+  notifyAdminSubscriptionEscalation,
+  requestAdminNotificationPermission,
+} from './utils/adminNotificationChannel';
 import {
   PICKUP_ZONE_RADIUS_METERS,
   closePassengerProximityNotification,
@@ -36,10 +41,14 @@ import {
   triggerPassengerDriverNearbyAlert,
 } from './utils/passengerAlertChannel';
 import {
+  dispatchSearchingRideAtomically,
+  fetchActiveRideForReconnection,
   flushOfflineRideTransitions,
   isActiveTrackingStatus,
   isPickupPhaseStatus,
+  isPreAcceptanceStatus,
   loadRideRecoverySnapshot,
+  reDispatchTimedOutOfferAtomically,
 } from './utils/rideStateEngine';
 import {
   hasDriverHandledOffer,
@@ -54,7 +63,6 @@ import type {
   AdminUser,
   AppConfig,
   AppPage,
-  DriverPublic,
   HomepageAdvert,
   PricingSettings,
   PromoCodeRecord,
@@ -122,7 +130,11 @@ function AppContent() {
   const [authReady, setAuthReady] = useState(false);
   const [pricing, setPricing] = useState<PricingSettings>(DEFAULT_PRICING);
   const [appConfig, setAppConfig] = useState<AppConfig>(DEFAULT_APP_CONFIG);
-  const [onlineDrivers, setOnlineDrivers] = useState<DriverPublic[]>([]);
+  // Continuous, UI-independent real-time driver availability pool across Motorbikes, Taxis, and Ride Trucks
+  const liveDriverPool = useLiveDriverPool(user?.uid);
+  const onlineDrivers = liveDriverPool.allOnlineDrivers;
+  const availableDrivers = liveDriverPool.availableDrivers;
+  const [bgPassengerPendingRide, setBgPassengerPendingRide] = useState<RideRecord | null>(null);
   const [homepageAdverts, setHomepageAdverts] = useState<HomepageAdvert[]>([]);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -141,6 +153,7 @@ function AppContent() {
   const [bgDriverOffer, setBgDriverOffer] = useState<RideRecord | null>(null);
   const [bgDriverActiveRide, setBgDriverActiveRide] = useState<RideRecord | null>(null);
   const [bgPassengerRide, setBgPassengerRide] = useState<RideRecord | null>(null);
+  const [dismissedSubBannerKeys, setDismissedSubBannerKeys] = useState<string[]>([]);
   const [focusedDriverRideId, setFocusedDriverRideId] = useState<string | null>(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
@@ -318,18 +331,133 @@ function AppContent() {
       () => {}
     );
     return unsub;
-  }, [user, signedInUserIsOnlineDriver, page, navigateToPage]);
+  }, [user, signedInUserIsOnlineDriver, page, bgDriverActiveRide, navigateToPage]);
 
-  // Background passenger active-ride & pickup-zone proximity monitor
-  // Works even when the passenger switches to another tab or puts the app in the background
+  // Global Unblockable Passenger Pending-Ride Monitor:
+  // Operates continuously and independently of UI transitions or persistent HUD locks so pending/searching/offered
+  // rides are always dynamically matched & escalated across all online vehicle categories without interruption.
   useEffect(() => {
-    void flushOfflineRideTransitions();
+    if (!user?.uid) {
+      setBgPassengerPendingRide(null);
+      return;
+    }
+    const q = query(
+      collection(db, 'rides'),
+      where('customerId', '==', user.uid),
+      where('status', 'in', ['pending', 'searching', 'offered']),
+      limit(5)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list: RideRecord[] = [];
+        snap.forEach((docSnap) => {
+          const r = { id: docSnap.id, ...(docSnap.data() as Omit<RideRecord, 'id'>) };
+          if (!r.dispatchLocked && !r.driverId && !isRidePermanentlyCancelled(r.id)) {
+            list.push(r);
+          }
+        });
+        setBgPassengerPendingRide(list[0] ?? null);
+      },
+      () => {}
+    );
+    return unsub;
+  }, [user?.uid]);
+
+  // Continuous background dispatch & timeout escalation for any active pending/searching/offered passenger ride
+  useEffect(() => {
+    if (!user?.uid || !bgPassengerPendingRide) return;
+    if (bgPassengerPendingRide.dispatchLocked || bgPassengerPendingRide.driverId) return;
+
+    if (
+      bgPassengerPendingRide.status === 'pending' ||
+      bgPassengerPendingRide.status === 'searching'
+    ) {
+      if (availableDrivers.length === 0) return;
+      void dispatchSearchingRideAtomically({
+        rideId: bgPassengerPendingRide.id,
+        customerId: user.uid,
+        freeDrivers: availableDrivers,
+      });
+      return;
+    }
+
+    if (
+      bgPassengerPendingRide.status === 'offered' &&
+      typeof bgPassengerPendingRide.offerExpiresAt === 'number' &&
+      bgPassengerPendingRide.offerExpiresAt > 0
+    ) {
+      const remainingMs = bgPassengerPendingRide.offerExpiresAt - Date.now();
+      if (remainingMs <= 0) {
+        void reDispatchTimedOutOfferAtomically({
+          rideId: bgPassengerPendingRide.id,
+          customerId: user.uid,
+          freeDrivers: availableDrivers,
+        });
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        void reDispatchTimedOutOfferAtomically({
+          rideId: bgPassengerPendingRide.id,
+          customerId: user.uid,
+          freeDrivers: availableDrivers,
+        });
+      }, remainingMs + 150);
+      return () => window.clearTimeout(timer);
+    }
+  }, [user?.uid, bgPassengerPendingRide, availableDrivers]);
+
+  // Authoritative Reconnection Recovery:
+  // On startup, network reconnect ('online'), or returning to foreground ('visibilitychange'),
+  // immediately flush queued offline transitions, refresh live driver coordinates, and fetch
+  // the authoritative active ride from Firestore so neither driver nor passenger ever drops to idle.
+  const runAuthoritativeReconnectionRecovery = useCallback(async () => {
+    void refreshLiveDriverCoordinates();
+    if (!user?.uid) {
+      await flushOfflineRideTransitions();
+      return;
+    }
+    const [driverRes, passengerRes] = await Promise.all([
+      fetchActiveRideForReconnection('driver', user.uid),
+      fetchActiveRideForReconnection('customer', user.uid),
+    ]);
+    if (driverRes.ride && isActiveTrackingStatus(driverRes.ride.status)) {
+      setBgDriverActiveRide(driverRes.ride);
+    } else if (driverRes.authoritative) {
+      setBgDriverActiveRide(null);
+    }
+
+    if (passengerRes.ride) {
+      if (isActiveTrackingStatus(passengerRes.ride.status)) {
+        setBgPassengerRide(passengerRes.ride);
+        setBgPassengerPendingRide(null);
+      } else if (isPreAcceptanceStatus(passengerRes.ride.status)) {
+        setBgPassengerPendingRide(passengerRes.ride);
+        setBgPassengerRide(null);
+      }
+    } else if (passengerRes.authoritative) {
+      setBgPassengerRide(null);
+      setBgPassengerPendingRide(null);
+    }
+  }, [user?.uid]);
+
+  useEffect(() => {
+    void runAuthoritativeReconnectionRecovery();
     const onOnline = () => {
-      void flushOfflineRideTransitions();
+      void runAuthoritativeReconnectionRecovery();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void runAuthoritativeReconnectionRecovery();
+      }
     };
     window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
-  }, []);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [runAuthoritativeReconnectionRecovery]);
 
   // Hydrate recovered active rides immediately on startup/reconnect so passive views never flash
   useEffect(() => {
@@ -349,14 +477,17 @@ function AppContent() {
     const passengerRecovered = loadRideRecoverySnapshot('customer', user.uid);
     if (
       passengerRecovered?.ride &&
-      isActiveTrackingStatus(passengerRecovered.ride.status) &&
       !isRidePermanentlyCancelled(passengerRecovered.ride.id)
     ) {
-      setBgPassengerRide((curr) => curr ?? passengerRecovered.ride);
+      if (isActiveTrackingStatus(passengerRecovered.ride.status)) {
+        setBgPassengerRide((curr) => curr ?? passengerRecovered.ride);
+      } else if (isPreAcceptanceStatus(passengerRecovered.ride.status)) {
+        setBgPassengerPendingRide((curr) => curr ?? passengerRecovered.ride);
+      }
     }
   }, [user?.uid]);
 
-  // Global active driver ride monitor (enforces Non-Interference & prevents passive view override)
+  // Global active driver ride monitor (enforces Non-Interference & never wipes active ride on offline cache miss)
   useEffect(() => {
     if (!user?.uid) {
       setBgDriverActiveRide(null);
@@ -371,6 +502,14 @@ function AppContent() {
     const unsub = onSnapshot(
       q,
       (snap) => {
+        if (
+          snap.empty &&
+          snap.metadata.fromCache &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === false
+        ) {
+          return;
+        }
         const activeList: RideRecord[] = [];
         snap.forEach((docSnap) => {
           const r = { id: docSnap.id, ...(docSnap.data() as Omit<RideRecord, 'id'>) };
@@ -400,6 +539,14 @@ function AppContent() {
     const unsub = onSnapshot(
       q,
       (snap) => {
+        if (
+          snap.empty &&
+          snap.metadata.fromCache &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === false
+        ) {
+          return;
+        }
         const activeList: RideRecord[] = [];
         snap.forEach((docSnap) => {
           const r = { id: docSnap.id, ...(docSnap.data() as Omit<RideRecord, 'id'>) };
@@ -754,7 +901,84 @@ function AppContent() {
   const handleSubResolved = useCallback((subId: string) => {
     setOptimisticPendingSubs((prev) => prev.filter((s) => s.id !== subId));
     setLivePendingSubs((prev) => prev.filter((s) => s.id !== subId));
+    clearNotifiedSubscriptionKey(subId);
   }, []);
+
+  // Immediate Admin Escalation Notification Channel:
+  // Whenever a driver submits or updates a subscription renewal (especially after an expired/inactive period),
+  // immediately play an alert chime, dispatch an OS push notification, and surface a 1-click Review & Approve banner.
+  const canReviewSubscriptions = Boolean(
+    isAppAdmin && (canAdminAccess('subscriptions') || canAdminAccess('alerts'))
+  );
+
+  useEffect(() => {
+    if (!canReviewSubscriptions) return;
+    requestAdminNotificationPermission();
+  }, [canReviewSubscriptions]);
+
+  useEffect(() => {
+    if (!canReviewSubscriptions || instantPendingSubs.length === 0) return;
+    for (const sub of instantPendingSubs) {
+      const updatedTs =
+        typeof (sub.updatedAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
+          ? (sub.updatedAt as { toMillis: () => number }).toMillis()
+          : typeof sub.updatedAt === 'number'
+            ? sub.updatedAt
+            : 0;
+      const versionKey = `${sub.id}:${sub.planType || 'weekly'}:${updatedTs}`;
+      const isExpiredRenewal = Boolean(
+        sub.momoReference && sub.momoReference.toUpperCase().includes('EXPIRED')
+      );
+      notifyAdminSubscriptionEscalation(
+        {
+          subscriptionId: sub.id,
+          driverName: sub.driverName || 'Driver',
+          driverCar: sub.driverCar,
+          planType: sub.planType,
+          amountZmw: sub.amountZmw,
+          isExpiredRenewal,
+          onReviewClick: () => {
+            setAdminFocusSection('subscriptions');
+            navigateToPage('admin');
+          },
+        },
+        versionKey
+      );
+    }
+  }, [canReviewSubscriptions, instantPendingSubs, navigateToPage]);
+
+  const urgentAdminRenewalBannerSub = useMemo<SubscriptionRecord | null>(() => {
+    if (!canReviewSubscriptions || instantPendingSubs.length === 0) return null;
+    const sorted = [...instantPendingSubs].sort((a, b) => {
+      const aExp = a.momoReference?.toUpperCase().includes('EXPIRED') ? 1 : 0;
+      const bExp = b.momoReference?.toUpperCase().includes('EXPIRED') ? 1 : 0;
+      if (aExp !== bExp) return bExp - aExp;
+      const aTs =
+        typeof (a.updatedAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
+          ? (a.updatedAt as { toMillis: () => number }).toMillis()
+          : typeof a.updatedAt === 'number'
+            ? a.updatedAt
+            : 0;
+      const bTs =
+        typeof (b.updatedAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
+          ? (b.updatedAt as { toMillis: () => number }).toMillis()
+          : typeof b.updatedAt === 'number'
+            ? b.updatedAt
+            : 0;
+      return bTs - aTs;
+    });
+    return (
+      sorted.find((sub) => {
+        const updatedTs =
+          typeof (sub.updatedAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
+            ? (sub.updatedAt as { toMillis: () => number }).toMillis()
+            : typeof sub.updatedAt === 'number'
+              ? sub.updatedAt
+              : 0;
+        return !dismissedSubBannerKeys.includes(`${sub.id}:${updatedTs}`);
+      }) ?? null
+    );
+  }, [canReviewSubscriptions, instantPendingSubs, dismissedSubBannerKeys]);
 
   // Live active Homepage Adverts & Promotions (publicly readable on Home page only)
   useEffect(() => {
@@ -838,37 +1062,6 @@ function AppContent() {
     );
     return unsub;
   }, []);
-
-  // Live online subscribed drivers for Home count preview when signed in
-  useEffect(() => {
-    if (!user) {
-      setOnlineDrivers([]);
-      return;
-    }
-    const q = query(
-      collection(db, 'drivers_public'),
-      where('status', '==', 'active'),
-      where('isOnline', '==', true),
-      where('subscriptionStatus', '==', 'active'),
-      limit(100)
-    );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const now = Date.now();
-        const active: DriverPublic[] = [];
-        snap.forEach((docSnap) => {
-          const d = docSnap.data() as DriverPublic;
-          if (isSubscriptionCurrentlyActive(d.subscriptionStatus, d.subscriptionEndDate, now)) {
-            active.push(d);
-          }
-        });
-        setOnlineDrivers(active);
-      },
-      () => {}
-    );
-    return unsub;
-  }, [user]);
 
   const handleGoogleSignIn = async () => {
     setAuthError(null);
@@ -1062,6 +1255,54 @@ function AppContent() {
             )}
           </div>
         </header>
+      )}
+
+      {/* Immediate Urgent Admin Notification Banner for Driver Subscription Renewal Escalations */}
+      {urgentAdminRenewalBannerSub && page !== 'admin' && !activeNavLockPage && (
+        <div className="bg-red-700 text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0 z-40 shadow-md border-b border-red-800">
+          <div className="flex items-center gap-2 text-xs font-extrabold min-w-0">
+            <BellRing className="w-4 h-4 shrink-0 text-amber-300" />
+            <span className="truncate">
+              {urgentAdminRenewalBannerSub.momoReference?.toUpperCase().includes('EXPIRED')
+                ? 'URGENT Renewal Escalation: '
+                : 'Subscription Approval Needed: '}
+              {urgentAdminRenewalBannerSub.driverName} ·{' '}
+              {urgentAdminRenewalBannerSub.planType === 'monthly' ? 'Monthly (30d)' : 'Weekly (7d)'} (K
+              {Math.round(urgentAdminRenewalBannerSub.amountZmw ?? 0)}) — Driver Dispatch Locked
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setAdminFocusSection('subscriptions');
+                navigateToPage('admin');
+              }}
+              className="px-3 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold shrink-0"
+            >
+              Review &amp; Approve Now
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const updatedTs =
+                  typeof (urgentAdminRenewalBannerSub.updatedAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
+                    ? (urgentAdminRenewalBannerSub.updatedAt as { toMillis: () => number }).toMillis()
+                    : typeof urgentAdminRenewalBannerSub.updatedAt === 'number'
+                      ? urgentAdminRenewalBannerSub.updatedAt
+                      : 0;
+                setDismissedSubBannerKeys((prev) => [
+                  ...prev,
+                  `${urgentAdminRenewalBannerSub.id}:${updatedTs}`,
+                ]);
+              }}
+              aria-label="Dismiss notification banner"
+              className="p-1 rounded-lg bg-white/15 hover:bg-white/25 text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Background Driver Offer Banner when online driver is viewing another tab */}

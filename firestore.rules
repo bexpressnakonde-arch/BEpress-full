@@ -837,10 +837,12 @@ service cloud.firestore {
                 existing().subscriptionEndDate > request.time.toMillis()
               ))) ||
             (incoming().diff(existing()).affectedKeys().hasOnly(['isBusy', 'isMoving', 'speedKmh', 'updatedAt'])) ||
-            // Action: Submit Subscription Payment or Renewal (sets pending, forces offline)
-            (incoming().diff(existing()).affectedKeys().hasOnly(['subscriptionPlan', 'subscriptionStatus', 'isOnline', 'updatedAt']) &&
+            // Action: Submit or Update Subscription Renewal (locks dispatch status, forces offline & non-busy until Admin approval)
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'subscriptionPlan', 'subscriptionStatus', 'isOnline', 'isBusy', 'updatedAt']) &&
               incoming().subscriptionStatus == 'pending' &&
-              incoming().isOnline == false) ||
+              incoming().isOnline == false &&
+              (!('isBusy' in incoming().keys()) || incoming().isBusy == false) &&
+              (incoming().status == existing().status || incoming().status in ['blocked', 'pending'])) ||
             // Action: Redeem Admin-Issued Once-Used Permit Code to Activate Driver & Start Subscription Countdown
             (existing().subscriptionStatus == 'code_issued' &&
               incoming().diff(existing()).affectedKeys().hasOnly([
@@ -940,10 +942,12 @@ service cloud.firestore {
                 existing().subscriptionEndDate > request.time.toMillis()
               ))) ||
             (incoming().diff(existing()).affectedKeys().hasOnly(['isBusy', 'isMoving', 'speedKmh', 'updatedAt'])) ||
-            // Action: Submit Subscription Payment or Renewal
-            (incoming().diff(existing()).affectedKeys().hasOnly(['subscriptionPlan', 'subscriptionStatus', 'isOnline', 'updatedAt']) &&
+            // Action: Submit or Update Subscription Renewal (locks public dispatch status, forces offline & non-busy until Admin approval)
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'subscriptionPlan', 'subscriptionStatus', 'isOnline', 'isBusy', 'updatedAt']) &&
               incoming().subscriptionStatus == 'pending' &&
-              incoming().isOnline == false) ||
+              incoming().isOnline == false &&
+              (!('isBusy' in incoming().keys()) || incoming().isBusy == false) &&
+              (incoming().status == existing().status || incoming().status in ['blocked', 'pending'])) ||
             // Action: Sync public driver activation upon valid once-used permit code redemption
             (existing().subscriptionStatus == 'code_issued' &&
               incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1156,6 +1160,7 @@ service cloud.firestore {
                 'pickupEtaMins', 'pickupDistanceKm', 'pickupRouteMode', 'updatedAt'
               ]) &&
               incoming().status in ['assigned', 'accepted', 'arriving'] &&
+              incoming().dispatchLocked == true &&
               incoming().driverId == request.auth.uid &&
               incoming().currentOfferDriverId == '') ||
             // Action: Offered Driver denies/rejects ride (only while unlocked & offered to them)
@@ -1260,6 +1265,16 @@ service cloud.firestore {
             get(/databases/$(database)/documents/subscription_receipts/$(incoming().receiptCode)).data.subscriptionId == subscriptionId &&
             get(/databases/$(database)/documents/subscription_receipts/$(incoming().receiptCode)).data.driverId == request.auth.uid &&
             getAfter(/databases/$(database)/documents/subscription_receipts/$(incoming().receiptCode)).data.status == 'redeemed') ||
+          // Action: Update own pending subscription renewal plan before Admin approval (keeps status locked at pending)
+          (existing().driverId == request.auth.uid &&
+            existing().status == 'pending' &&
+            incoming().status == 'pending' &&
+            incoming().startDate == 0 &&
+            incoming().endDate == 0 &&
+            incoming().approvedByAdmin == '' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'planType', 'amountZmw', 'momoReference', 'promoCode', 'promoDiscountZmw', 'updatedAt'
+            ])) ||
           // Action: Auto-expire active subscription once endDate has passed
           (existing().driverId == request.auth.uid &&
             existing().status == 'active' &&

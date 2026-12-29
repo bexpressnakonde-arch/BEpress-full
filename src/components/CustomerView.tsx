@@ -40,7 +40,6 @@ import {
   getRideCategoryMeta,
   haversineKm,
   isPeakHourActive,
-  isSubscriptionCurrentlyActive,
   formatPromoCodeWithBX,
   resolveDriverRideCategory,
   sanitizePromoCode,
@@ -48,7 +47,6 @@ import {
 import { OperationType, db, handleFirestoreError } from '../firebase';
 import type {
   AppConfig,
-  DriverPublic,
   LatLngLiteral,
   PricingSettings,
   PromoCodePublic,
@@ -78,18 +76,15 @@ import {
 } from '../utils/phoneLocation';
 import {
   allocateNearestDriverByTravelTime,
-  isApprovedAvailableDriver,
+  selectBestDriverWithEscalation,
   type ProximityAllocationResult,
 } from '../utils/proximityAllocation';
+import { publishLivePresenceToBackend } from '../utils/driverLocationStream';
+import { subscribeToGpsPermissionChanges } from '../utils/liveGpsTracker';
 import {
-  publishLivePresenceToBackend,
-  subscribeToLiveDriverStream,
-  type LiveDriverStreamRecord,
-} from '../utils/driverLocationStream';
-import {
-  subscribeToDatabaseLiveLocations,
-  subscribeToGpsPermissionChanges,
-} from '../utils/liveGpsTracker';
+  refreshLiveDriverCoordinates,
+  useLiveDriverPool,
+} from '../utils/liveDriverPool';
 import {
   requestDeviceOrientationAccess,
   startDeviceOrientationTracker,
@@ -125,6 +120,8 @@ import {
 import {
   DRIVER_ACCEPTANCE_TIMEOUT_MS,
   clearRideRecoverySnapshot,
+  dispatchSearchingRideAtomically,
+  fetchActiveRideForReconnection,
   flushOfflineRideTransitions,
   isDropoffPhaseStatus,
   isPickupPhaseStatus,
@@ -217,8 +214,12 @@ export function CustomerView({
   const [promoFeedback, setPromoFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [isFirstTimePromoRider, setIsFirstTimePromoRider] = useState(true);
 
-  // Live Online Subscribed Drivers
-  const [onlineDrivers, setOnlineDrivers] = useState<DriverPublic[]>([]);
+  // Continuous, UI-independent Real-Time Driver Availability Pool (Motorbikes, Taxis, Ride Trucks)
+  const liveDriverPool = useLiveDriverPool(user?.uid);
+  const onlineDrivers = liveDriverPool.allOnlineDrivers;
+  const liveOnlineDrivers = liveDriverPool.allOnlineDrivers;
+  const liveBackendLocations = liveDriverPool.liveBackendLocations;
+  const freeStationaryDrivers = liveDriverPool.availableDrivers;
   const customerMapSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Fresh Active Ride Booking, Permanent Cancellation & Rating State
@@ -623,41 +624,6 @@ export function CustomerView({
     });
   }, [user, customerPhone]);
 
-  // Listen to online active subscribed drivers in Nakonde when signed in
-  useEffect(() => {
-    if (!user) {
-      setOnlineDrivers([]);
-      return;
-    }
-    const q = query(
-      collection(db, 'drivers_public'),
-      where('status', '==', 'active'),
-      where('isOnline', '==', true),
-      where('subscriptionStatus', '==', 'active'),
-      limit(100)
-    );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const now = Date.now();
-        const activeList: DriverPublic[] = [];
-        snap.forEach((docSnap) => {
-          const data = docSnap.data() as DriverPublic;
-          if (isSubscriptionCurrentlyActive(data.subscriptionStatus, data.subscriptionEndDate, now)) {
-            activeList.push(data);
-          }
-        });
-        setOnlineDrivers(activeList);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'drivers_public')
-    );
-    return unsub;
-  }, [user]);
-
-  const [liveBackendLocations, setLiveBackendLocations] = useState<
-    Record<string, LiveDriverStreamRecord>
-  >({});
-
   // Continuously capture phone/device compass orientation & rotation for customer marker
   // and stream rotation updates to the backend so phone turns mirror live on laptop/driver maps.
   useEffect(() => {
@@ -748,118 +714,28 @@ export function CustomerView({
     };
   }, [user, userLocation]);
 
-  // Subscribe to the real-time backend location stream so:
-  // 1) Proximity allocation always uses each online driver's latest Google-authenticated coordinates.
-  // 2) If the customer is signed in on a laptop while their phone streams under the same Google account,
-  //    their laptop automatically mirrors their phone's live location, orientation, and rotation.
+  // Mirror own remote phone coordinates/orientation when signed into the same Google account on laptop
+  const ownRemoteCustomerRecord = user?.uid ? liveBackendLocations[user.uid] : undefined;
   useEffect(() => {
-    const applyOwnRemoteCustomerFeed = (record: LiveDriverStreamRecord) => {
-      const myUid = userRef.current?.uid;
-      if (!myUid || record.uid !== myUid || record.role !== 'customer') return;
-      if (record.updatedAt <= localCustomerGpsTimestampRef.current + 1500) return;
-
-      const coords = { lat: record.lat, lng: record.lng };
-      setUserLocation(coords);
-      setCustomerHeading(record.heading);
-      customerRotationDegRef.current = record.rotationDeg;
-      setCustomerRotationDeg(record.rotationDeg);
-      setCustomerIsMoving(record.isMoving);
-      setCustomerSpeedKmh(record.speedKmh);
-      if (record.accuracyMeters !== null) {
-        setGpsAccuracyMeters(record.accuracyMeters);
-      }
-      setGpsStatus('active');
-    };
-
-    return subscribeToLiveDriverStream({
-      onSnapshot: (vehicles) => {
-        const next: Record<string, LiveDriverStreamRecord> = {};
-        for (const v of vehicles) {
-          if (Number.isFinite(v.lat) && Number.isFinite(v.lng)) {
-            next[v.uid] = v;
-            applyOwnRemoteCustomerFeed(v);
-          }
-        }
-        setLiveBackendLocations(next);
-      },
-      onLocationUpdate: (vehicle) => {
-        if (!Number.isFinite(vehicle.lat) || !Number.isFinite(vehicle.lng)) return;
-        applyOwnRemoteCustomerFeed(vehicle);
-        setLiveBackendLocations((prev) => {
-          const prevRec = prev[vehicle.uid];
-          // Only trigger React state refresh for proximity calculation when driver moved >= ~25m
-          if (
-            prevRec &&
-            Math.abs(prevRec.lat - vehicle.lat) < 0.00025 &&
-            Math.abs(prevRec.lng - vehicle.lng) < 0.00025
-          ) {
-            return prev;
-          }
-          return { ...prev, [vehicle.uid]: vehicle };
-        });
-      },
-      onDriverOffline: (uid) => {
-        setLiveBackendLocations((prev) => {
-          if (!(uid in prev)) return prev;
-          const next = { ...prev };
-          delete next[uid];
-          return next;
-        });
-      },
-    });
-  }, []);
-
-  // Also subscribe directly to persisted Firestore `/live_locations` (driver roles)
-  // so database-backed live tracking stays populated across server restarts & refreshes
-  useEffect(() => {
-    if (!user) return;
-    return subscribeToDatabaseLiveLocations({
-      mode: 'drivers_only',
-      onUpdate: (dbMap) => {
-        setLiveBackendLocations((prev) => {
-          const merged = { ...prev };
-          for (const [uid, rec] of Object.entries(dbMap)) {
-            const existing = merged[uid];
-            if (!existing || rec.updatedAt >= existing.updatedAt) {
-              merged[uid] = rec;
-            }
-          }
-          return merged;
-        });
-      },
-    });
-  }, [user]);
-
-  // Real-time merged online driver fleet: overlays freshest SSE/DB coordinates, orientation & rotation onto Firestore drivers_public
-  const liveOnlineDrivers = useMemo(() => {
-    const now = Date.now();
-    return onlineDrivers.map((d) => {
-      const live = liveBackendLocations[d.uid];
-      if (!live || live.role !== 'driver' || now - live.updatedAt > 90_000) return d;
-      const liveHeading = Number.isFinite(live.heading) ? live.heading : d.heading;
-      const liveRotation = Number.isFinite(live.rotationDeg)
-        ? live.rotationDeg
-        : typeof d.rotationDeg === 'number' && Number.isFinite(d.rotationDeg)
-          ? d.rotationDeg
-          : liveHeading;
-      return {
-        ...d,
-        lat: Number.isFinite(live.lat) ? live.lat : d.lat,
-        lng: Number.isFinite(live.lng) ? live.lng : d.lng,
-        heading: liveHeading,
-        rotationDeg: liveRotation,
-        speedKmh: Number.isFinite(live.speedKmh) ? live.speedKmh : d.speedKmh,
-        isMoving: Boolean(live.isMoving),
-      };
-    });
-  }, [onlineDrivers, liveBackendLocations]);
-
-  // Strictly Admin-approved, online, active-subscription, non-busy drivers
-  // enriched with their freshest live GPS + orientation/rotation stream
-  const freeStationaryDrivers = useMemo(() => {
-    const now = Date.now();
-    return liveOnlineDrivers.filter((d) => isApprovedAvailableDriver(d, now));
-  }, [liveOnlineDrivers]);
+    if (!ownRemoteCustomerRecord || ownRemoteCustomerRecord.role !== 'customer') return;
+    if (ownRemoteCustomerRecord.updatedAt <= localCustomerGpsTimestampRef.current + 1500) return;
+    if (
+      !Number.isFinite(ownRemoteCustomerRecord.lat) ||
+      !Number.isFinite(ownRemoteCustomerRecord.lng)
+    ) {
+      return;
+    }
+    setUserLocation({ lat: ownRemoteCustomerRecord.lat, lng: ownRemoteCustomerRecord.lng });
+    setCustomerHeading(ownRemoteCustomerRecord.heading);
+    customerRotationDegRef.current = ownRemoteCustomerRecord.rotationDeg;
+    setCustomerRotationDeg(ownRemoteCustomerRecord.rotationDeg);
+    setCustomerIsMoving(ownRemoteCustomerRecord.isMoving);
+    setCustomerSpeedKmh(ownRemoteCustomerRecord.speedKmh);
+    if (ownRemoteCustomerRecord.accuracyMeters !== null) {
+      setGpsAccuracyMeters(ownRemoteCustomerRecord.accuracyMeters);
+    }
+    setGpsStatus('active');
+  }, [ownRemoteCustomerRecord]);
 
   const [proximityAllocation, setProximityAllocation] = useState<ProximityAllocationResult | null>(
     null
@@ -924,6 +800,8 @@ export function CustomerView({
       allocateNearestDriverByTravelTime(latest.target, latest.drivers, {
         requestedVehicleType: latest.reqType,
         selfUid: user?.uid,
+        allowSelfFallback: false,
+        escalateToAnyOnlineDriver: true,
         maxDrivers: 10,
         signal: controller.signal,
       })
@@ -1157,8 +1035,8 @@ export function CustomerView({
     [mapClickTarget, cartography.places]
   );
 
-  // Connection Drop & State Recovery: hydrate exact previous mid-ride state immediately on mount/restart
-  // and replay any offline state transitions as soon as connectivity returns.
+  // Reconnection Recovery: hydrate exact previous mid-ride state immediately on mount/restart,
+  // and immediately fetch & restore authoritative active ride state from Firestore upon reconnecting.
   useEffect(() => {
     if (!user?.uid) return;
     const recovered = loadRideRecoverySnapshot('customer', user.uid);
@@ -1171,17 +1049,33 @@ export function CustomerView({
       setActiveRide((curr) => curr ?? recovered.ride);
     }
 
+    const restoreActiveRideFromServer = async () => {
+      const res = await fetchActiveRideForReconnection('customer', user.uid);
+      if (res.ride && isRideStatusActive(res.ride.status) && !isRidePermanentlyCancelled(res.ride.id)) {
+        prevActiveRideIdRef.current = res.ride.id;
+        recordActiveRideSession(res.ride.id, 'customer');
+        setActiveRide(res.ride);
+      }
+    };
+
     const handleOnline = () => {
-      void flushOfflineRideTransitions();
+      void restoreActiveRideFromServer();
+    };
+    const handleVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void restoreActiveRideFromServer();
+      }
     };
     window.addEventListener('online', handleOnline);
-    void flushOfflineRideTransitions();
+    document.addEventListener('visibilitychange', handleVisible);
+    void restoreActiveRideFromServer();
     return () => {
       window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisible);
     };
   }, [user?.uid]);
 
-  // Live Customer Active Ride Subscription (strictly ignores permanently cancelled tombstones so cancelled rides never loop back)
+  // Live Customer Active Ride Subscription (strictly ignores permanently cancelled tombstones & never resets on offline cache miss)
   useEffect(() => {
     if (!user?.uid) {
       setActiveRide(null);
@@ -1206,6 +1100,15 @@ export function CustomerView({
     const unsub = onSnapshot(
       q,
       (snap) => {
+        if (
+          snap.empty &&
+          snap.metadata.fromCache &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === false
+        ) {
+          return;
+        }
+
         const allRides = snap.docs
           .map((d) => ({
             id: d.id,
@@ -1519,7 +1422,8 @@ export function CustomerView({
       });
   }, [user?.uid, activeRide, nowMs, freeStationaryDrivers]);
 
-  // Auto-dispatch to the nearest available driver immediately when a ride is in 'searching'/'pending'
+  // Auto-dispatch to the closest available online driver (with automatic radius & system-wide escalation)
+  // immediately whenever a ride is in 'searching'/'pending'
   useEffect(() => {
     if (
       !user?.uid ||
@@ -1532,34 +1436,14 @@ export function CustomerView({
     }
     if (freeStationaryDrivers.length === 0) return;
 
-    const alreadyOffered = new Set(
-      Array.isArray(activeRide.offeredDriverIds) ? activeRide.offeredDriverIds : []
-    );
-    const reqType = activeRide.requestedVehicleType || 'car';
-    const pickupCoord = { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
-
-    const matchingCandidates = freeStationaryDrivers
-      .filter((d) => {
-        if (d.uid === user.uid || alreadyOffered.has(d.uid)) return false;
-        if (reqType !== 'any' && (d.vehicleType || 'car') !== reqType) return false;
-        return true;
-      })
-      .sort((a, b) => haversineKm(pickupCoord, a) - haversineKm(pickupCoord, b));
-
-    const nearestDriver = matchingCandidates[0];
-    if (!nearestDriver) return;
-
-    const dispatchKey = `${activeRide.id}:${nearestDriver.uid}`;
+    const dispatchKey = `${activeRide.id}:${freeStationaryDrivers.map((d) => d.uid).sort().join(',')}`;
     if (searchingDispatchInFlightRef.current === dispatchKey) return;
     searchingDispatchInFlightRef.current = dispatchKey;
 
-    updateDoc(doc(db, 'rides', activeRide.id), {
-      status: 'offered',
-      currentOfferDriverId: nearestDriver.uid,
-      offerExpiresAt: Date.now() + DRIVER_ACCEPTANCE_TIMEOUT_MS,
-      offeredDriverIds: [...Array.from(alreadyOffered), nearestDriver.uid].slice(-20),
-      notificationSent: false,
-      updatedAt: serverTimestamp(),
+    void dispatchSearchingRideAtomically({
+      rideId: activeRide.id,
+      customerId: user.uid,
+      freeDrivers: freeStationaryDrivers,
     })
       .catch(() => {})
       .finally(() => {
@@ -1589,19 +1473,31 @@ export function CustomerView({
       await terminateCustomerStaleBookings(user.uid);
       clearActiveRideBrowserStorage();
 
-      // 2. Select nearest available approved driver for the requested vehicle category
+      // 2. Dynamically refresh live GPS coordinates and match closest available driver
+      //    Immediate 5 km radius first -> automatically escalates to any distance & any online category if needed
+      const refreshedPool = await refreshLiveDriverCoordinates();
+      const latestAvailableDrivers =
+        refreshedPool.availableDrivers.length > 0
+          ? refreshedPool.availableDrivers
+          : freeStationaryDrivers;
+
       const reqVehicle: VehicleType = estimatedMetrics.vehicleType;
-      const eligible = freeStationaryDrivers
-        .filter((d) => d.uid !== user.uid && (d.vehicleType || 'car') === reqVehicle)
-        .sort((a, b) => haversineKm(pickup, a) - haversineKm(pickup, b));
+      const escalatedSelection = selectBestDriverWithEscalation(pickup, latestAvailableDrivers, {
+        requestedVehicleType: reqVehicle,
+        selfUid: user.uid,
+        allowSelfFallback: false,
+        escalateToAnyOnlineDriver: true,
+        maxDrivers: 15,
+      });
 
       const allocated = proximityAllocation?.nearestDriver?.driver;
       const firstDriver =
         allocated &&
         allocated.uid !== user.uid &&
-        eligible.some((d) => d.uid === allocated.uid)
+        escalatedSelection.rankedMatches.some((m) => m.driver.uid === allocated.uid)
           ? allocated
-          : eligible[0] ?? null;
+          : escalatedSelection.match?.driver ?? null;
+      const wasEscalated = escalatedSelection.escalated;
 
       // 3. Create brand-new Firestore ride document strictly compliant with firestore.rules isValidRide()
       const newRideRef = doc(collection(db, 'rides'));
@@ -1667,8 +1563,10 @@ export function CustomerView({
       recordActiveRideSession(newRideRef.id, 'customer');
       setBoundaryNotice(
         firstDriver
-          ? `Ride request sent to ${firstDriver.displayName} (${firstDriver.carPlate})!`
-          : 'Booking created — searching for the nearest online driver...'
+          ? wasEscalated
+            ? `Escalated & matched to closest online driver: ${firstDriver.displayName} (${firstDriver.carPlate})!`
+            : `Ride request sent to ${firstDriver.displayName} (${firstDriver.carPlate})!`
+          : 'Booking created — continuously scanning for the next online driver...'
       );
     } catch (err) {
       setBookingError(
