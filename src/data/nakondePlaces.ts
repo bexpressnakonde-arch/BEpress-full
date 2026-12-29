@@ -1267,7 +1267,18 @@ export const NAKONDE_PLACES: NakondePlace[] = [
   },
 ];
 
-export function isInsideNakondeBounds(lat: number, lng: number): boolean {
+export function isInsideNakondeBounds(
+  lat?: number | null,
+  lng?: number | null
+): boolean {
+  if (
+    typeof lat !== 'number' ||
+    typeof lng !== 'number' ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng)
+  ) {
+    return false;
+  }
   return (
     lat >= NAKONDE_BOUNDS.south &&
     lat <= NAKONDE_BOUNDS.north &&
@@ -1276,14 +1287,24 @@ export function isInsideNakondeBounds(lat: number, lng: number): boolean {
   );
 }
 
-export function clampToNakonde(lat: number, lng: number, pad = 0.002): LatLngLiteral {
-  const minLat = NAKONDE_BOUNDS.south + pad;
-  const maxLat = NAKONDE_BOUNDS.north - pad;
-  const minLng = NAKONDE_BOUNDS.west + pad;
-  const maxLng = NAKONDE_BOUNDS.east - pad;
+export function clampToNakonde(
+  lat?: number | null,
+  lng?: number | null,
+  pad = 0.002
+): LatLngLiteral {
+  const safeLat =
+    typeof lat === 'number' && Number.isFinite(lat) ? lat : NAKONDE_CENTER.lat;
+  const safeLng =
+    typeof lng === 'number' && Number.isFinite(lng) ? lng : NAKONDE_CENTER.lng;
+  const safePad =
+    typeof pad === 'number' && Number.isFinite(pad) && pad >= 0 ? pad : 0.002;
+  const minLat = NAKONDE_BOUNDS.south + safePad;
+  const maxLat = NAKONDE_BOUNDS.north - safePad;
+  const minLng = NAKONDE_BOUNDS.west + safePad;
+  const maxLng = NAKONDE_BOUNDS.east - safePad;
   return {
-    lat: Math.min(maxLat, Math.max(minLat, lat)),
-    lng: Math.min(maxLng, Math.max(minLng, lng)),
+    lat: Math.min(maxLat, Math.max(minLat, safeLat)),
+    lng: Math.min(maxLng, Math.max(minLng, safeLng)),
   };
 }
 
@@ -1291,6 +1312,9 @@ export function haversineKm(
   a?: Partial<LatLngLiteral> | null,
   b?: Partial<LatLngLiteral> | null
 ): number {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') {
+    return 0;
+  }
   const latA = a?.lat;
   const lngA = a?.lng;
   const latB = b?.lat;
@@ -1303,7 +1327,15 @@ export function haversineKm(
     !Number.isFinite(latA) ||
     !Number.isFinite(lngA) ||
     !Number.isFinite(latB) ||
-    !Number.isFinite(lngB)
+    !Number.isFinite(lngB) ||
+    latA < -90 ||
+    latA > 90 ||
+    latB < -90 ||
+    latB > 90 ||
+    lngA < -180 ||
+    lngA > 180 ||
+    lngB < -180 ||
+    lngB > 180
   ) {
     return 0;
   }
@@ -1321,27 +1353,54 @@ export function haversineKm(
       sinLng;
   const h = Math.min(1, Math.max(0, rawH));
   const km = 2 * R * Math.asin(Math.sqrt(h));
-  return Number.isFinite(km) ? km : 0;
+  return Number.isFinite(km) && km >= 0 ? km : 0;
 }
 
 export function findNearestNakondePlace(
   pos?: Partial<LatLngLiteral> | null
 ): { place: NakondePlace; distanceKm: number } {
-  let best = NAKONDE_PLACES[0];
+  const fallbackPlace: NakondePlace = NAKONDE_PLACES?.[0] ?? {
+    id: 'nakonde-town-center',
+    name: 'Nakonde Town Center',
+    category: 'Border & Gov',
+    lat: NAKONDE_CENTER.lat,
+    lng: NAKONDE_CENTER.lng,
+    zone: 'town',
+    description: 'Central Nakonde town',
+  };
+
+  const posLat = pos?.lat;
+  const posLng = pos?.lng;
   if (
-    typeof pos?.lat !== 'number' ||
-    typeof pos?.lng !== 'number' ||
-    !Number.isFinite(pos.lat) ||
-    !Number.isFinite(pos.lng)
+    !pos ||
+    typeof posLat !== 'number' ||
+    typeof posLng !== 'number' ||
+    !Number.isFinite(posLat) ||
+    !Number.isFinite(posLng) ||
+    posLat < -90 ||
+    posLat > 90 ||
+    posLng < -180 ||
+    posLng > 180
   ) {
-    return { place: best, distanceKm: 0 };
+    return { place: fallbackPlace, distanceKm: 0 };
   }
 
+  let best = fallbackPlace;
   let bestDist = Infinity;
   for (const place of NAKONDE_PLACES) {
-    if (!place || !Number.isFinite(place.lat) || !Number.isFinite(place.lng)) continue;
-    const d = haversineKm(pos, { lat: place.lat, lng: place.lng });
-    if (d < bestDist) {
+    const pLat = place?.lat;
+    const pLng = place?.lng;
+    if (
+      !place ||
+      typeof pLat !== 'number' ||
+      typeof pLng !== 'number' ||
+      !Number.isFinite(pLat) ||
+      !Number.isFinite(pLng)
+    ) {
+      continue;
+    }
+    const d = haversineKm({ lat: posLat, lng: posLng }, { lat: pLat, lng: pLng });
+    if (Number.isFinite(d) && d < bestDist) {
       bestDist = d;
       best = place;
     }
@@ -1619,26 +1678,33 @@ export function computeWeeklyDriverRankings(
         ratingSum: 0,
         ratingCount: 0,
       };
+      const safeDriverRatingCount =
+        typeof d?.ratingCount === 'number' && Number.isFinite(d.ratingCount) ? d.ratingCount : 0;
+      const safeDriverRatingAvg =
+        typeof d?.ratingAvg === 'number' && Number.isFinite(d.ratingAvg) ? d.ratingAvg : 5.0;
       const weeklyAvgRating =
         stats.ratingCount > 0
-          ? Number((stats.ratingSum / stats.ratingCount).toFixed(2))
-          : d.ratingCount > 0
-            ? Number(d.ratingAvg.toFixed(2))
+          ? Number(((stats.ratingSum / stats.ratingCount)?.toFixed(2)) ?? 5.0)
+          : safeDriverRatingCount > 0
+            ? Number((safeDriverRatingAvg?.toFixed(2)) ?? 5.0)
             : 5.0;
+      const rawPriority =
+        weeklyAvgRating * 20 + stats.weeklyRides * 3 + Math.min(10, safeDriverRatingCount);
       const priorityScore = Number(
-        (weeklyAvgRating * 20 + stats.weeklyRides * 3 + Math.min(10, d.ratingCount)).toFixed(1)
+        (Number.isFinite(rawPriority) ? rawPriority : 0)?.toFixed(1) ?? 0
       );
       return {
-        driverId: d.uid,
-        name: d.displayName,
-        photo: d.driverPhoto || DEFAULT_DRIVER_PHOTO,
-        vehicleType: d.vehicleType || 'car',
-        carModel: d.carModel,
-        carPlate: d.carPlate,
+        driverId: d?.uid ?? '',
+        name: d?.displayName ?? 'Driver',
+        photo: d?.driverPhoto || DEFAULT_DRIVER_PHOTO,
+        vehicleType: d?.vehicleType || 'car',
+        carModel: d?.carModel ?? '',
+        carPlate: d?.carPlate ?? '',
         weeklyRides: stats.weeklyRides,
         weeklyRatedCount: stats.ratingCount,
         weeklyAvgRating,
-        overallRatingAvg: d.ratingCount > 0 ? Number(d.ratingAvg.toFixed(2)) : 5.0,
+        overallRatingAvg:
+          safeDriverRatingCount > 0 ? Number((safeDriverRatingAvg?.toFixed(2)) ?? 5.0) : 5.0,
         priorityScore,
       };
     });

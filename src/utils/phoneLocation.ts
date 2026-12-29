@@ -42,6 +42,7 @@ const reverseGeocodeCache = new Map<string, { shortName: string; fullAddress: st
 export function normalizeGeoCoord(
   coords?: Partial<LatLngLiteral> | null
 ): LatLngLiteral | null {
+  if (!coords || typeof coords !== 'object') return null;
   const lat = coords?.lat;
   const lng = coords?.lng;
   if (
@@ -83,16 +84,16 @@ export function distanceBetweenMeters(
 
   const R = 6371000;
   const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const dLat = toRad(safeB.lat - safeA.lat);
-  const dLng = toRad(safeB.lng - safeA.lng);
+  const dLat = toRad((safeB?.lat ?? 0) - (safeA?.lat ?? 0));
+  const dLng = toRad((safeB?.lng ?? 0) - (safeA?.lng ?? 0));
   const sinLat = Math.sin(dLat / 2);
   const sinLng = Math.sin(dLng / 2);
   const rawH =
     sinLat * sinLat +
-    Math.cos(toRad(safeA.lat)) * Math.cos(toRad(safeB.lat)) * sinLng * sinLng;
+    Math.cos(toRad(safeA?.lat ?? 0)) * Math.cos(toRad(safeB?.lat ?? 0)) * sinLng * sinLng;
   const h = Math.min(1, Math.max(0, rawH));
   const dist = 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
-  return Number.isFinite(dist) ? dist : 0;
+  return Number.isFinite(dist) && dist >= 0 ? dist : 0;
 }
 
 /**
@@ -110,9 +111,9 @@ export function computeBearingDegrees(
 
   const toRad = (deg: number) => (deg * Math.PI) / 180;
   const toDeg = (rad: number) => (rad * 180) / Math.PI;
-  const dLng = toRad(safeB.lng - safeA.lng);
-  const lat1 = toRad(safeA.lat);
-  const lat2 = toRad(safeB.lat);
+  const dLng = toRad((safeB?.lng ?? 0) - (safeA?.lng ?? 0));
+  const lat1 = toRad(safeA?.lat ?? 0);
+  const lat2 = toRad(safeB?.lat ?? 0);
   const y = Math.sin(dLng) * Math.cos(lat2);
   const x =
     Math.cos(lat1) * Math.sin(lat2) -
@@ -397,10 +398,22 @@ export async function checkPhoneLocationPermission(): Promise<PhoneLocationPermi
  * while reacting immediately when the person walks or drives from one point to another.
  */
 export function analyzeLocationFixQuality(
-  nextFix: PhoneLocationFix,
-  prevFix: PhoneLocationFix | null
+  nextFix?: PhoneLocationFix | null,
+  prevFix?: PhoneLocationFix | null
 ): LocationFixAnalysis {
-  const acc = nextFix.accuracyMeters;
+  if (!nextFix || !isValidGeoCoord(nextFix)) {
+    return {
+      signalTier: 'approximate',
+      movedMeters: 0,
+      shouldAcceptUpdate: false,
+      isSignificantMove: false,
+    };
+  }
+
+  const acc =
+    typeof nextFix?.accuracyMeters === 'number' && Number.isFinite(nextFix.accuracyMeters)
+      ? nextFix.accuracyMeters
+      : null;
   const signalTier: LocationFixAnalysis['signalTier'] =
     acc !== null && acc <= 25
       ? 'pinpoint'
@@ -408,7 +421,7 @@ export function analyzeLocationFixQuality(
         ? 'good'
         : 'approximate';
 
-  if (!prevFix) {
+  if (!prevFix || !isValidGeoCoord(prevFix)) {
     return {
       signalTier,
       movedMeters: 0,
@@ -418,19 +431,32 @@ export function analyzeLocationFixQuality(
   }
 
   const movedMeters = Math.round(distanceBetweenMeters(prevFix, nextFix));
-  const elapsedMs = Math.max(0, nextFix.timestamp - prevFix.timestamp);
+  const nextTs =
+    typeof nextFix?.timestamp === 'number' && Number.isFinite(nextFix.timestamp)
+      ? nextFix.timestamp
+      : Date.now();
+  const prevTs =
+    typeof prevFix?.timestamp === 'number' && Number.isFinite(prevFix.timestamp)
+      ? prevFix.timestamp
+      : nextTs;
+  const elapsedMs = Math.max(0, nextTs - prevTs);
+
+  const prevAcc =
+    typeof prevFix?.accuracyMeters === 'number' && Number.isFinite(prevFix.accuracyMeters)
+      ? prevFix.accuracyMeters
+      : null;
 
   // Reject sudden coarse cell-tower regression right after a crisp satellite pinpoint
   // UNLESS the user genuinely relocated far away (>= 150m) after leaving/returning to the app
   if (
-    prevFix.source === 'gps' &&
-    nextFix.source === 'gps' &&
+    prevFix?.source === 'gps' &&
+    nextFix?.source === 'gps' &&
     elapsedMs < 10000 &&
     movedMeters < 150 &&
-    prevFix.accuracyMeters !== null &&
-    nextFix.accuracyMeters !== null &&
-    prevFix.accuracyMeters <= 25 &&
-    nextFix.accuracyMeters > Math.max(120, prevFix.accuracyMeters * 4.5)
+    prevAcc !== null &&
+    acc !== null &&
+    prevAcc <= 25 &&
+    acc > Math.max(120, prevAcc * 4.5)
   ) {
     return {
       signalTier,
@@ -442,10 +468,10 @@ export function analyzeLocationFixQuality(
 
   // If accuracy improved substantially at roughly the same spot, accept & refine pinpoint
   const accuracyImproved =
-    prevFix.accuracyMeters !== null &&
-    nextFix.accuracyMeters !== null &&
-    nextFix.accuracyMeters <= prevFix.accuracyMeters * 0.72 &&
-    prevFix.accuracyMeters - nextFix.accuracyMeters >= 5;
+    prevAcc !== null &&
+    acc !== null &&
+    acc <= prevAcc * 0.72 &&
+    prevAcc - acc >= 5;
 
   // Detect even subtle walking/driving steps or slight turns (>= 2.5m) or accuracy improvements immediately
   const isSignificantMove = movedMeters >= 3 || accuracyImproved;
@@ -462,19 +488,35 @@ export function analyzeLocationFixQuality(
  * Build a clickable B-Express page return command URL carrying the shared coordinates
  * (`?wa_loc=lat,lng`) so tapping it from WhatsApp brings the location straight onto the page.
  */
-export function buildBExpressLocationReturnUrl(lat: number, lng: number): string {
+export function buildBExpressLocationReturnUrl(
+  lat?: number | null,
+  lng?: number | null
+): string {
+  const safe = normalizeGeoCoord(
+    typeof lat === 'number' && typeof lng === 'number' ? { lat, lng } : null
+  );
+  const latStr = safe?.lat?.toFixed(6) ?? '-9.342000';
+  const lngStr = safe?.lng?.toFixed(6) ?? '32.765000';
   if (typeof window === 'undefined' || !window.location?.origin) {
-    return `https://maps.google.com/?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
+    return `https://maps.google.com/?q=${latStr},${lngStr}`;
   }
   const base = `${window.location.origin}${window.location.pathname}`;
-  return `${base}?wa_loc=${lat.toFixed(6)},${lng.toFixed(6)}`;
+  return `${base}?wa_loc=${latStr},${lngStr}`;
 }
 
 /**
  * Build the exact Google Maps pin URL format that WhatsApp uses when sharing Current Location.
  */
-export function buildWhatsAppMapsUrl(lat: number, lng: number): string {
-  return `https://maps.google.com/?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
+export function buildWhatsAppMapsUrl(
+  lat?: number | null,
+  lng?: number | null
+): string {
+  const safe = normalizeGeoCoord(
+    typeof lat === 'number' && typeof lng === 'number' ? { lat, lng } : null
+  );
+  const latStr = safe?.lat?.toFixed(6) ?? '-9.342000';
+  const lngStr = safe?.lng?.toFixed(6) ?? '32.765000';
+  return `https://maps.google.com/?q=${latStr},${lngStr}`;
 }
 
 /**
@@ -485,17 +527,18 @@ export function buildWhatsAppLocationMessageText(
   fix?: Pick<PhoneLocationFix, 'lat' | 'lng' | 'label' | 'accuracyMeters'> | null,
   contextNote?: string
 ): string {
-  if (fix && isValidGeoCoord(fix)) {
-    const mapsUrl = buildWhatsAppMapsUrl(fix.lat, fix.lng);
-    const returnUrl = buildBExpressLocationReturnUrl(fix.lat, fix.lng);
+  const safeCoord = normalizeGeoCoord(fix);
+  if (fix && safeCoord) {
+    const mapsUrl = buildWhatsAppMapsUrl(safeCoord.lat, safeCoord.lng);
+    const returnUrl = buildBExpressLocationReturnUrl(safeCoord.lat, safeCoord.lng);
     const accuracyText =
-      typeof fix.accuracyMeters === 'number' && Number.isFinite(fix.accuracyMeters)
+      typeof fix?.accuracyMeters === 'number' && Number.isFinite(fix.accuracyMeters)
         ? ` (Accurate to ${Math.max(1, Math.round(fix.accuracyMeters))}m)`
         : '';
     const lines = [
       contextNote || '📍 My Current Account Location (B-Express)',
-      `${fix.label}${accuracyText}`,
-      `Coordinates: ${fix.lat.toFixed(6)}, ${fix.lng.toFixed(6)}`,
+      `${fix?.label || 'Current Location'}${accuracyText}`,
+      `Coordinates: ${safeCoord.lat?.toFixed(6) ?? '0.000000'}, ${safeCoord.lng?.toFixed(6) ?? '0.000000'}`,
       `Open on B-Express Map: ${returnUrl}`,
       `Pin: ${mapsUrl}`,
     ];
@@ -704,7 +747,10 @@ export function createPhoneLocationFix(
     resolvedPlaceName?: string | null;
   }
 ): PhoneLocationFix {
-  const nearest = findNearestNakondePlace({ lat, lng });
+  const safeCoord = normalizeGeoCoord({ lat, lng }) ?? { lat: -9.342, lng: 32.765 };
+  const safeLat = safeCoord.lat;
+  const safeLng = safeCoord.lng;
+  const nearest = findNearestNakondePlace(safeCoord);
   const roundedAcc =
     typeof options?.accuracyMeters === 'number' &&
     Number.isFinite(options.accuracyMeters) &&
@@ -729,31 +775,40 @@ export function createPhoneLocationFix(
         ? 'Phone Coordinates'
         : 'Current Location';
   const resolved = options?.resolvedPlaceName?.trim() || '';
+  const nearestName = nearest?.place?.name || 'Nakonde Town Center';
+  const nearestDistKm =
+    typeof nearest?.distanceKm === 'number' && Number.isFinite(nearest.distanceKm)
+      ? nearest.distanceKm
+      : 0;
+  const coordText = `${safeLat?.toFixed(4) ?? '0.0000'}°, ${safeLng?.toFixed(4) ?? '0.0000'}°`;
 
   const nearestPlaceName = resolved
     ? resolved
-    : nearest.distanceKm <= 0.45
-      ? nearest.place.name
-      : `${lat.toFixed(4)}°, ${lng.toFixed(4)}°`;
+    : nearestDistKm <= 0.45
+      ? nearestName
+      : coordText;
 
   const label = resolved
     ? `${prefix} · ${resolved}`
-    : nearest.distanceKm <= 0.45
-      ? `${prefix} · Near ${nearest.place.name}`
-      : `${prefix} (${lat.toFixed(4)}°, ${lng.toFixed(4)}°)`;
+    : nearestDistKm <= 0.45
+      ? `${prefix} · Near ${nearestName}`
+      : `${prefix} (${coordText})`;
 
   return {
-    lat,
-    lng,
+    lat: safeLat,
+    lng: safeLng,
     accuracyMeters: roundedAcc,
     heading: safeHeading,
     speedMps: safeSpeed,
-    timestamp: options?.timestamp ?? Date.now(),
+    timestamp:
+      typeof options?.timestamp === 'number' && Number.isFinite(options.timestamp)
+        ? options.timestamp
+        : Date.now(),
     label,
     nearestPlaceName,
-    nearestDistanceKm: nearest.distanceKm,
-    zone: nearest.place.zone,
-    mapsUrl: buildWhatsAppMapsUrl(lat, lng),
+    nearestDistanceKm: nearestDistKm,
+    zone: nearest?.place?.zone ?? 'town',
+    mapsUrl: buildWhatsAppMapsUrl(safeLat, safeLng),
     source: options?.source ?? 'gps',
   };
 }
@@ -996,17 +1051,21 @@ export function startWhatsAppStylePhoneGps(callbacks: {
 
   const emitPosition = (pos: GeolocationPosition, isHighAccuracy: boolean) => {
     if (stopped) return;
+    const safeCoord = normalizeGeoCoord({
+      lat: pos?.coords?.latitude,
+      lng: pos?.coords?.longitude,
+    });
+    if (!safeCoord) return;
     if (isHighAccuracy) gotHighAccuracyFix = true;
-    const lat = pos.coords.latitude;
-    const lng = pos.coords.longitude;
-    const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+    const { lat, lng } = safeCoord;
+    const cacheKey = `${lat?.toFixed(4) ?? '0.0000'},${lng?.toFixed(4) ?? '0.0000'}`;
     const cachedGeo = reverseGeocodeCache.get(cacheKey);
 
     const fix = createPhoneLocationFix(lat, lng, {
-      accuracyMeters: pos.coords.accuracy,
-      heading: pos.coords.heading,
-      speedMps: pos.coords.speed,
-      timestamp: pos.timestamp || Date.now(),
+      accuracyMeters: pos?.coords?.accuracy ?? null,
+      heading: pos?.coords?.heading ?? null,
+      speedMps: pos?.coords?.speed ?? null,
+      timestamp: pos?.timestamp || Date.now(),
       source: 'gps',
       resolvedPlaceName: cachedGeo?.shortName ?? null,
     });

@@ -15,8 +15,15 @@ import {
 } from 'firebase/firestore';
 import {
   CheckCircle2,
+  Clock,
   Crosshair,
+  Flag,
+  Loader2,
+  Navigation,
+  Phone,
+  Star,
   Volume2,
+  XCircle,
 } from 'lucide-react';
 import { RealIcon } from './RealIcon';
 import {
@@ -27,6 +34,7 @@ import {
   applyPromoDiscount,
   calculateNakondeFare,
   findNearestNakondePlace,
+  formatVehicleTypeLabel,
   getDriverRideTierInfo,
   getRideCategoryMeta,
   haversineKm,
@@ -62,6 +70,7 @@ import {
   createPhoneLocationFix,
   enrichFixWithRealPlaceName,
   isValidGeoCoord,
+  normalizeGeoCoord,
   parseIncomingPageLocationCommand,
   reverseGeocodeCoords,
   startWhatsAppStylePhoneGps,
@@ -85,9 +94,25 @@ import {
   startDeviceOrientationTracker,
 } from '../utils/deviceOrientationTracker';
 import {
+  speakApproachingDriver,
   speakNavigationEnd,
+  speakPickupStarted,
+  stopVoiceNavigation,
   unlockVoiceNavigationAudio,
 } from '../utils/voiceNavigation';
+import {
+  clearActiveRideBrowserStorage,
+  computeSafeDriveMetrics,
+  hasCustomerAnnouncedAcceptance,
+  isRidePermanentlyCancelled,
+  isRideStatusActive,
+  markCustomerAnnouncedAcceptance,
+  markRidePermanentlyCancelled,
+  recordActiveRideSession,
+  safeFormatNumber,
+  terminateCustomerStaleBookings,
+  terminateRidePermanently,
+} from '../utils/rideSessionManager';
 import { useResolvedMapCartography } from '../hooks/useMapCartography';
 
 interface CustomerViewProps {
@@ -175,11 +200,28 @@ export function CustomerView({
   const [onlineDrivers, setOnlineDrivers] = useState<DriverPublic[]>([]);
   const customerMapSectionRef = useRef<HTMLDivElement | null>(null);
 
-  // Refresh clock every 30s for Peak Hours pricing preview
+  // Fresh Active Ride Booking, Permanent Cancellation & Rating State
+  const [activeRide, setActiveRide] = useState<RideRecord | null>(null);
+  const [bookingBusy, setBookingBusy] = useState(false);
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [bookingError, setBookingError] = useState<string | null>(null);
+  const [activeRideNavSignal, setActiveRideNavSignal] = useState(0);
+  const [completedRideToRate, setCompletedRideToRate] = useState<RideRecord | null>(null);
+  const [ratingValue, setRatingValue] = useState(5);
+  const [ratingComment, setRatingComment] = useState('');
+  const [ratingSubmitting, setRatingSubmitting] = useState(false);
+  const prevActiveRideIdRef = useRef<string | null>(null);
+  const lastRidePickupSyncMsRef = useRef<number>(0);
+  const announcedTripStartIdsRef = useRef<Set<string>>(new Set());
+  const announcedCompletedIdsRef = useRef<Set<string>>(new Set());
+  const failoverInFlightRef = useRef<string | null>(null);
+
+  // Refresh clock (1s while an offer countdown is active, 30s otherwise for Peak Hours preview)
+  const offerTickFast = activeRide?.status === 'offered';
   useEffect(() => {
-    const t = window.setInterval(() => setNowMs(Date.now()), 30000);
+    const t = window.setInterval(() => setNowMs(Date.now()), offerTickFast ? 1000 : 30000);
     return () => window.clearInterval(t);
-  }, []);
+  }, [offerTickFast]);
 
   // Sync preferred category if user navigated from Home/Intro directly into a category
   useEffect(() => {
@@ -1088,17 +1130,474 @@ export function CustomerView({
     [mapClickTarget, cartography.places]
   );
 
-  // Passenger ride request, dispatch, cancellation, and rating commands removed to start afresh.
-  // Route preview & turn-by-turn voiceover navigation remain active.
-  const mapRouteOrigin = useMemo(
-    () => (pickup ? { lat: pickup.lat, lng: pickup.lng } : null),
-    [pickup]
-  );
+  // Live Customer Active Ride Subscription (strictly ignores permanently cancelled tombstones so cancelled rides never loop back)
+  useEffect(() => {
+    if (!user?.uid) {
+      setActiveRide(null);
+      prevActiveRideIdRef.current = null;
+      return;
+    }
 
-  const mapRouteDestination = useMemo(
-    () => (dropoff ? { lat: dropoff.lat, lng: dropoff.lng } : null),
-    [dropoff]
-  );
+    const getDocMillis = (ts: unknown): number => {
+      if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+      if (ts && typeof (ts as { toMillis?: () => number }).toMillis === 'function') {
+        return (ts as { toMillis: () => number }).toMillis();
+      }
+      return 0;
+    };
+
+    const q = query(
+      collection(db, 'rides'),
+      where('customerId', '==', user.uid),
+      limit(25)
+    );
+
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const allRides = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<RideRecord, 'id'>),
+          }))
+          .sort(
+            (a, b) =>
+              Math.max(getDocMillis(b.updatedAt), getDocMillis(b.createdAt)) -
+              Math.max(getDocMillis(a.updatedAt), getDocMillis(a.createdAt))
+          );
+
+        const live = allRides.find(
+          (r) => isRideStatusActive(r.status) && !isRidePermanentlyCancelled(r.id)
+        );
+
+        if (live) {
+          prevActiveRideIdRef.current = live.id;
+          recordActiveRideSession(live.id, 'customer');
+          setActiveRide(live);
+          return;
+        }
+
+        // No active ride remains: check if our previously tracked ride completed or was cancelled
+        const prevId = prevActiveRideIdRef.current;
+        if (prevId) {
+          const prevDoc = allRides.find((r) => r.id === prevId);
+          prevActiveRideIdRef.current = null;
+          clearActiveRideBrowserStorage();
+
+          if (prevDoc?.status === 'completed') {
+            if (!announcedCompletedIdsRef.current.has(prevDoc.id)) {
+              announcedCompletedIdsRef.current.add(prevDoc.id);
+              setArrivalCongratulation(prevDoc.dropoffName || 'your destination');
+              speakNavigationEnd(prevDoc.dropoffName || 'your destination', true, true);
+            }
+            if ((prevDoc.rating ?? 0) === 0 && prevDoc.driverId) {
+              setCompletedRideToRate(prevDoc);
+              setRatingValue(5);
+              setRatingComment('');
+            }
+          } else if (prevDoc?.status === 'cancelled') {
+            markRidePermanentlyCancelled(prevDoc.id);
+            stopVoiceNavigation();
+            setVoiceNavActive(false);
+            setBoundaryNotice('Ride permanently cancelled. You can book a fresh ride anytime.');
+          }
+        }
+
+        setActiveRide(null);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'rides')
+    );
+
+    return unsub;
+  }, [user?.uid]);
+
+  // Live assigned driver coordinates merged from SSE/DB fleet stream
+  const assignedDriverLive = useMemo(() => {
+    if (!activeRide?.driverId) return null;
+    const fleetMatch = liveOnlineDrivers.find((d) => d.uid === activeRide.driverId);
+    const streamMatch = liveBackendLocations[activeRide.driverId];
+    const resolvedCoord =
+      normalizeGeoCoord(streamMatch ? { lat: streamMatch.lat, lng: streamMatch.lng } : null) ??
+      normalizeGeoCoord(fleetMatch ? { lat: fleetMatch.lat, lng: fleetMatch.lng } : null) ??
+      normalizeGeoCoord({ lat: activeRide.pickupLat, lng: activeRide.pickupLng });
+    if (!resolvedCoord) return null;
+    return {
+      uid: activeRide.driverId,
+      name: activeRide.driverName || fleetMatch?.displayName || 'Driver',
+      carModel: activeRide.driverCar || fleetMatch?.carModel || 'Vehicle',
+      carPlate: activeRide.driverPlate || fleetMatch?.carPlate || '',
+      vehicleType: activeRide.driverVehicleType || fleetMatch?.vehicleType || 'car',
+      rideCategory: activeRide.rideCategory || fleetMatch?.rideCategory,
+      isOnline: true,
+      lat: resolvedCoord.lat,
+      lng: resolvedCoord.lng,
+      heading: streamMatch?.heading ?? fleetMatch?.heading ?? 0,
+      rotationDeg: streamMatch?.rotationDeg ?? fleetMatch?.rotationDeg ?? streamMatch?.heading ?? 0,
+      isMoving: Boolean(streamMatch?.isMoving ?? fleetMatch?.isMoving),
+      speedKmh: streamMatch?.speedKmh ?? fleetMatch?.speedKmh ?? 0,
+    };
+  }, [activeRide, liveOnlineDrivers, liveBackendLocations]);
+
+  // Real-time pickup ETA & distance for approaching driver
+  const approachingMetrics = useMemo(() => {
+    if (!activeRide || (activeRide.status !== 'accepted' && activeRide.status !== 'arriving')) {
+      return null;
+    }
+    const pickupCoord = normalizeGeoCoord({
+      lat: activeRide.pickupLat,
+      lng: activeRide.pickupLng,
+    });
+    const computed = computeSafeDriveMetrics(
+      assignedDriverLive,
+      pickupCoord,
+      routeMetrics,
+      activeRide.driverVehicleType || 'car'
+    );
+    const syncedEta =
+      typeof activeRide.pickupEtaMins === 'number' &&
+      Number.isFinite(activeRide.pickupEtaMins) &&
+      activeRide.pickupEtaMins > 0
+        ? Math.max(1, Math.round(activeRide.pickupEtaMins))
+        : computed.etaMins;
+    const syncedDist =
+      typeof activeRide.pickupDistanceKm === 'number' &&
+      Number.isFinite(activeRide.pickupDistanceKm) &&
+      activeRide.pickupDistanceKm > 0
+        ? Number(safeFormatNumber(activeRide.pickupDistanceKm, 1, '0.1'))
+        : computed.distanceKm;
+
+    return {
+      etaMins: syncedEta,
+      distKm: syncedDist,
+    };
+  }, [activeRide, assignedDriverLive, routeMetrics]);
+
+  // Automatic Customer Voiceover:
+  // 1) Immediately announces "Driver accepted your request, arriving in [X] minutes." on acceptance
+  // 2) Announces trip start when driver switches from Blue Pickup to Green Destination navigation
+  useEffect(() => {
+    if (!activeRide?.id) return;
+
+    if (
+      (activeRide.status === 'accepted' || activeRide.status === 'arriving') &&
+      activeRide.driverId &&
+      !hasCustomerAnnouncedAcceptance(activeRide.id)
+    ) {
+      markCustomerAnnouncedAcceptance(activeRide.id);
+      const etaMins = approachingMetrics?.etaMins ?? 2;
+      const vehLabel = formatVehicleTypeLabel(activeRide.driverVehicleType || 'car');
+      speakApproachingDriver(vehLabel, activeRide.driverName || 'Your driver', etaMins, true);
+      setActiveRideNavSignal((n) => n + 1);
+      window.setTimeout(() => {
+        customerMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 250);
+    }
+
+    if (
+      activeRide.status === 'in_progress' &&
+      !announcedTripStartIdsRef.current.has(activeRide.id)
+    ) {
+      announcedTripStartIdsRef.current.add(activeRide.id);
+      const vehLabel = formatVehicleTypeLabel(activeRide.driverVehicleType || 'car');
+      speakPickupStarted(vehLabel, activeRide.dropoffName || 'your destination', routeMetrics?.steps?.[0], true);
+      setActiveRideNavSignal((n) => n + 1);
+    }
+  }, [
+    activeRide?.id,
+    activeRide?.status,
+    activeRide?.driverId,
+    activeRide?.driverName,
+    activeRide?.driverVehicleType,
+    activeRide?.dropoffName,
+    approachingMetrics?.etaMins,
+    routeMetrics?.steps,
+  ]);
+
+  // Stream live customer GPS coordinates to the active ride doc while waiting for pickup
+  useEffect(() => {
+    if (!user?.uid || !activeRide?.id || !userLocation || !livePickupSynced) return;
+    if (
+      activeRide.status !== 'searching' &&
+      activeRide.status !== 'offered' &&
+      activeRide.status !== 'accepted' &&
+      activeRide.status !== 'arriving'
+    ) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastRidePickupSyncMsRef.current < 4500) return;
+    const movedMeters =
+      haversineKm(
+        { lat: activeRide.pickupLat, lng: activeRide.pickupLng },
+        userLocation
+      ) * 1000;
+    if (movedMeters < 10) return;
+
+    lastRidePickupSyncMsRef.current = now;
+    updateDoc(doc(db, 'rides', activeRide.id), {
+      pickupLat: userLocation.lat,
+      pickupLng: userLocation.lng,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }, [user?.uid, activeRide?.id, activeRide?.status, activeRide?.pickupLat, activeRide?.pickupLng, userLocation, livePickupSynced]);
+
+  // Automatic offer failover when a 60s driver offer expires without response
+  useEffect(() => {
+    if (!user?.uid || !activeRide || activeRide.status !== 'offered') return;
+    if (!activeRide.offerExpiresAt || nowMs < activeRide.offerExpiresAt) return;
+    const failoverKey = `${activeRide.id}:${activeRide.offerExpiresAt}`;
+    if (failoverInFlightRef.current === failoverKey) return;
+    failoverInFlightRef.current = failoverKey;
+
+    const alreadyOffered = new Set(
+      Array.isArray(activeRide.offeredDriverIds) ? activeRide.offeredDriverIds : []
+    );
+    if (activeRide.currentOfferDriverId) {
+      alreadyOffered.add(activeRide.currentOfferDriverId);
+    }
+
+    const reqType = activeRide.requestedVehicleType || 'car';
+    const pickupCoord = { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
+    const nextDriver = freeStationaryDrivers
+      .filter((d) => {
+        if (d.uid === user.uid || alreadyOffered.has(d.uid)) return false;
+        if (reqType !== 'any' && (d.vehicleType || 'car') !== reqType) return false;
+        return true;
+      })
+      .sort((a, b) => haversineKm(pickupCoord, a) - haversineKm(pickupCoord, b))[0];
+
+    const updatePayload = nextDriver
+      ? {
+          status: 'offered' as const,
+          currentOfferDriverId: nextDriver.uid,
+          offerExpiresAt: Date.now() + 60_000,
+          offeredDriverIds: [...Array.from(alreadyOffered), nextDriver.uid].slice(-20),
+          notificationSent: false,
+          updatedAt: serverTimestamp(),
+        }
+      : {
+          status: 'searching' as const,
+          currentOfferDriverId: '',
+          offerExpiresAt: 0,
+          offeredDriverIds: Array.from(alreadyOffered).slice(-20),
+          notificationSent: false,
+          updatedAt: serverTimestamp(),
+        };
+
+    updateDoc(doc(db, 'rides', activeRide.id), updatePayload)
+      .catch(() => {})
+      .finally(() => {
+        if (failoverInFlightRef.current === failoverKey) {
+          failoverInFlightRef.current = null;
+        }
+      });
+  }, [user?.uid, activeRide, nowMs, freeStationaryDrivers]);
+
+  // Fresh Passenger Ride Request Command (clears any stale bookings first so cancelled rides never loop back)
+  const handleRequestRide = async () => {
+    if (!user) {
+      onRequireAuth();
+      return;
+    }
+    if (!pickup || !dropoff || !estimatedMetrics || bookingBusy) return;
+
+    unlockVoiceNavigationAudio();
+    setBookingBusy(true);
+    setBookingError(null);
+    setArrivalCongratulation(null);
+
+    try {
+      // 1. Permanently terminate any lingering stale bookings & wipe cached storage before creating a new ride
+      await terminateCustomerStaleBookings(user.uid);
+      clearActiveRideBrowserStorage();
+
+      // 2. Select nearest available approved driver for the requested vehicle category
+      const reqVehicle: VehicleType = estimatedMetrics.vehicleType;
+      const eligible = freeStationaryDrivers
+        .filter((d) => d.uid !== user.uid && (d.vehicleType || 'car') === reqVehicle)
+        .sort((a, b) => haversineKm(pickup, a) - haversineKm(pickup, b));
+
+      const allocated = proximityAllocation?.nearestDriver?.driver;
+      const firstDriver =
+        allocated &&
+        allocated.uid !== user.uid &&
+        eligible.some((d) => d.uid === allocated.uid)
+          ? allocated
+          : eligible[0] ?? null;
+
+      // 3. Create brand-new Firestore ride document strictly compliant with firestore.rules isValidRide()
+      const newRideRef = doc(collection(db, 'rides'));
+      const promoActive = Boolean(
+        appConfig.promoCodesEnabled && appliedPromo && appliedPromo.status === 'active'
+      );
+      const promoCommission = promoActive
+        ? Math.min(500, Math.max(0, Number(appliedPromo?.commissionPerRideZmw ?? 0)))
+        : 0;
+
+      const payload = {
+        customerId: user.uid,
+        customerName: (user.displayName || 'Nakonde Rider').trim().slice(0, 100) || 'Nakonde Rider',
+        customerPhone: (customerPhone || user.phoneNumber || '').trim().slice(0, 32),
+        customerPhoto: (user.photoURL || '').slice(0, 500),
+        requestedVehicleType: reqVehicle,
+        rideCategory: estimatedMetrics.category,
+        driverId: '',
+        driverName: '',
+        driverPhone: '',
+        driverMomo: '',
+        driverVehicleType: reqVehicle,
+        driverCar: '',
+        driverPlate: '',
+        driverPhoto: '',
+        pickupName: pickup.name.trim().slice(0, 160) || 'Pickup Location',
+        pickupLat: pickup.lat,
+        pickupLng: pickup.lng,
+        dropoffName: dropoff.name.trim().slice(0, 160) || 'Destination',
+        dropoffLat: dropoff.lat,
+        dropoffLng: dropoff.lng,
+        distanceKm: Math.min(500, Math.max(0, Number(safeFormatNumber(estimatedMetrics.distanceKm, 2, '0.4')))),
+        durationMins: Math.min(720, Math.max(1, Math.round(estimatedMetrics.durationMins))),
+        priceZmw: Math.min(10000, Math.max(0, Math.round(estimatedMetrics.priceZmw))),
+        peakHourApplied: Boolean(estimatedMetrics.peakHourApplied),
+        peakSurchargeZmw: Math.min(2000, Math.max(0, Math.round(estimatedMetrics.peakSurchargeZmw))),
+        promoCode: promoActive && appliedPromo?.code ? appliedPromo.code.slice(0, 24) : '',
+        promoOwnerUid: promoActive && appliedPromo?.ownerUid ? appliedPromo.ownerUid.slice(0, 128) : '',
+        promoDiscountZmw: Math.min(2000, Math.max(0, Math.round(estimatedMetrics.discountZmw))),
+        promoCommissionZmw: promoCommission,
+        firstTimePromoApplied: Boolean(promoActive && isFirstTimePromoRider),
+        status: firstDriver ? ('offered' as const) : ('searching' as const),
+        pickedUpAt: 0,
+        currentOfferDriverId: firstDriver ? firstDriver.uid : '',
+        offerExpiresAt: firstDriver ? Date.now() + 60_000 : 0,
+        offeredDriverIds: firstDriver ? [firstDriver.uid] : [],
+        notificationSent: false,
+        notifiedDriverIds: [],
+        pickupEtaMins: 0,
+        pickupDistanceKm: 0,
+        pickupRouteMode: 'pending_choice' as const,
+        paymentMethod: 'pending' as const,
+        paidMarkedByDriver: false,
+        rating: 0,
+        ratingComment: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      await setDoc(newRideRef, payload);
+      recordActiveRideSession(newRideRef.id, 'customer');
+      setBoundaryNotice(
+        firstDriver
+          ? `Ride request sent to ${firstDriver.displayName} (${firstDriver.carPlate})!`
+          : 'Booking created — searching for the nearest online driver...'
+      );
+    } catch (err) {
+      setBookingError(
+        err instanceof Error
+          ? `Could not place ride request: ${err.message}`
+          : 'Could not place ride request. Please try again.'
+      );
+      handleFirestoreError(err, OperationType.CREATE, 'rides');
+    } finally {
+      setBookingBusy(false);
+    }
+  };
+
+  // Permanent Cancellation: kills session in memory, browser storage, and all pending Firestore rides
+  const handleCancelActiveRide = useCallback(async () => {
+    if (!activeRide || cancelBusy) return;
+    setCancelBusy(true);
+    setBookingError(null);
+    stopVoiceNavigation();
+    setVoiceNavActive(false);
+
+    const rideToCancel = activeRide;
+    // Immediately clear UI state & tombstone locally so zero loop-back can happen
+    markRidePermanentlyCancelled(rideToCancel.id);
+    prevActiveRideIdRef.current = null;
+    setActiveRide(null);
+
+    try {
+      await terminateRidePermanently({
+        ride: rideToCancel,
+        actor: 'customer',
+      });
+      setBoundaryNotice('Ride permanently cancelled. You can start a fresh booking anytime.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `rides/${rideToCancel.id}`);
+    } finally {
+      setCancelBusy(false);
+    }
+  }, [activeRide, cancelBusy]);
+
+  const handleCustomerConfirmArrival = useCallback(async () => {
+    if (!activeRide || cancelBusy) return;
+    setCancelBusy(true);
+    const endedCoord = userLocation ?? { lat: activeRide.dropoffLat, lng: activeRide.dropoffLng };
+    try {
+      await updateDoc(doc(db, 'rides', activeRide.id), {
+        status: 'completed',
+        completedAt: Date.now(),
+        endedLat: endedCoord.lat,
+        endedLng: endedCoord.lng,
+        endedLocationName: (activeRide.dropoffName || 'Destination').slice(0, 160),
+        updatedAt: serverTimestamp(),
+      });
+      clearActiveRideBrowserStorage();
+      setArrivalCongratulation(activeRide.dropoffName || 'your destination');
+      speakNavigationEnd(activeRide.dropoffName || 'your destination', true, true);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `rides/${activeRide.id}`);
+    } finally {
+      setCancelBusy(false);
+    }
+  }, [activeRide, cancelBusy, userLocation]);
+
+  const handleSubmitRating = async () => {
+    if (!completedRideToRate || ratingSubmitting) return;
+    setRatingSubmitting(true);
+    try {
+      await updateDoc(doc(db, 'rides', completedRideToRate.id), {
+        rating: Math.min(5, Math.max(1, Math.round(ratingValue))),
+        ratingComment: ratingComment.trim().slice(0, 300),
+        updatedAt: serverTimestamp(),
+      });
+      setCompletedRideToRate(null);
+      setRatingComment('');
+      setBoundaryNotice('Thank you for rating your B-Express driver!');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `rides/${completedRideToRate.id}`);
+    } finally {
+      setRatingSubmitting(false);
+    }
+  };
+
+  // Dynamic Blue (Pickup) -> Green (Destination) Route Synchronization for Customer Map
+  const isRideInProgress = activeRide?.status === 'in_progress';
+  const isRidePickupPhase =
+    activeRide?.status === 'accepted' || activeRide?.status === 'arriving';
+
+  const mapRouteOrigin = useMemo<LatLngLiteral | null>(() => {
+    if (isRidePickupPhase && assignedDriverLive) {
+      return { lat: assignedDriverLive.lat, lng: assignedDriverLive.lng };
+    }
+    if (isRideInProgress) {
+      if (assignedDriverLive) {
+        return { lat: assignedDriverLive.lat, lng: assignedDriverLive.lng };
+      }
+      return { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
+    }
+    return pickup ? { lat: pickup.lat, lng: pickup.lng } : null;
+  }, [isRidePickupPhase, isRideInProgress, assignedDriverLive, activeRide, pickup]);
+
+  const mapRouteDestination = useMemo<LatLngLiteral | null>(() => {
+    if (isRidePickupPhase && activeRide) {
+      return { lat: activeRide.pickupLat, lng: activeRide.pickupLng };
+    }
+    if (isRideInProgress && activeRide) {
+      return { lat: activeRide.dropoffLat, lng: activeRide.dropoffLng };
+    }
+    return dropoff ? { lat: dropoff.lat, lng: dropoff.lng } : null;
+  }, [isRidePickupPhase, isRideInProgress, activeRide, dropoff]);
 
   const popularDestinations = useMemo(() => {
     const builtinIds = new Set(NAKONDE_PLACES.map((p) => p.id));
@@ -1177,8 +1676,241 @@ export function CustomerView({
             </div>
           )}
 
-          {/* Route & Fare Planner (Ride request commands cleared for fresh setup) */}
+          {/* Live Active Ride Session Panel (Searching / Blue Pickup / Green Destination) OR Fresh Booking Form */}
+          {activeRide ? (
+            <div
+              className={`rounded-2xl border-2 overflow-hidden shadow-sm transition-colors ${
+                isRideInProgress
+                  ? 'border-emerald-500 bg-emerald-50/40'
+                  : 'border-blue-600 bg-blue-50/40'
+              }`}
+            >
+              <div
+                className={`px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-white ${
+                  isRideInProgress ? 'bg-emerald-700' : 'bg-blue-700'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-white/85">
+                    {activeRide.status === 'searching' || activeRide.status === 'offered'
+                      ? 'Searching for Nearest Driver'
+                      : isRidePickupPhase
+                        ? 'Driver Coming for Pickup · Blue Route'
+                        : 'Trip In Progress · Green Destination Route'}
+                  </div>
+                  <h2 className="text-base font-extrabold truncate">
+                    {activeRide.status === 'searching' || activeRide.status === 'offered'
+                      ? 'Sending your ride request...'
+                      : isRidePickupPhase
+                        ? `${activeRide.driverName || 'Your driver'} accepted · Arriving in ${
+                            approachingMetrics?.etaMins ?? 2
+                          } ${(approachingMetrics?.etaMins ?? 2) === 1 ? 'min' : 'mins'}`
+                        : `Heading to ${activeRide.dropoffName}`}
+                  </h2>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-white/15 font-mono text-xs font-extrabold shrink-0">
+                  K{activeRide.priceZmw}
+                </span>
+              </div>
+
+              <div className="p-4 space-y-3.5 bg-white">
+                {(activeRide.status === 'searching' || activeRide.status === 'offered') && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 bg-blue-50 border border-blue-200 rounded-xl p-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Loader2 className="w-5 h-5 text-blue-700 animate-spin shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold text-blue-950">
+                          {activeRide.status === 'offered'
+                            ? 'Waiting for driver to accept your request...'
+                            : 'Looking for an online driver nearby...'}
+                        </div>
+                        <div className="text-[11px] text-slate-600 truncate">
+                          {activeRide.pickupName} → {activeRide.dropoffName}
+                        </div>
+                      </div>
+                    </div>
+                    {activeRide.status === 'offered' && activeRide.offerExpiresAt > nowMs && (
+                      <span className="px-2.5 py-1 rounded-lg bg-blue-700 text-white font-mono text-xs font-extrabold inline-flex items-center gap-1 shrink-0">
+                        <Clock className="w-3.5 h-3.5" />
+                        {Math.max(1, Math.ceil((activeRide.offerExpiresAt - nowMs) / 1000))}s
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {(isRidePickupPhase || isRideInProgress) && (
+                  <div className="space-y-3">
+                    <div
+                      className={`rounded-xl border p-3 flex flex-wrap items-center justify-between gap-3 ${
+                        isRideInProgress
+                          ? 'bg-emerald-50/70 border-emerald-200'
+                          : 'bg-blue-50/70 border-blue-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <img
+                          src={activeRide.driverPhoto || DEFAULT_DRIVER_PHOTO}
+                          alt={activeRide.driverName || 'Driver'}
+                          referrerPolicy="no-referrer"
+                          className={`w-12 h-12 rounded-xl object-cover border-2 shrink-0 ${
+                            isRideInProgress ? 'border-emerald-600' : 'border-blue-600'
+                          }`}
+                        />
+                        <div className="min-w-0">
+                          <div className="text-sm font-extrabold text-blue-950 truncate">
+                            {activeRide.driverName || 'B-Express Driver'}
+                          </div>
+                          <div className="text-xs text-slate-700 font-semibold truncate">
+                            {activeRide.driverCar} ·{' '}
+                            <span className="font-mono font-extrabold text-blue-950">
+                              {activeRide.driverPlate}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-600 truncate">
+                            {isRideInProgress
+                              ? `Destination: ${activeRide.dropoffName}`
+                              : `Arriving in ${approachingMetrics?.etaMins ?? 2} ${
+                                  (approachingMetrics?.etaMins ?? 2) === 1 ? 'minute' : 'minutes'
+                                } · ${safeFormatNumber(approachingMetrics?.distKm, 1, '0.5')} km away`}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {isRidePickupPhase && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              unlockVoiceNavigationAudio();
+                              speakApproachingDriver(
+                                formatVehicleTypeLabel(activeRide.driverVehicleType || 'car'),
+                                activeRide.driverName || 'Your driver',
+                                approachingMetrics?.etaMins ?? 2,
+                                true
+                              );
+                            }}
+                            className="min-h-[38px] px-3 rounded-xl bg-blue-100 hover:bg-blue-200 text-blue-950 text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors"
+                          >
+                            <Volume2 className="w-3.5 h-3.5 text-blue-700" />
+                            <span>Hear ETA</span>
+                          </button>
+                        )}
+                        {activeRide.driverPhone && (
+                          <a
+                            href={`tel:${activeRide.driverPhone.replace(/\s+/g, '')}`}
+                            className="min-h-[38px] px-3 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors"
+                          >
+                            <Phone className="w-3.5 h-3.5" />
+                            <span>Call Driver</span>
+                          </a>
+                        )}
+                      </div>
+                    </div>
+
+                    {isRidePickupPhase && (
+                      <div className="rounded-xl bg-blue-50 border border-blue-200 px-3 py-2 text-xs font-semibold text-blue-950 flex items-center gap-2">
+                        <Navigation className="w-4 h-4 text-blue-700 shrink-0" />
+                        <span>
+                          Driver accepted your request, arriving in{' '}
+                          <strong>
+                            {approachingMetrics?.etaMins ?? 2}{' '}
+                            {(approachingMetrics?.etaMins ?? 2) === 1 ? 'minute' : 'minutes'}
+                          </strong>
+                          . Live Blue pickup route is active on your map below.
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Action Row: Confirm Arrival (when Green trip started) + Permanent Cancel Ride */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="text-[11px] font-semibold text-slate-600">
+                    {activeRide.pickupName} → {activeRide.dropoffName}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isRideInProgress && (
+                      <button
+                        type="button"
+                        disabled={cancelBusy}
+                        onClick={() => void handleCustomerConfirmArrival()}
+                        className="min-h-[40px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
+                      >
+                        <Flag className="w-3.5 h-3.5" />
+                        <span>{cancelBusy ? 'Ending...' : 'Arrived · End Ride'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={cancelBusy}
+                      onClick={() => void handleCancelActiveRide()}
+                      className="min-h-[40px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
+                    >
+                      <XCircle className="w-3.5 h-3.5" />
+                      <span>{cancelBusy ? 'Cancelling...' : 'Cancel Ride'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
           <>
+              {completedRideToRate && (
+                <div className="bg-emerald-50 border-2 border-emerald-500 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-extrabold text-emerald-950">
+                        Trip Completed · Rate {completedRideToRate.driverName}
+                      </div>
+                      <div className="text-xs text-emerald-800">
+                        {completedRideToRate.pickupName} → {completedRideToRate.dropoffName} (K{completedRideToRate.priceZmw})
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCompletedRideToRate(null)}
+                      className="text-xs font-bold text-slate-500 hover:text-slate-800"
+                    >
+                      Skip
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {[1, 2, 3, 4, 5].map((star) => (
+                      <button
+                        key={star}
+                        type="button"
+                        onClick={() => setRatingValue(star)}
+                        className="p-1.5 rounded-lg bg-white border border-emerald-200 hover:border-amber-400"
+                      >
+                        <Star
+                          className={`w-5 h-5 ${
+                            star <= ratingValue
+                              ? 'text-amber-400 fill-amber-400'
+                              : 'text-slate-300'
+                          }`}
+                        />
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={ratingComment}
+                      onChange={(e) => setRatingComment(e.target.value)}
+                      placeholder="Optional feedback about your driver..."
+                      className="flex-1 min-h-[38px] px-3 rounded-xl bg-white border border-emerald-200 text-xs outline-none focus:border-emerald-600"
+                    />
+                    <button
+                      type="button"
+                      disabled={ratingSubmitting}
+                      onClick={() => void handleSubmitRating()}
+                      className="min-h-[38px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold disabled:opacity-60"
+                    >
+                      {ratingSubmitting ? 'Saving...' : 'Submit Rating'}
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h2 className="text-xl font-extrabold text-blue-950 tracking-tight">
@@ -1863,14 +2595,32 @@ export function CustomerView({
                     </div>
                   )}
 
-                  <div className="bg-blue-50 border border-blue-200 rounded-xl px-4 py-3 text-center space-y-1">
-                    <div className="text-xs font-extrabold text-blue-950">
-                      Ride Request Commands Reset — Ready for Fresh Setup
+                  {bookingError && (
+                    <div className="bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-red-700">
+                      {bookingError}
                     </div>
-                    <p className="text-[11px] text-slate-600">
-                      Route preview, fare estimate (K{estimatedMetrics.priceZmw}), and turn-by-turn voiceover navigation remain active on the map below.
-                    </p>
-                  </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={bookingBusy}
+                    onClick={() => void handleRequestRide()}
+                    className="w-full min-h-[50px] px-5 py-3 rounded-2xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white font-extrabold text-sm shadow-sm flex items-center justify-center gap-2 transition-colors"
+                  >
+                    {bookingBusy ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Starting Fresh Ride Request...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Navigation className="w-4 h-4" />
+                        <span>
+                          {appConfig.requestRideButtonText || 'Request Ride'} · {estimatedMetrics.categoryName} (K{estimatedMetrics.priceZmw})
+                        </span>
+                      </>
+                    )}
+                  </button>
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -2084,6 +2834,7 @@ export function CustomerView({
                 </div>
               )}
             </>
+          )}
         </div>
 
         {/* Live Custom Navigation Map Positioned BELOW the App Axis */}
@@ -2199,16 +2950,45 @@ export function CustomerView({
                   });
                 }
               }}
-              pickup={pickup}
-              dropoff={dropoff}
+              pickup={
+                activeRide
+                  ? {
+                      name: activeRide.pickupName,
+                      lat: activeRide.pickupLat,
+                      lng: activeRide.pickupLng,
+                    }
+                  : pickup
+              }
+              dropoff={
+                activeRide
+                  ? {
+                      name: activeRide.dropoffName,
+                      lat: activeRide.dropoffLat,
+                      lng: activeRide.dropoffLng,
+                    }
+                  : dropoff
+              }
               routeOrigin={mapRouteOrigin}
               routeDestination={mapRouteDestination}
-              isTripStarted={false}
+              isTripStarted={Boolean(isRideInProgress)}
               onlineDrivers={liveOnlineDrivers}
-              assignedDriver={null}
-              approachingInfo={null}
+              assignedDriver={assignedDriverLive}
+              approachingInfo={
+                activeRide &&
+                (activeRide.status === 'accepted' || activeRide.status === 'arriving') &&
+                approachingMetrics
+                  ? {
+                      driverName: activeRide.driverName || 'Driver',
+                      carPlate: activeRide.driverPlate,
+                      vehicleType: activeRide.driverVehicleType,
+                      etaMins: approachingMetrics.etaMins,
+                      distKm: approachingMetrics.distKm,
+                      status: activeRide.status,
+                    }
+                  : null
+              }
               nearestAllocatedDriver={
-                proximityAllocation?.nearestDriver
+                !activeRide && proximityAllocation?.nearestDriver
                   ? {
                       uid: proximityAllocation.nearestDriver.driver.uid,
                       etaMinutes: proximityAllocation.nearestDriver.etaMinutes,
@@ -2219,53 +2999,93 @@ export function CustomerView({
               }
               showDriverNamesOnMap={true}
               focusTarget={
-                voiceNavActive && userLocation
-                  ? userLocation
-                  : dropoff ?? pickup ?? userLocation ?? NAKONDE_CENTER
+                isRidePickupPhase && assignedDriverLive
+                  ? { lat: assignedDriverLive.lat, lng: assignedDriverLive.lng }
+                  : isRideInProgress && assignedDriverLive
+                    ? { lat: assignedDriverLive.lat, lng: assignedDriverLive.lng }
+                    : voiceNavActive && userLocation
+                      ? userLocation
+                      : dropoff ?? pickup ?? userLocation ?? NAKONDE_CENTER
               }
-              onMapClickSelect={handleMapClick}
-              onLandmarkSelect={(place) => {
-                setArrivalCongratulation(null);
-                const loc: SelectedLocation = {
-                  name: place.name,
-                  lat: place.lat,
-                  lng: place.lng,
-                  zone: place.zone,
-                  category: place.category,
-                };
-                if (mapClickTarget === 'pickup') {
-                  setShowPermissionPrompt(false);
-                  livePickupSyncedRef.current = false;
-                  setLivePickupSynced(false);
-                  setPickup(loc);
-                  setMapClickTarget('dropoff');
-                } else {
-                  setDropoff(loc);
-                }
-              }}
+              onMapClickSelect={activeRide ? undefined : handleMapClick}
+              onLandmarkSelect={
+                activeRide
+                  ? undefined
+                  : (place) => {
+                      setArrivalCongratulation(null);
+                      const loc: SelectedLocation = {
+                        name: place.name,
+                        lat: place.lat,
+                        lng: place.lng,
+                        zone: place.zone,
+                        category: place.category,
+                      };
+                      if (mapClickTarget === 'pickup') {
+                        setShowPermissionPrompt(false);
+                        livePickupSyncedRef.current = false;
+                        setLivePickupSynced(false);
+                        setPickup(loc);
+                        setMapClickTarget('dropoff');
+                      } else {
+                        setDropoff(loc);
+                      }
+                    }
+              }
               onRouteComputed={setRouteMetrics}
               onBoundaryNotice={setBoundaryNotice}
             />
 
-            {/* Floating Blue Classic Map Voice Navigation Card on Map (Route & Voiceover Preview) */}
-            {pickup && dropoff && routeMetrics && (
-              <div className="hidden sm:block absolute bottom-24 left-3 z-10 w-[360px] max-w-[calc(100%-120px)]">
-                <NavigationDirectionsCard
-                  isTripStarted={false}
-                  title="Route & Voiceover Navigation Preview"
-                  subtitle={`${routeMetrics.distanceKm} km · ~${routeMetrics.durationMins} mins`}
-                  originLabel={pickup.name || 'Current Location'}
-                  destinationName={dropoff.name}
-                  destinationCoords={mapRouteDestination}
-                  userLocation={userLocation}
-                  steps={routeMetrics.steps}
-                  routeSource={routeMetrics.source}
-                  allowAutoVoice={true}
-                  onArrived={(dest) => setArrivalCongratulation(dest)}
-                  onNavigationStateChange={setVoiceNavActive}
-                />
-              </div>
-            )}
+            {/* Floating Blue Pickup / Green Destination Navigation Card on Customer Map */}
+            {((activeRide && (isRidePickupPhase || isRideInProgress)) || (pickup && dropoff)) &&
+              routeMetrics && (
+                <div className="hidden sm:block absolute bottom-24 left-3 z-10 w-[360px] max-w-[calc(100%-120px)]">
+                  <NavigationDirectionsCard
+                    isTripStarted={Boolean(isRideInProgress)}
+                    title={
+                      isRideInProgress
+                        ? 'Active Ride Navigation (Green)'
+                        : isRidePickupPhase
+                          ? 'Driver Pickup Navigation (Blue)'
+                          : 'Route & Voiceover Navigation Preview'
+                    }
+                    subtitle={
+                      isRidePickupPhase && approachingMetrics
+                        ? `${safeFormatNumber(approachingMetrics.distKm, 1, '0.5')} km · Arriving in ${approachingMetrics.etaMins} ${
+                            approachingMetrics.etaMins === 1 ? 'min' : 'mins'
+                          }`
+                        : `${routeMetrics.distanceKm} km · ~${routeMetrics.durationMins} mins`
+                    }
+                    originLabel={
+                      isRidePickupPhase
+                        ? activeRide?.driverName || 'Driver Live GPS'
+                        : activeRide?.pickupName || pickup?.name || 'Current Location'
+                    }
+                    destinationName={
+                      isRidePickupPhase
+                        ? activeRide?.pickupName || 'Your Pickup'
+                        : activeRide?.dropoffName || dropoff?.name || 'Destination'
+                    }
+                    destinationCoords={mapRouteDestination}
+                    userLocation={
+                      assignedDriverLive
+                        ? { lat: assignedDriverLive.lat, lng: assignedDriverLive.lng }
+                        : userLocation
+                    }
+                    steps={routeMetrics.steps}
+                    routeSource={routeMetrics.source}
+                    autoStartSignal={activeRideNavSignal}
+                    autoStartActive={Boolean(isRidePickupPhase || isRideInProgress)}
+                    suppressAutoStartSpeech={Boolean(isRidePickupPhase || isRideInProgress)}
+                    disableAutoArrivalEnd={!isRideInProgress}
+                    allowAutoVoice={true}
+                    onArrived={(dest) => setArrivalCongratulation(dest)}
+                    onConfirmArrival={isRideInProgress ? () => void handleCustomerConfirmArrival() : undefined}
+                    onCancelRide={activeRide ? () => void handleCancelActiveRide() : undefined}
+                    actionBusy={cancelBusy}
+                    onNavigationStateChange={setVoiceNavActive}
+                  />
+                </div>
+              )}
 
             {/* Boundary Toast */}
             {boundaryNotice && (

@@ -27,7 +27,14 @@ import {
 } from './data/nakondePlaces';
 import { auth, db, googleProvider } from './firebase';
 import { detectEmbedContext, notifyParentWindow } from './utils/embedCompat';
-import { setDriverAudioChannelOnline } from './utils/driverAudioChannel';
+import { emitDriverAudioEvent, setDriverAudioChannelOnline } from './utils/driverAudioChannel';
+import {
+  hasDriverHandledOffer,
+  hasDriverNotifiedOffer,
+  isRidePermanentlyCancelled,
+  markDriverHandledOffer,
+  markDriverNotifiedOffer,
+} from './utils/rideSessionManager';
 import { shouldForwardPromoForApproval } from './utils/promoRecovery';
 import type {
   AdminTaskKey,
@@ -39,6 +46,7 @@ import type {
   PricingSettings,
   PromoCodeRecord,
   RideCategory,
+  RideRecord,
   SubscriptionRecord,
 } from './types';
 
@@ -105,6 +113,7 @@ function AppContent() {
   const [congratsDismissedLocal, setCongratsDismissedLocal] = useState(false);
   const [adminFocusSection, setAdminFocusSection] = useState<AdminTaskKey | undefined>(undefined);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+  const [bgDriverOffer, setBgDriverOffer] = useState<RideRecord | null>(null);
 
   useEffect(() => {
     const onQuotaExceeded = () => setGmpQuotaExceeded(true);
@@ -134,11 +143,82 @@ function AppContent() {
     user && onlineDrivers.some((d) => d.uid === user.uid && d.isOnline)
   );
   useEffect(() => {
-    if (page === 'driver') return;
+    if (page === 'driver') {
+      setBgDriverOffer(null);
+      return;
+    }
     if (signedInUserIsOnlineDriver) {
       setDriverAudioChannelOnline(true);
     }
   }, [page, signedInUserIsOnlineDriver]);
+
+  // Background one-shot ride offer listener when an online driver is on another tab or app is minimized
+  useEffect(() => {
+    if (!user || !signedInUserIsOnlineDriver || page === 'driver') {
+      setBgDriverOffer(null);
+      return;
+    }
+    const q = query(
+      collection(db, 'rides'),
+      where('currentOfferDriverId', '==', user.uid),
+      where('status', '==', 'offered'),
+      limit(5)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const now = Date.now();
+        const valid: RideRecord[] = [];
+        snap.forEach((docSnap) => {
+          const offer = { id: docSnap.id, ...(docSnap.data() as Omit<RideRecord, 'id'>) };
+          if (isRidePermanentlyCancelled(offer.id) || hasDriverHandledOffer(offer.id)) return;
+          if (typeof offer.offerExpiresAt === 'number' && offer.offerExpiresAt > 0 && offer.offerExpiresAt <= now) {
+            markDriverHandledOffer(offer.id);
+            return;
+          }
+          valid.push(offer);
+        });
+        if (valid.length === 0) {
+          setBgDriverOffer(null);
+          emitDriverAudioEvent({ type: 'silence_offer' });
+          return;
+        }
+        const offer = valid[0];
+        setBgDriverOffer(offer);
+        if (!hasDriverNotifiedOffer(offer.id) && !offer.notificationSent) {
+          markDriverNotifiedOffer(offer.id);
+          emitDriverAudioEvent({
+            type: 'incoming_offer',
+            rideId: offer.id,
+            customerName: offer.customerName,
+            priceZmw: offer.priceZmw,
+            pickupName: offer.pickupName,
+            dropoffName: offer.dropoffName,
+            customerPhoto: offer.customerPhoto,
+            onNotificationOpen: () => {
+              navigateToPage('driver');
+            },
+          });
+        }
+      },
+      () => {}
+    );
+    return unsub;
+  }, [user, signedInUserIsOnlineDriver, page, navigateToPage]);
+
+  // Listen for Service Worker notification clicks to jump straight to Driver dispatch panel
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      if (event?.data?.type === 'OPEN_DRIVER_RIDE_OFFER') {
+        navigateToPage('driver');
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
+    };
+  }, [navigateToPage]);
 
   useEffect(() => {
     notifyParentWindow({ type: 'ready', page });
@@ -684,6 +764,26 @@ function AppContent() {
             )}
           </div>
         </header>
+      )}
+
+      {/* Background Driver Offer Banner when online driver is viewing another tab */}
+      {bgDriverOffer && page !== 'driver' && (
+        <div className="bg-amber-400 text-slate-950 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0 z-40 shadow-sm">
+          <div className="flex items-center gap-2 text-xs font-extrabold min-w-0">
+            <BellRing className="w-4 h-4 shrink-0" />
+            <span className="truncate">
+              New Ride Request: {bgDriverOffer.customerName || 'Passenger'} ·{' '}
+              {bgDriverOffer.pickupName || 'Nakonde'} (K{Math.round(bgDriverOffer.priceZmw ?? 0)})
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigateToPage('driver')}
+            className="px-3 py-1 rounded-lg bg-blue-950 hover:bg-blue-900 text-white text-xs font-extrabold shrink-0"
+          >
+            Open Driver Panel
+          </button>
+        </div>
       )}
 
       {/* Active Page Viewport */}
