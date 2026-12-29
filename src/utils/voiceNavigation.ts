@@ -473,15 +473,14 @@ export function speakNavigationStart(
 
 export function speakApproachingDriver(
   _vehicleLabel: string,
-  driverName: string,
+  _driverName: string,
   etaMins: number,
   enabled = true
 ): void {
   const safeMins = Math.max(1, Math.round(Number.isFinite(etaMins) ? etaMins : 1));
   const minsText = safeMins === 1 ? '1 minute' : `${safeMins} minutes`;
-  const namePart = driverName.trim() ? ` ${driverName.trim()}` : '';
   speakNavigationText(
-    `Your driver${namePart} is on the way. The driver will arrive for pickup in ${minsText}.`,
+    `Driver accepted your request, arriving in ${minsText}.`,
     { enabled, chime: 'start', force: true }
   );
 }

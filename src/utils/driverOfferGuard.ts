@@ -9,6 +9,8 @@
  *    across localStorage, sessionStorage, memory, and cross-component events.
  */
 
+import { isRidePermanentlyCancelled } from './rideSessionGuard';
+
 export type HandledOfferOutcome = 'accepted' | 'cancelled' | 'expired';
 
 export const DRIVER_OFFER_HANDLED_EVENT = 'bexpress-driver-offer-handled';
@@ -105,6 +107,7 @@ export function hasDriverAlertedOffer(
   driverUid: string | null | undefined
 ): boolean {
   if (!rideId || !driverUid) return false;
+  if (isRidePermanentlyCancelled(rideId, driverUid)) return true;
   hydrateOnce();
   const key = buildKey(rideId, driverUid);
   return alertedKeys.has(key) || handledOutcomes.has(key);
@@ -133,6 +136,7 @@ export function isDriverOfferHandled(
   driverUid: string | null | undefined
 ): boolean {
   if (!rideId || !driverUid) return false;
+  if (isRidePermanentlyCancelled(rideId, driverUid)) return true;
   hydrateOnce();
   return handledOutcomes.has(buildKey(rideId, driverUid));
 }

@@ -42,11 +42,11 @@ export function evaluateDriverDispatchResponse(input: unknown): DispatchDecision
 }
 
 /**
- * Formats the exact pickup arrival sentence for the customer based on calculated minutes.
+ * Formats the exact customer acceptance & pickup arrival sentence based on calculated minutes.
  * Examples:
- * - 1 -> "The driver will arrive for pickup in 1 minute"
- * - 2 -> "The driver will arrive for pickup in 2 minutes"
- * - 4 -> "The driver will arrive for pickup in 4 minutes"
+ * - 1 -> "Driver accepted your request, arriving in 1 minute."
+ * - 2 -> "Driver accepted your request, arriving in 2 minutes."
+ * - 4 -> "Driver accepted your request, arriving in 4 minutes."
  */
 export function formatDriverArrivalCountdownMessage(etaMins?: number | null): string {
   const safeMins =
@@ -54,7 +54,7 @@ export function formatDriverArrivalCountdownMessage(etaMins?: number | null): st
       ? Math.max(1, Math.round(etaMins))
       : 1;
   const unit = safeMins === 1 ? 'minute' : 'minutes';
-  return `The driver will arrive for pickup in ${safeMins} ${unit}`;
+  return `Driver accepted your request, arriving in ${safeMins} ${unit}.`;
 }
 
 /**
@@ -81,7 +81,7 @@ export function getDispatchRideState(status: RideStatus | string | undefined): D
 
 /**
  * Automated transition when a driver accepts a ride request:
- * - Opens the driver's command panel ("Go Pick Customer" or "Start Navigation Route")
+ * - Opens the dedicated driver acceptance control panel
  * - Prepares pickup notification with exact calculated arrival minutes
  */
 export function buildAcceptDispatchTransition(params: {
@@ -90,7 +90,6 @@ export function buildAcceptDispatchTransition(params: {
   etaMins?: number;
 }): DispatchTransitionResult {
   const safeDriverName = (params?.driverName || 'Your Driver').trim() || 'Your Driver';
-  const safePickup = (params?.pickupName || 'Pickup Location').trim() || 'Pickup Location';
   const arrivalSentence = formatDriverArrivalCountdownMessage(params?.etaMins);
 
   return {
@@ -99,16 +98,16 @@ export function buildAcceptDispatchTransition(params: {
     navigationEnabled: true,
     navigationTarget: 'pickup',
     passengerNotification: {
-      title: `${safeDriverName} accepted your ride`,
-      body: `${arrivalSentence} at ${safePickup}.`,
+      title: `${safeDriverName} accepted your request`,
+      body: arrivalSentence,
       driverName: safeDriverName,
     },
   };
 }
 
 /**
- * Transition when the driver selects "Go Pick Customer" or "Start Navigation Route"
- * from the post-accept command panel after recalculating custom-map roads & coordinates.
+ * Transition when the driver activates pickup navigation from the Driver Acceptance Control Panel
+ * after recalculating real-time coordinates & embedded custom-map roads.
  */
 export function buildPickupEnRouteTransition(params: {
   driverName: string;
@@ -117,16 +116,11 @@ export function buildPickupEnRouteTransition(params: {
   distanceKm?: number;
 }): DispatchTransitionResult {
   const safeDriverName = (params?.driverName || 'Your Driver').trim() || 'Your Driver';
-  const safePickup = (params?.pickupName || 'Pickup Location').trim() || 'Pickup Location';
   const safeMins =
     typeof params?.etaMins === 'number' && Number.isFinite(params.etaMins) && params.etaMins > 0
       ? Math.max(1, Math.round(params.etaMins))
       : 1;
   const arrivalSentence = formatDriverArrivalCountdownMessage(safeMins);
-  const distSuffix =
-    typeof params?.distanceKm === 'number' && Number.isFinite(params.distanceKm) && params.distanceKm > 0
-      ? ` (${params.distanceKm} km away)`
-      : '';
 
   return {
     dispatchState: 'En Route to Pickup',
@@ -134,8 +128,8 @@ export function buildPickupEnRouteTransition(params: {
     navigationEnabled: true,
     navigationTarget: 'pickup',
     passengerNotification: {
-      title: `${safeDriverName} is on the way`,
-      body: `${arrivalSentence}${distSuffix} at ${safePickup}.`,
+      title: `${safeDriverName} accepted your request`,
+      body: arrivalSentence,
       driverName: safeDriverName,
     },
   };

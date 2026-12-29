@@ -64,6 +64,7 @@ import type {
 } from '../types';
 import { NakondeMap } from './NakondeMap';
 import { NavigationDirectionsCard } from './NavigationDirectionsCard';
+import { DriverAcceptanceControlPanel } from './DriverAcceptanceControlPanel';
 import { SubscriptionCalendar } from './SubscriptionCalendar';
 import { GpsPermissionPrompt } from './GpsPermissionPrompt';
 import { submitMissingLocationRequest } from '../utils/locationRequests';
@@ -121,11 +122,17 @@ import {
   buildPickupConfirmedTransition,
   evaluateDriverDispatchResponse,
   formatDriverArrivalCountdownMessage,
-  getDispatchRideState,
   type DispatchDecision,
 } from '../utils/rideDispatchController';
 import { useResolvedMapCartography } from '../hooks/useMapCartography';
 import { computeEmbeddedRoadRoute, type MapRouteObjectRef } from '../utils/embeddedRoadRouter';
+import {
+  RIDE_SESSION_CANCELLED_EVENT,
+  clearDriverTripSessionStorage,
+  getStoredDriverTripId,
+  isRidePermanentlyCancelled,
+  markRidePermanentlyCancelled,
+} from '../utils/rideSessionGuard';
 
 interface DriverViewProps {
   user: User | null;
@@ -283,6 +290,7 @@ export function DriverView({
   const driverRotationDegRef = useRef<number | null>(null);
   const localDriverGpsTimestampRef = useRef<number>(0);
   const activeTripRef = useRef<RideRecord | null>(null);
+  const acceptanceControlPanelRef = useRef<HTMLDivElement | null>(null);
   const latestPhoneFixRef = useRef<PhoneLocationFix | null>(null);
   const stopDriverGpsRef = useRef<(() => void) | null>(null);
   const scanDriverGpsRef = useRef<((isUserClick?: boolean) => void) | null>(null);
@@ -461,11 +469,7 @@ export function DriverView({
     trackedActiveTripIdRef.current = null;
     const targetUid = uid || user?.uid;
     if (targetUid) {
-      try {
-        window.sessionStorage.removeItem(`bexpress_driver_active_trip_${targetUid}`);
-      } catch {
-        // Non-fatal
-      }
+      clearDriverTripSessionStorage(targetUid);
     }
   }, [user?.uid]);
 
@@ -478,15 +482,39 @@ export function DriverView({
       setTrackedActiveTripId(null);
       return;
     }
-    try {
-      const saved = window.sessionStorage.getItem(`bexpress_driver_active_trip_${user.uid}`);
-      if (saved) {
-        setTrackedActiveTripId(saved);
-      }
-    } catch {
-      // Non-fatal
-    }
+    const saved = getStoredDriverTripId(user.uid);
+    setTrackedActiveTripId(saved);
   }, [user]);
+
+  useEffect(() => {
+    const onRideCancelled = (event: Event) => {
+      const detail = (event as CustomEvent<{ rideId?: string | null }>).detail;
+      const cancelledId = detail?.rideId;
+      if (!cancelledId) return;
+      if (
+        activeTripIdRef.current === cancelledId ||
+        trackedActiveTripIdRef.current === cancelledId
+      ) {
+        activeTripIdRef.current = null;
+        trackedActiveTripIdRef.current = null;
+        setTrackedActiveTripId(null);
+        setActiveTrip((prev) => (prev?.id === cancelledId ? null : prev));
+        clearDriverTripSessionStorage(user?.uid);
+        emitDriverAudioEvent({ type: 'stop_all' });
+        setVoiceNavActive(false);
+        setNavEndSignal((prev) => prev + 1);
+      }
+      if (incomingOfferIdRef.current === cancelledId) {
+        dismissIncomingOfferAlerts();
+        incomingOfferIdRef.current = null;
+        offerLocalDeadlineRef.current = null;
+        setFocusedOfferRideId(null);
+        setIncomingOffer(null);
+      }
+    };
+    window.addEventListener(RIDE_SESSION_CANCELLED_EVENT, onRideCancelled);
+    return () => window.removeEventListener(RIDE_SESSION_CANCELLED_EVENT, onRideCancelled);
+  }, [user?.uid, dismissIncomingOfferAlerts]);
 
   const driverUid = driver?.uid ?? null;
   const driverStatus = driver?.status ?? null;
@@ -956,9 +984,18 @@ export function DriverView({
   );
 
   // Direct authoritative listener on the driver's currently accepted/active trip document
-  // so accepted trips NEVER drop past list query limits or sorting latency.
+  // so accepted trips NEVER drop past list query limits or sorting latency, while cancelled
+  // trips are permanently terminated and can never bounce back.
   useEffect(() => {
     if (!user || !trackedActiveTripId) return;
+    if (isRidePermanentlyCancelled(trackedActiveTripId, user.uid)) {
+      clearTrackedTripSession(user.uid);
+      if (activeTripIdRef.current === trackedActiveTripId) {
+        activeTripIdRef.current = null;
+        setActiveTrip(null);
+      }
+      return;
+    }
     const tripDocRef = doc(db, 'rides', trackedActiveTripId);
     const activeStatuses = new Set(['accepted', 'arriving', 'in_progress']);
     const unsub = onSnapshot(
@@ -966,6 +1003,7 @@ export function DriverView({
       (snap) => {
         if (!snap.exists()) {
           const prevId = activeTripIdRef.current;
+          markRidePermanentlyCancelled(trackedActiveTripId, user.uid);
           setActiveTrip(null);
           if (prevId === trackedActiveTripId) {
             handleTripCleared('cancelled');
@@ -978,10 +1016,17 @@ export function DriverView({
           id: snap.id,
           ...(snap.data() as Omit<RideRecord, 'id'>),
         };
-        if (trip.driverId === user.uid && activeStatuses.has(trip.status)) {
+        if (
+          trip.driverId === user.uid &&
+          activeStatuses.has(trip.status) &&
+          !isRidePermanentlyCancelled(trip.id, user.uid)
+        ) {
           activeTripIdRef.current = trip.id;
           setActiveTrip(trip);
         } else {
+          if (trip.status === 'cancelled') {
+            markRidePermanentlyCancelled(trip.id, user.uid);
+          }
           const prevId = activeTripIdRef.current;
           setActiveTrip(null);
           if (prevId === trip.id) {
@@ -1030,8 +1075,10 @@ export function DriverView({
             return bTs - aTs;
           });
         setDriverTrips(list);
-        const current = list.find((r) =>
-          ['accepted', 'arriving', 'in_progress'].includes(r.status)
+        const current = list.find(
+          (r) =>
+            ['accepted', 'arriving', 'in_progress'].includes(r.status) &&
+            !isRidePermanentlyCancelled(r.id, user.uid)
         );
         const prevId = activeTripIdRef.current;
         if (current) {
@@ -1050,14 +1097,21 @@ export function DriverView({
             }
           }
         } else {
-          // If a directly-tracked accepted trip isn't in this list snapshot yet, defer to the direct doc listener
+          // If a directly-tracked NON-CANCELLED accepted trip isn't in this list snapshot yet, defer to the direct doc listener
           const trackedId = trackedActiveTripIdRef.current;
-          if (trackedId && !list.some((r) => r.id === trackedId)) {
+          if (
+            trackedId &&
+            !isRidePermanentlyCancelled(trackedId, user.uid) &&
+            !list.some((r) => r.id === trackedId)
+          ) {
             return;
           }
           setActiveTrip(null);
           if (prevId) {
             const endedTrip = list.find((r) => r.id === prevId);
+            if (endedTrip?.status === 'cancelled') {
+              markRidePermanentlyCancelled(prevId, user.uid);
+            }
             handleTripCleared(endedTrip?.status);
           }
         }
@@ -2221,6 +2275,7 @@ export function DriverView({
       if (!declinedOfferId) return 'Cancelled';
       markDriverOfferHandled(declinedOfferId, user?.uid, 'cancelled');
       markDriverOfferAlerted(declinedOfferId, user?.uid);
+      markRidePermanentlyCancelled(declinedOfferId, user?.uid);
       dismissIncomingOfferAlerts();
       const declinedOfferIds = Array.isArray(incomingOffer?.offeredDriverIds)
         ? incomingOffer.offeredDriverIds.filter((id): id is string => typeof id === 'string')
@@ -2448,10 +2503,10 @@ export function DriverView({
         etaMins: initialPickupEtaMins,
       });
 
-      // Automatically scroll straight to the live BLUE pickup navigation map
+      // Open and bring the dedicated Driver Acceptance Control Panel straight into focus
       window.setTimeout(() => {
-        driverMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 240);
+        acceptanceControlPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 180);
 
       return 'Confirmed';
     } catch (err) {
@@ -2626,6 +2681,20 @@ export function DriverView({
     } finally {
       setPickupCommandBusy(false);
     }
+  };
+
+  const handleDriverNavigateAction = () => {
+    if (!activeTrip) return;
+    if (activeTrip.status === 'in_progress') {
+      setActiveTab('dispatch');
+      setVoiceNavActive(true);
+      setNavStartSignal((prev) => prev + 1);
+      window.setTimeout(() => {
+        driverMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 120);
+      return;
+    }
+    void handleDriverPickupCommand('navigation_route');
   };
 
   const handleAcceptOffer = async () => {
@@ -2845,6 +2914,7 @@ export function DriverView({
     try {
       markDriverOfferHandled(rideId, driverUid, 'cancelled');
       markDriverOfferAlerted(rideId, driverUid);
+      markRidePermanentlyCancelled(rideId, driverUid);
       activeTripIdRef.current = null;
       incomingOfferIdRef.current = null;
       offerLocalDeadlineRef.current = null;
@@ -2854,6 +2924,7 @@ export function DriverView({
       driverMetaRef.current.isOnline = canGoOnline;
       emitDriverAudioEvent({ type: 'stop_all' });
       setVoiceNavActive(false);
+      setNavEndSignal((prev) => prev + 1);
       setPickupLandmarks([]);
       const restoreDriverState = {
         isOnline: canGoOnline,
@@ -3751,7 +3822,19 @@ export function DriverView({
       ? activeDropoffCoords
       : livePassengerCoords;
 
-  const driverPickupEtaMins: number | null = (() => {
+  const customerHasLiveGps = (() => {
+    const custId = pickupTargetRide?.customerId;
+    if (!custId) return false;
+    const custLive = liveBackendLocations?.[custId];
+    return Boolean(
+      custLive &&
+        custLive.role === 'customer' &&
+        nowMs - (custLive.updatedAt ?? 0) <= 90_000 &&
+        normalizeGeoCoord({ lat: custLive?.lat, lng: custLive?.lng })
+    );
+  })();
+
+  const driverPickupRouteSummary = (() => {
     if (!pickupTargetRide || !validDriverCoords || !livePassengerCoords || isTripStarted) {
       return null;
     }
@@ -3761,7 +3844,13 @@ export function DriverView({
       Number.isFinite(routeMetrics.durationMins) &&
       routeMetrics.durationMins > 0
     ) {
-      return Math.max(1, Math.round(routeMetrics.durationMins));
+      return {
+        durationMins: Math.max(1, Math.round(routeMetrics.durationMins)),
+        distanceKm:
+          typeof routeMetrics.distanceKm === 'number' && Number.isFinite(routeMetrics.distanceKm)
+            ? routeMetrics.distanceKm
+            : Number(haversineKm(validDriverCoords, livePassengerCoords).toFixed(2)),
+      };
     }
     const roadRoute = computeEmbeddedRoadRoute(
       validDriverCoords,
@@ -3773,9 +3862,71 @@ export function DriverView({
       }
     );
     const mins = roadRoute?.durationMins;
-    return typeof mins === 'number' && Number.isFinite(mins) && mins > 0
-      ? Math.max(1, Math.round(mins))
-      : 1;
+    const dist = roadRoute?.distanceKm;
+    return {
+      durationMins:
+        typeof mins === 'number' && Number.isFinite(mins) && mins > 0
+          ? Math.max(1, Math.round(mins))
+          : 1,
+      distanceKm:
+        typeof dist === 'number' && Number.isFinite(dist) && dist >= 0
+          ? dist
+          : Number(haversineKm(validDriverCoords, livePassengerCoords).toFixed(2)),
+    };
+  })();
+
+  const driverPickupEtaMins: number | null = driverPickupRouteSummary?.durationMins ?? null;
+  const driverPickupDistanceKm: number =
+    driverPickupRouteSummary?.distanceKm ??
+    (typeof activeTrip?.pickupDistanceKm === 'number' && Number.isFinite(activeTrip.pickupDistanceKm)
+      ? activeTrip.pickupDistanceKm
+      : 0);
+
+  const driverDestinationRouteSummary = (() => {
+    if (!activeTrip || !isTripStarted || !validDriverCoords || !activeDropoffCoords) {
+      return {
+        durationMins: Math.max(1, Math.round(Number(activeTrip?.durationMins) || 1)),
+        distanceKm:
+          typeof activeTrip?.distanceKm === 'number' && Number.isFinite(activeTrip.distanceKm)
+            ? activeTrip.distanceKm
+            : 0,
+      };
+    }
+    if (
+      routeMetrics &&
+      typeof routeMetrics.durationMins === 'number' &&
+      Number.isFinite(routeMetrics.durationMins) &&
+      routeMetrics.durationMins > 0
+    ) {
+      return {
+        durationMins: Math.max(1, Math.round(routeMetrics.durationMins)),
+        distanceKm:
+          typeof routeMetrics.distanceKm === 'number' && Number.isFinite(routeMetrics.distanceKm)
+            ? routeMetrics.distanceKm
+            : Number(haversineKm(validDriverCoords, activeDropoffCoords).toFixed(2)),
+      };
+    }
+    const destRoad = computeEmbeddedRoadRoute(
+      validDriverCoords,
+      activeDropoffCoords,
+      cartography?.roads ?? [],
+      {
+        vehicleType: driver?.vehicleType || 'car',
+        destinationName: activeTrip?.dropoffName || 'Destination',
+      }
+    );
+    return {
+      durationMins:
+        typeof destRoad?.durationMins === 'number' &&
+        Number.isFinite(destRoad.durationMins) &&
+        destRoad.durationMins > 0
+          ? Math.max(1, Math.round(destRoad.durationMins))
+          : Math.max(1, Math.round(Number(activeTrip?.durationMins) || 1)),
+      distanceKm:
+        typeof destRoad?.distanceKm === 'number' && Number.isFinite(destRoad.distanceKm)
+          ? destRoad.distanceKm
+          : Number(haversineKm(validDriverCoords, activeDropoffCoords).toFixed(2)),
+    };
   })();
 
   // Dynamic Proximity Alert System for Driver's Map (Immediate <= 60m | Approaching 61-250m | Distant > 250m)
@@ -4060,263 +4211,38 @@ export function DriverView({
                 </div>
               )}
 
-              {/* Active Trip Official Two-Color Navigation Panel (BLUE Pickup -> GREEN Destination) */}
+              {/* Dedicated Driver Acceptance Control Panel: Live Driver & Customer Coordinates, Exact Drive Time, Navigate / Pick Up / Start Trip & Legacy Navigation */}
               {activeTrip ? (
-                <div
-                  className={`border-2 rounded-2xl p-4 bg-white space-y-3.5 shadow-sm transition-colors ${
-                    isTripStarted ? 'border-emerald-600' : 'border-blue-600'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`text-xs font-extrabold px-3 py-1 rounded-lg text-white ${
-                        isTripStarted ? 'bg-emerald-600' : 'bg-blue-700'
-                      }`}
-                    >
-                      {(activeTrip.status === 'accepted' || activeTrip.status === 'arriving') &&
-                        `BLUE PICKUP NAVIGATION · ~${activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1} ${(activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1) === 1 ? 'min' : 'mins'}`}
-                      {activeTrip.status === 'in_progress' &&
-                        `GREEN DESTINATION NAVIGATION · ${getDispatchRideState(activeTrip.status)}`}
-                      {activeTrip.status === 'completed' && 'Trip Ended · Confirm Payment'}
-                    </span>
-                    <div className="text-right shrink-0">
-                      <div className="text-lg font-extrabold font-mono tabular-nums text-blue-950">
-                        K{activeTrip.priceZmw}
-                      </div>
-                      <div className="text-[11px] font-mono text-slate-500">
-                        {activeTrip?.distanceKm ?? 0} km
-                        {(activeTrip?.promoDiscountZmw || 0) > 0 && (
-                          <span className="text-emerald-700 font-bold ml-1">
-                            ({activeTrip.promoCode})
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Official Two-Color Stage Banner: BLUE (Pickup Customer) -> GREEN (Destination Route Active) */}
-                  {activeTrip.status !== 'completed' && (
-                    <div
-                      className={`rounded-2xl px-3.5 py-3 text-xs flex flex-wrap items-center justify-between gap-2 transition-colors shadow-xs ${
-                        isTripStarted
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-blue-700 text-white'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="font-extrabold flex items-center gap-1.5">
-                          <span className="w-2 h-2 rounded-full shrink-0 animate-ping bg-white" />
-                          <span>
-                            {isTripStarted
-                              ? `Ride Started (GREEN Route) · ~${routeMetrics?.durationMins ?? activeTrip?.durationMins ?? 1} mins to ${activeTrip?.dropoffName || 'Destination'}`
-                              : `Pick Up Customer (BLUE Route) · ~${activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1} ${(activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1) === 1 ? 'min' : 'mins'} (${((driverPassengerProximity?.distanceMeters ?? 0) / 1000)?.toFixed(2) ?? '0.00'} km)`}
-                          </span>
-                        </div>
-                        <div
-                          className={`text-[11px] truncate mt-0.5 ${
-                            isTripStarted ? 'text-emerald-100' : 'text-blue-100'
-                          }`}
-                        >
-                          {isTripStarted
-                            ? `Following GREEN custom map roads to ${activeTrip?.dropoffName || 'Destination'}`
-                            : `Customer notified: "${formatDriverArrivalCountdownMessage(activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1)}" · ${activeTrip?.pickupName || 'Pickup'}`}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => scanDriverGps(true)}
-                        className="px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold flex items-center gap-1 shrink-0 bg-white/15 hover:bg-white/25 text-white"
-                      >
-                        <Crosshair className={`w-3.5 h-3.5 ${scanningGps ? 'animate-spin' : ''}`} />
-                        <span>Sync GPS</span>
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Official Two-Color Driver Command Buttons: BLUE = Pick Up Customer | GREEN = Start Destination Navigation */}
-                  {(activeTrip.status === 'accepted' || activeTrip.status === 'arriving') && (
-                    <div className="rounded-2xl border-2 border-blue-200 bg-blue-50/50 p-3 space-y-2.5">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <button
-                          type="button"
-                          disabled={pickupCommandBusy || tripActionBusy}
-                          onClick={() => void handleDriverPickupCommand('go_pick_customer')}
-                          className="min-h-[50px] px-3.5 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors shadow-sm disabled:opacity-60"
-                        >
-                          <Navigation className="w-4 h-4 shrink-0" />
-                          <span>
-                            {pickupCommandBusy
-                              ? 'Updating Blue Route...'
-                              : 'Pick Up Customer (Blue Route)'}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={tripActionBusy || pickupCommandBusy}
-                          onClick={() => void handleAdvanceTrip('in_progress')}
-                          className="min-h-[50px] px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors shadow-sm disabled:opacity-60"
-                        >
-                          <RefreshCw className={`w-4 h-4 shrink-0 ${tripActionBusy ? 'animate-spin' : ''}`} />
-                          <span>
-                            {tripActionBusy
-                              ? 'Starting Green Route...'
-                              : 'Start Destination Navigation (Green)'}
-                          </span>
-                        </button>
-                      </div>
-
-                      {pickupLandmarks.length > 0 && (
-                        <div className="text-[11px] bg-white border border-blue-100 rounded-xl px-2.5 py-1.5 text-slate-700">
-                          <span className="font-bold text-blue-800">Custom Map Landmarks on Route:</span>{' '}
-                          {pickupLandmarks.join(' → ')}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Customer Face + Call Button */}
-                  <div className="flex items-center justify-between gap-2.5 bg-blue-50/50 border border-blue-200 rounded-xl p-2.5">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <img
-                        src={activeTrip.customerPhoto || DEFAULT_DRIVER_PHOTO}
-                        alt={activeTrip.customerName}
-                        referrerPolicy="no-referrer"
-                        className={`w-12 h-12 rounded-full object-cover border-2 shrink-0 ${
-                          isTripStarted ? 'border-emerald-600' : 'border-blue-600'
-                        }`}
-                      />
-                      <div className="min-w-0">
-                        <div className="text-sm font-extrabold text-slate-900 truncate">
-                          {activeTrip.customerName}
-                        </div>
-                        <div className="text-xs font-mono text-slate-600 truncate">
-                          {activeTrip.customerPhone}
-                        </div>
-                      </div>
-                    </div>
-                    <a
-                      href={`tel:${activeTrip.customerPhone}`}
-                      className={`min-h-[40px] px-3 rounded-xl font-bold text-xs flex items-center gap-1.5 shrink-0 transition-colors ${
-                        isTripStarted
-                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                          : 'bg-blue-700 hover:bg-blue-800 text-white'
-                      }`}
-                    >
-                      <RealIcon name="phone" alt="Call Client" className="w-4 h-4" />
-                      Call Client
-                    </a>
-                  </div>
-
-                  {/* Blue (Pickup) -> Green (Destination) Automatic B-Express Voice Navigation Card */}
-                  {activeTrip.status !== 'completed' && (
-                    <NavigationDirectionsCard
-                      isTripStarted={Boolean(isTripStarted)}
-                      title={
-                        isTripStarted
-                          ? 'En Route to Destination · Live Green Navigation'
-                          : 'Pick Up Customer · Live Blue Navigation'
-                      }
-                      subtitle={
-                        isTripStarted
-                          ? `${activeTrip?.dropoffName || 'Destination'} · ${routeMetrics?.distanceKm ?? activeTrip?.distanceKm ?? 0} km · ~${routeMetrics?.durationMins ?? activeTrip?.durationMins ?? 1} mins`
-                          : `~${activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1} ${(activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1) === 1 ? 'min' : 'mins'} away · ${activeTrip?.pickupName || 'Pickup Location'}`
-                      }
-                      destinationName={
-                        isTripStarted
-                          ? activeTrip?.dropoffName || 'Destination'
-                          : activeTrip?.pickupName || 'Pickup Location'
-                      }
-                      destinationCoords={
-                        isTripStarted ? activeDropoffCoords : livePassengerCoords
-                      }
-                      userLocation={currentDriverCoords}
-                      steps={routeMetrics?.steps ?? []}
-                      routeSource={routeMetrics?.source}
-                      autoStartActive={true}
-                      suppressAutoStartSpeech={true}
-                      disableAutoArrivalEnd={!isTripStarted}
-                      allowAutoVoice={true}
-                      autoStartSignal={navStartSignal}
-                      autoEndSignal={navEndSignal}
-                      onArrived={() => {
-                        if (isTripStarted) {
-                          void handleAdvanceTrip('completed');
-                        }
-                      }}
-                      onConfirmArrival={() => void handleAdvanceTrip('completed')}
-                      onCancelRide={() => void handleCancelActiveTrip()}
-                      actionBusy={tripActionBusy}
-                      onNavigationStateChange={setVoiceNavActive}
-                    />
-                  )}
-
-                  <div className="text-xs space-y-1 bg-slate-50 border border-blue-100 rounded-xl p-2.5">
-                    <div>
-                      <span className="font-bold text-blue-700">Pickup (Blue):</span> {activeTrip.pickupName}
-                      {!isTripStarted ? (
-                        <span className="ml-1.5 font-mono font-extrabold text-blue-900">
-                          (~{activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1}{' '}
-                          {(activeTrip?.pickupEtaMins ?? driverPickupEtaMins ?? 1) === 1 ? 'min' : 'mins'} away)
-                        </span>
-                      ) : null}
-                    </div>
-                    <div>
-                      <span className="font-bold text-emerald-700">Destination (Green):</span> {activeTrip.dropoffName}
-                    </div>
-                  </div>
-
-                  {activeTrip.status === 'in_progress' && (
-                    <button
-                      type="button"
-                      disabled={tripActionBusy}
-                      onClick={() => void handleAdvanceTrip('completed')}
-                      className="w-full min-h-[48px] bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm rounded-xl transition-colors disabled:opacity-60 shadow-sm"
-                    >
-                      {tripActionBusy ? 'ENDING RIDE...' : 'ARRIVED · END TRIP & RELEASE'}
-                    </button>
-                  )}
-
-                  {['accepted', 'arriving', 'in_progress'].includes(activeTrip.status) && (
-                    <button
-                      type="button"
-                      disabled={tripActionBusy}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        void handleCancelActiveTrip();
-                      }}
-                      className="w-full min-h-[44px] bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs sm:text-sm rounded-xl transition-colors disabled:opacity-60"
-                    >
-                      {tripActionBusy ? 'Cancelling Ride...' : 'Cancel Ride Permanently'}
-                    </button>
-                  )}
-
-                  {activeTrip.status === 'completed' && !activeTrip.paidMarkedByDriver && (
-                    <div className="space-y-2 pt-1">
-                      <p className="text-xs font-bold text-blue-950">
-                        Collect K{activeTrip.priceZmw} directly from customer & mark payment:
-                      </p>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleMarkPaid('cash')}
-                          className="min-h-[44px] bg-blue-900 hover:bg-blue-950 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5"
-                        >
-                          <RealIcon name="cash" alt="Cash" className="w-5 h-5" />
-                          Paid - Cash
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleMarkPaid('momo')}
-                          className="min-h-[44px] bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5"
-                        >
-                          <RealIcon name="phone" alt="MoMo" className="w-5 h-5" />
-                          Paid - MoMo
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
+                <DriverAcceptanceControlPanel
+                  panelRef={acceptanceControlPanelRef}
+                  activeTrip={activeTrip}
+                  driverCoords={currentDriverCoords}
+                  customerCoords={livePassengerCoords}
+                  customerHasLiveGps={customerHasLiveGps}
+                  dropoffCoords={activeDropoffCoords}
+                  driverGpsStatus={gpsStatus}
+                  gpsAccuracyMeters={gpsAccuracyMeters}
+                  driverSpeedKmh={driverSpeedKmh}
+                  scanningGps={scanningGps}
+                  pickupEtaMins={driverPickupEtaMins ?? activeTrip?.pickupEtaMins ?? 1}
+                  pickupDistanceKm={driverPickupDistanceKm}
+                  destinationEtaMins={driverDestinationRouteSummary.durationMins}
+                  destinationDistanceKm={driverDestinationRouteSummary.distanceKm}
+                  routeMetrics={routeMetrics}
+                  pickupLandmarks={pickupLandmarks}
+                  pickupCommandBusy={pickupCommandBusy}
+                  tripActionBusy={tripActionBusy}
+                  navStartSignal={navStartSignal}
+                  navEndSignal={navEndSignal}
+                  onSyncGps={() => scanDriverGps(true)}
+                  onNavigate={handleDriverNavigateAction}
+                  onPickUpCustomer={() => void handleDriverPickupCommand('go_pick_customer')}
+                  onStartTrip={() => void handleAdvanceTrip('in_progress')}
+                  onCompleteTrip={() => void handleAdvanceTrip('completed')}
+                  onCancelTrip={() => void handleCancelActiveTrip()}
+                  onMarkPaid={(method) => void handleMarkPaid(method)}
+                  onNavigationStateChange={setVoiceNavActive}
+                />
               ) : (
                 !incomingOffer && (
                   <div className="border border-blue-200 rounded-2xl p-3.5 bg-blue-50/40 space-y-3">

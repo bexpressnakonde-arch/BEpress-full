@@ -110,6 +110,13 @@ import {
 } from '../utils/rideDispatchController';
 import { useResolvedMapCartography } from '../hooks/useMapCartography';
 import { computeEmbeddedRoadRoute, type MapRouteObjectRef } from '../utils/embeddedRoadRouter';
+import {
+  RIDE_SESSION_CANCELLED_EVENT,
+  clearCustomerRideSessionStorage,
+  getStoredCustomerRideId,
+  isRidePermanentlyCancelled,
+  markRidePermanentlyCancelled,
+} from '../utils/rideSessionGuard';
 
 interface CustomerViewProps {
   user: User | null;
@@ -161,6 +168,7 @@ export function CustomerView({
   const [rideActionBusy, setRideActionBusy] = useState(false);
   const activeRideIdRef = useRef<string | null>(null);
   const cancelledRideIdsRef = useRef<Set<string>>(new Set());
+  const spokenAcceptedRideIdsRef = useRef<Map<string, number>>(new Map());
   const [customerNavStartSignal, setCustomerNavStartSignal] = useState(0);
   const [customerNavEndSignal, setCustomerNavEndSignal] = useState(0);
   const [arrivalCongratulation, setArrivalCongratulation] = useState<string | null>(null);
@@ -317,21 +325,42 @@ export function CustomerView({
     trackedActiveRideIdRef.current = trackedActiveRideId;
   }, [trackedActiveRideId]);
 
-  // Restore last active ride ID from sessionStorage on reload so newly booked rides never disappear
+  // Restore last active ride ID from sessionStorage on reload — skipping any permanently cancelled ride
   useEffect(() => {
     if (!user) {
       setTrackedActiveRideId(null);
       return;
     }
-    try {
-      const saved = window.sessionStorage.getItem(`bexpress_customer_active_ride_${user.uid}`);
-      if (saved) {
-        setTrackedActiveRideId(saved);
-      }
-    } catch {
-      // Non-fatal
-    }
+    const saved = getStoredCustomerRideId(user.uid);
+    setTrackedActiveRideId(saved);
   }, [user]);
+
+  // Listen for cross-component/tab permanent ride cancellations so cancelled sessions terminate immediately
+  useEffect(() => {
+    const onRideCancelled = (event: Event) => {
+      const detail = (event as CustomEvent<{ rideId?: string | null }>).detail;
+      const cancelledId = detail?.rideId;
+      if (!cancelledId) return;
+      cancelledRideIdsRef.current.add(cancelledId);
+      spokenAcceptedRideIdsRef.current.delete(cancelledId);
+      if (
+        activeRideIdRef.current === cancelledId ||
+        trackedActiveRideIdRef.current === cancelledId
+      ) {
+        activeRideIdRef.current = null;
+        trackedActiveRideIdRef.current = null;
+        prevRideStatusRef.current = null;
+        setTrackedActiveRideId(null);
+        setActiveRide((prev) => (prev?.id === cancelledId ? null : prev));
+        clearCustomerRideSessionStorage(userRef.current?.uid);
+        stopVoiceNavigation();
+        setVoiceNavActive(false);
+        setRideAcceptedNotice(null);
+      }
+    };
+    window.addEventListener(RIDE_SESSION_CANCELLED_EVENT, onRideCancelled);
+    return () => window.removeEventListener(RIDE_SESSION_CANCELLED_EVENT, onRideCancelled);
+  }, []);
 
   useEffect(() => {
     userRef.current = user;
@@ -709,20 +738,77 @@ export function CustomerView({
       trackedActiveRideIdRef.current = null;
       const targetUid = uid || userRef.current?.uid;
       if (targetUid) {
-        try {
-          window.sessionStorage.removeItem(`bexpress_customer_active_ride_${targetUid}`);
-        } catch {
-          // Non-fatal
+        clearCustomerRideSessionStorage(targetUid);
+      }
+    },
+    []
+  );
+
+  // Sweeps any lingering pending/searching/offered/accepted/arriving rides owned by this customer
+  // so cancelling a trip or starting a brand-new booking NEVER resurrects an old ride.
+  const terminateAllStaleCustomerRides = useCallback(
+    async (uid: string, excludeRideId?: string) => {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'rides'), where('customerId', '==', uid), limit(30))
+        );
+        const staleStatuses = new Set(['pending', 'searching', 'offered', 'accepted', 'arriving']);
+        const tasks: Promise<unknown>[] = [];
+        for (const docSnap of snap.docs) {
+          if (excludeRideId && docSnap.id === excludeRideId) continue;
+          const data = docSnap.data() as Partial<RideRecord>;
+          if (!data.status || !staleStatuses.has(data.status)) continue;
+          cancelledRideIdsRef.current.add(docSnap.id);
+          spokenAcceptedRideIdsRef.current.delete(docSnap.id);
+          markRidePermanentlyCancelled(docSnap.id, uid);
+          const isUnaccepted =
+            !data.driverId && ['pending', 'searching', 'offered'].includes(data.status);
+          tasks.push(
+            updateDoc(doc(db, 'rides', docSnap.id), {
+              status: 'cancelled',
+              currentOfferDriverId: '',
+              offerExpiresAt: 0,
+              notificationSent: true,
+              updatedAt: serverTimestamp(),
+            }).catch(async () => {
+              if (isUnaccepted) {
+                try {
+                  await deleteDoc(doc(db, 'rides', docSnap.id));
+                } catch {
+                  // Ignore already-deleted or closed docs
+                }
+              }
+            })
+          );
         }
+        if (tasks.length > 0) {
+          await Promise.allSettled(tasks);
+        }
+      } catch {
+        // Non-fatal: local persistent cancellation guard still protects the UI
       }
     },
     []
   );
 
   // Direct authoritative listener on the currently booked/tracked ride document so new bookings
-  // never get dropped by Firestore list query limits or sorting latency.
+  // never get dropped by Firestore list query limits or sorting latency, while cancelled rides
+  // are immediately and permanently terminated.
   useEffect(() => {
     if (!user || !trackedActiveRideId) return;
+    if (
+      cancelledRideIdsRef.current.has(trackedActiveRideId) ||
+      isRidePermanentlyCancelled(trackedActiveRideId, user.uid)
+    ) {
+      clearTrackedRideSession(user.uid);
+      if (activeRideIdRef.current === trackedActiveRideId) {
+        activeRideIdRef.current = null;
+        prevRideStatusRef.current = null;
+        setActiveRide(null);
+      }
+      return;
+    }
+
     const rideDocRef = doc(db, 'rides', trackedActiveRideId);
     const activeStatuses = new Set(['searching', 'offered', 'accepted', 'arriving', 'in_progress']);
     const unsub = onSnapshot(
@@ -730,12 +816,16 @@ export function CustomerView({
       (snap) => {
         if (!snap.exists()) {
           const prevId = activeRideIdRef.current;
+          markRidePermanentlyCancelled(trackedActiveRideId, user.uid);
           clearTrackedRideSession(user.uid);
           if (prevId === trackedActiveRideId) {
             activeRideIdRef.current = null;
+            prevRideStatusRef.current = null;
             setActiveRide(null);
             stopVoiceNavigation();
             setVoiceNavActive(false);
+            setCustomerNavEndSignal((prev) => prev + 1);
+            setRideAcceptedNotice(null);
             setDropoff(null);
             setRouteMetrics(null);
             setArrivalCongratulation(null);
@@ -747,22 +837,32 @@ export function CustomerView({
           id: snap.id,
           ...(snap.data() as Omit<RideRecord, 'id'>),
         };
-        if (activeStatuses.has(ride.status) && !cancelledRideIdsRef.current.has(ride.id)) {
+        const isCancelledLocally =
+          cancelledRideIdsRef.current.has(ride.id) || isRidePermanentlyCancelled(ride.id, user.uid);
+
+        if (activeStatuses.has(ride.status) && !isCancelledLocally) {
           activeRideIdRef.current = ride.id;
           setActiveRide(ride);
         } else {
+          if (ride.status === 'cancelled') {
+            cancelledRideIdsRef.current.add(ride.id);
+            markRidePermanentlyCancelled(ride.id, user.uid);
+          }
           const prevId = activeRideIdRef.current;
           clearTrackedRideSession(user.uid);
           if (prevId === ride.id) {
             activeRideIdRef.current = null;
+            prevRideStatusRef.current = null;
+            spokenAcceptedRideIdsRef.current.delete(ride.id);
             setActiveRide(null);
             stopVoiceNavigation();
             setVoiceNavActive(false);
+            setCustomerNavEndSignal((prev) => prev + 1);
             setRouteMetrics(null);
             setArrivalCongratulation(null);
+            setRideAcceptedNotice(null);
             if (ride.status === 'cancelled' && !ride.driverId) {
               // Driver denied & permanently cancelled the unaccepted ride — stay on booking map cleanly
-              setRideAcceptedNotice(null);
               setBoundaryNotice(
                 'Ride request was declined by the driver and permanently cancelled. You can book a new ride anytime.'
               );
@@ -822,7 +922,10 @@ export function CustomerView({
 
         const activeStatuses = new Set(['searching', 'offered', 'accepted', 'arriving', 'in_progress']);
         const latestActive = sorted.find(
-          (ride) => activeStatuses.has(ride.status) && !cancelledRideIdsRef.current.has(ride.id)
+          (ride) =>
+            activeStatuses.has(ride.status) &&
+            !cancelledRideIdsRef.current.has(ride.id) &&
+            !isRidePermanentlyCancelled(ride.id, user.uid)
         );
 
         const prevId = activeRideIdRef.current;
@@ -842,24 +945,36 @@ export function CustomerView({
             }
           }
         } else {
-          // If a directly-tracked ride is still being observed by its dedicated doc listener
+          // If a directly-tracked NON-CANCELLED ride is still being observed by its dedicated doc listener
           // and is NOT present in this list snapshot yet, defer to the direct doc listener.
           const trackedId = trackedActiveRideIdRef.current;
-          if (trackedId && !sorted.some((r) => r.id === trackedId)) {
+          if (
+            trackedId &&
+            !cancelledRideIdsRef.current.has(trackedId) &&
+            !isRidePermanentlyCancelled(trackedId, user.uid) &&
+            !sorted.some((r) => r.id === trackedId)
+          ) {
             return;
           }
           setActiveRide(null);
           clearTrackedRideSession(user.uid);
           if (prevId) {
             activeRideIdRef.current = null;
+            prevRideStatusRef.current = null;
+            spokenAcceptedRideIdsRef.current.delete(prevId);
             const endedRide = sorted.find((r) => r.id === prevId);
+            if (endedRide?.status === 'cancelled') {
+              cancelledRideIdsRef.current.add(prevId);
+              markRidePermanentlyCancelled(prevId, user.uid);
+            }
             stopVoiceNavigation();
             setVoiceNavActive(false);
+            setCustomerNavEndSignal((prev) => prev + 1);
             setRouteMetrics(null);
             setArrivalCongratulation(null);
+            setRideAcceptedNotice(null);
             setCancelledRideToRate(null);
             if (endedRide?.status === 'cancelled' && !endedRide.driverId) {
-              setRideAcceptedNotice(null);
               setBoundaryNotice(
                 'Ride request was declined by the driver and permanently cancelled. You can book a new ride anytime.'
               );
@@ -896,7 +1011,6 @@ export function CustomerView({
           ? 'motorbike'
           : 'taxi car';
 
-    // 0. Driver clicked ACCEPT -> show accepted status & initial pickup ETA from custom map roads/objects
     const customMapObjects: MapRouteObjectRef[] = [
       ...(Array.isArray(cartography?.buildings)
         ? cartography.buildings.map((b) => ({ name: b?.name, lat: b?.lat, lng: b?.lng }))
@@ -906,70 +1020,10 @@ export function CustomerView({
         : []),
     ];
 
-    if (currentStatus === 'accepted' && prevStatus !== 'accepted') {
-      const driverPos =
-        liveOnlineDriversRef.current.find((d) => d.uid === activeRide.driverId) ||
-        onlineDrivers.find((d) => d.uid === activeRide.driverId);
-      const roadEstimate = driverPos
-        ? computeEmbeddedRoadRoute(
-            { lat: driverPos?.lat, lng: driverPos?.lng },
-            { lat: activeRide?.pickupLat, lng: activeRide?.pickupLng },
-            cartography?.roads ?? [],
-            {
-              vehicleType: activeRide?.driverVehicleType || driverPos?.vehicleType || 'car',
-              destinationName: activeRide?.pickupName || 'Pickup Location',
-              mapObjects: customMapObjects,
-            }
-          )
-        : null;
-      const driverReportedEta =
-        typeof activeRide?.pickupEtaMins === 'number' &&
-        Number.isFinite(activeRide.pickupEtaMins) &&
-        activeRide.pickupEtaMins > 0
-          ? Math.max(1, Math.round(activeRide.pickupEtaMins))
-          : null;
-      const driverReportedDist =
-        typeof activeRide?.pickupDistanceKm === 'number' &&
-        Number.isFinite(activeRide.pickupDistanceKm) &&
-        activeRide.pickupDistanceKm >= 0
-          ? activeRide.pickupDistanceKm
-          : null;
-      const etaMins =
-        driverReportedEta ??
-        Math.max(1, Math.round(roadEstimate?.durationMins ?? 2));
-      if (roadEstimate) {
-        setRouteMetrics({
-          distanceKm: driverReportedDist ?? roadEstimate.distanceKm,
-          durationMins: etaMins,
-          source: roadEstimate.snappedToEmbeddedNetwork ? 'google_routes' : 'direct_estimate',
-          steps: roadEstimate.steps,
-        });
-      } else {
-        setRouteMetrics(null);
-      }
-      const driverLabel = activeRide?.driverName || 'Your driver';
-      const acceptTransition = buildAcceptDispatchTransition({
-        driverName: driverLabel,
-        pickupName: activeRide?.pickupName || 'Pickup Location',
-        etaMins,
-      });
-      setRideAcceptedNotice(acceptTransition.passengerNotification.body);
-      setVoiceNavActive(acceptTransition.navigationEnabled);
-      setCustomerNavStartSignal((prev) => prev + 1);
-      if (prevStatus !== null) {
-        triggerPassengerBrowserNotification(
-          acceptTransition.passengerNotification,
-          `bexpress-accepted-${activeRide.id}`,
-          activeRide.driverPhoto || undefined
-        );
-        speakApproachingDriver(vehicleLabel, driverLabel, etaMins, true);
-      }
-    }
-
-    // 0b. Driver selected "Go Pick Customer" or "Start Navigation Route" (status -> 'arriving')
-    // Recalculate/sync exact pickup minutes and immediately notify customer:
-    // "The driver will arrive for pickup in X minutes"
-    if (currentStatus === 'arriving' && prevStatus !== 'arriving') {
+    // 0. Driver accepted or started pickup navigation ('accepted' | 'arriving'):
+    //    Calculate exact drive time & trigger the voiceover:
+    //    "Driver accepted your request, arriving in [X] minutes."
+    if (currentStatus === 'accepted' || currentStatus === 'arriving') {
       const driverPos =
         liveOnlineDriversRef.current.find((d) => d.uid === activeRide.driverId) ||
         onlineDrivers.find((d) => d.uid === activeRide.driverId);
@@ -1001,34 +1055,58 @@ export function CustomerView({
         driverReportedEta ??
         Math.max(1, Math.round(roadEstimate?.durationMins ?? 2));
       const distKm = driverReportedDist ?? roadEstimate?.distanceKm;
-      if (roadEstimate || driverReportedEta !== null) {
-        setRouteMetrics({
-          distanceKm: distKm ?? 0,
-          durationMins: etaMins,
-          source: roadEstimate?.snappedToEmbeddedNetwork ? 'google_routes' : 'direct_estimate',
-          steps: roadEstimate?.steps ?? [],
-        });
+
+      if (prevStatus !== currentStatus || !routeMetrics) {
+        if (roadEstimate || driverReportedEta !== null) {
+          setRouteMetrics({
+            distanceKm: distKm ?? 0,
+            durationMins: etaMins,
+            source: roadEstimate?.snappedToEmbeddedNetwork ? 'google_routes' : 'direct_estimate',
+            steps: roadEstimate?.steps ?? [],
+          });
+        }
       }
+
       const driverLabel = activeRide?.driverName || 'Your driver';
-      const enRouteTransition = buildPickupEnRouteTransition({
-        driverName: driverLabel,
-        pickupName: activeRide?.pickupName || 'Pickup Location',
-        etaMins,
-        distanceKm: distKm,
-      });
-      setRideAcceptedNotice(enRouteTransition.passengerNotification.body);
+      const transition =
+        currentStatus === 'arriving'
+          ? buildPickupEnRouteTransition({
+              driverName: driverLabel,
+              pickupName: activeRide?.pickupName || 'Pickup Location',
+              etaMins,
+              distanceKm: distKm,
+            })
+          : buildAcceptDispatchTransition({
+              driverName: driverLabel,
+              pickupName: activeRide?.pickupName || 'Pickup Location',
+              etaMins,
+            });
+      setRideAcceptedNotice(transition.passengerNotification.body);
       setVoiceNavActive(true);
-      setCustomerNavStartSignal((prev) => prev + 1);
-      if (prevStatus !== null) {
+
+      const lastSpokenEta = spokenAcceptedRideIdsRef.current.get(activeRide.id);
+      const justAcceptedNow =
+        prevStatus !== 'accepted' && prevStatus !== 'arriving' && prevStatus !== null;
+      const neverSpokenForThisRide = lastSpokenEta === undefined;
+      const driverUpdatedEta =
+        lastSpokenEta !== undefined &&
+        driverReportedEta !== null &&
+        driverReportedEta !== lastSpokenEta;
+
+      if (justAcceptedNow || neverSpokenForThisRide || driverUpdatedEta) {
+        spokenAcceptedRideIdsRef.current.set(activeRide.id, etaMins);
+        setCustomerNavStartSignal((prev) => prev + 1);
         triggerPassengerBrowserNotification(
-          enRouteTransition.passengerNotification,
-          `bexpress-pickup-eta-${activeRide.id}-${etaMins}`,
+          transition.passengerNotification,
+          `bexpress-accepted-${activeRide.id}-${etaMins}`,
           activeRide.driverPhoto || undefined
         );
         speakApproachingDriver(vehicleLabel, driverLabel, etaMins, true);
-        window.setTimeout(() => {
-          customerMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }, 240);
+        if (justAcceptedNow) {
+          window.setTimeout(() => {
+            customerMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 240);
+        }
       }
     }
 
@@ -1900,6 +1978,19 @@ export function CustomerView({
     const now = Date.now();
     setRequestBusy(true);
 
+    // Clean state machine reset BEFORE initiating a new booking:
+    // Clear all cached/stale session keys and sweep-cancel any orphaned rides for this customer
+    // so initiating a new booking NEVER loops back a previously cancelled ride.
+    activeRideIdRef.current = null;
+    prevRideStatusRef.current = null;
+    clearTrackedRideSession(user.uid);
+    stopVoiceNavigation();
+    setVoiceNavActive(false);
+    setRideAcceptedNotice(null);
+    setArrivalCongratulation(null);
+    setCancelledRideToRate(null);
+    await terminateAllStaleCustomerRides(user.uid);
+
     // Run fresh travel-time proximity allocation before dispatching the ride
     let nearestDriver: DriverPublic | null = null;
     try {
@@ -2045,6 +2136,7 @@ export function CustomerView({
       // Immediately track & display the newly initiated ride so UI never stalls or drops past query limits
       activeRideIdRef.current = createdRideRef.id;
       trackedActiveRideIdRef.current = createdRideRef.id;
+      prevRideStatusRef.current = newRideBase.status;
       setTrackedActiveRideId(createdRideRef.id);
       try {
         window.sessionStorage.setItem(
@@ -2078,7 +2170,13 @@ export function CustomerView({
     setRideActionBusy(true);
     setActionError(null);
     const rideId = activeRide.id;
+    const customerUid = user?.uid;
+
+    // 1. Permanently lock out this ride ID in memory, sessionStorage, and localStorage
     cancelledRideIdsRef.current.add(rideId);
+    spokenAcceptedRideIdsRef.current.delete(rideId);
+    markRidePermanentlyCancelled(rideId, customerUid);
+
     const assignedDriverSnapshot = activeRide.driverId
       ? {
           id: activeRide.id,
@@ -2099,14 +2197,20 @@ export function CustomerView({
       !activeRide.driverId &&
       ['pending', 'searching', 'offered'].includes(activeRide.status);
 
-    try {
-      activeRideIdRef.current = null;
-      clearTrackedRideSession(user?.uid);
-      stopVoiceNavigation();
-      setVoiceNavActive(false);
-      setRideAcceptedNotice(null);
+    // 2. Synchronously terminate the active local booking session so UI resets cleanly right away
+    activeRideIdRef.current = null;
+    prevRideStatusRef.current = null;
+    clearTrackedRideSession(customerUid);
+    stopVoiceNavigation();
+    setVoiceNavActive(false);
+    setCustomerNavEndSignal((prev) => prev + 1);
+    setRideAcceptedNotice(null);
+    setActiveRide(null);
+    setRouteMetrics(null);
+    setArrivalCongratulation(null);
 
-      // Immediately clear local UI for responsive mobile feedback, while persisting cancellation to Firestore
+    try {
+      // 3. Persist permanent cancellation to Firestore (with direct delete fallback for unaccepted pending rides)
       try {
         await updateDoc(doc(db, 'rides', rideId), {
           status: 'cancelled',
@@ -2116,13 +2220,12 @@ export function CustomerView({
           updatedAt: serverTimestamp(),
         });
       } catch (updateErr) {
-        // Fallback: for pending/searching/offered rides, delete the ride document directly so driver alerts stop immediately
         if (isUnacceptedPending) {
           try {
             await deleteDoc(doc(db, 'rides', rideId));
           } catch (deleteErr) {
             const delMsg = deleteErr instanceof Error ? deleteErr.message.toLowerCase() : '';
-            if (!delMsg.includes('not-found')) {
+            if (!delMsg.includes('not-found') && !delMsg.includes('permission')) {
               throw deleteErr;
             }
           }
@@ -2134,32 +2237,26 @@ export function CustomerView({
         }
       }
 
-      setActiveRide(null);
-      setRouteMetrics(null);
-      setArrivalCongratulation(null);
-      if (assignedDriverSnapshot) {
-        setDropoff(null);
+      // 4. Sweep any other lingering stale rides for this customer so a future booking NEVER loops an old ride
+      if (customerUid) {
+        await terminateAllStaleCustomerRides(customerUid, rideId);
       }
 
-      // If a driver had already been assigned (during pickup or en route / near destination),
-      // immediately show the Rate Your Driver notice before returning home.
-      // If cancelled while still pending before driver acceptance, reset cleanly back to the booking screen.
       if (assignedDriverSnapshot) {
+        setDropoff(null);
         setSelectedRating(5);
         setRatingComment('');
         setCancelledRideToRate(assignedDriverSnapshot);
       } else {
-        setBoundaryNotice('Ride request cancelled. You can adjust your destination or book again.');
+        setBoundaryNotice('Ride request cancelled cleanly. You can adjust your destination or book a new ride.');
       }
     } catch (err) {
-      cancelledRideIdsRef.current.delete(rideId);
-      activeRideIdRef.current = rideId;
       console.error('Cancel ride failed:', err);
-      setActionError('Could not cancel the ride right now. Please tap cancel again.');
+      setActionError('Ride session closed locally. Check your connection if retrying a new booking.');
     } finally {
       setRideActionBusy(false);
     }
-  }, [activeRide, rideActionBusy, clearTrackedRideSession, user?.uid]);
+  }, [activeRide, rideActionBusy, clearTrackedRideSession, terminateAllStaleCustomerRides, user?.uid]);
 
   const handleSubmitCancelledRating = useCallback(async () => {
     if (!cancelledRideToRate || ratingSubmitting) return;
