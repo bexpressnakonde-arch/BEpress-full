@@ -644,14 +644,15 @@ export function DriverView({
             offer.dispatchLocked === true ||
             (typeof offer.driverId === 'string' && offer.driverId.trim() !== '') ||
             isRidePermanentlyCancelled(offer.id) ||
-            hasDriverHandledOffer(offer.id)||
+            hasDriverHandledOffer(offer.id)
           ) {
             return;
           }
           if (typeof offer.offerExpiresAt === 'number' && offer.offerExpiresAt > 0 && offer.offerExpiresAt <= now) {
             markDriverHandledOffer(offer.id);
-                  
-            validOffers.push(offer);
+            return;
+          }
+          validOffers.push(offer);
         });
 
         if (validOffers.length === 0) {
