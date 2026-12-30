@@ -8,9 +8,8 @@ import {
   serverTimestamp,
   updateDoc,
   where,
-  writeBatch,
 } from 'firebase/firestore';
-import { NAKONDE_CENTER, haversineKm } from '../data/nakondePlaces';
+import { NAKONDE_CENTER } from '../data/nakondePlaces';
 import { db } from '../firebase';
 import type {
   DriverProfile,
@@ -19,16 +18,22 @@ import type {
   RouteMetrics,
   VehicleType,
 } from '../types';
-import { computeBearingDegrees, distanceBetweenMeters, normalizeGeoCoord } from './phoneLocation';
+import { computeGeodeticDistanceKm, computeGeodeticDistanceMeters } from './geodetic';
+import { computeBearingDegrees, normalizeGeoCoord } from './phoneLocation';
 
 const CANCELLED_RIDE_IDS_KEY = 'bexpress_cancelled_ride_ids_v2';
 const ACTIVE_RIDE_SESSION_KEY = 'bexpress_active_ride_session_v2';
 const HANDLED_DRIVER_OFFERS_KEY = 'bexpress_handled_driver_offers_v2';
 const NOTIFIED_DRIVER_OFFERS_KEY = 'bexpress_notified_driver_offers_v2';
 const CUSTOMER_ANNOUNCED_ACCEPT_KEY = 'bexpress_customer_announced_accept_v2';
+const RECOVERY_SNAPSHOT_KEY_PREFIX = 'bexpress_ride_recovery_snapshot_v1_';
+const PENDING_TRANSITIONS_STORAGE_KEY = 'bexpress_pending_ride_transitions_v1';
+
+export const RIDE_CANCELLED_EVENT_NAME = 'bexpress:ride-cancelled';
 
 const LEGACY_STORAGE_KEYS_TO_PURGE = [
   ACTIVE_RIDE_SESSION_KEY,
+  PENDING_TRANSITIONS_STORAGE_KEY,
   'bexpress_active_ride',
   'bexpress_active_ride_id',
   'bexpress_pending_ride',
@@ -106,8 +111,9 @@ export function isRidePermanentlyCancelled(rideId?: string | null): boolean {
 }
 
 /**
- * Permanently tombstones a ride ID across memory, localStorage, and sessionStorage
- * AND wipes any cached active/pending booking keys so a cancelled ride can never loop back.
+ * Permanently tombstones a ride ID across memory, localStorage, and sessionStorage,
+ * wipes any cached active/pending booking keys & recovery snapshots, and dispatches a
+ * synchronous window event so all mounted views drop the cancelled ride in the same tick.
  */
 export function markRidePermanentlyCancelled(rideId?: string | null): void {
   const clean = typeof rideId === 'string' ? rideId.trim() : '';
@@ -119,13 +125,66 @@ export function markRidePermanentlyCancelled(rideId?: string | null): void {
     readIdSetFromStorage(HANDLED_DRIVER_OFFERS_KEY, memoryHandledDriverOffers);
     memoryHandledDriverOffers.add(clean);
     persistIdSetToStorage(HANDLED_DRIVER_OFFERS_KEY, memoryHandledDriverOffers);
+
+    // Strip any queued offline transitions specifically targeting this cancelled ride
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage?.getItem(PENDING_TRANSITIONS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            const filtered = parsed.filter(
+              (item) => item && typeof item.rideId === 'string' && item.rideId !== clean
+            );
+            if (filtered.length === 0) {
+              window.localStorage.removeItem(PENDING_TRANSITIONS_STORAGE_KEY);
+            } else {
+              window.localStorage.setItem(PENDING_TRANSITIONS_STORAGE_KEY, JSON.stringify(filtered));
+            }
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
   }
   clearActiveRideBrowserStorage();
+
+  if (clean && typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(
+        new CustomEvent(RIDE_CANCELLED_EVENT_NAME, { detail: { rideId: clean } })
+      );
+    } catch {
+      // Non-fatal
+    }
+  }
 }
 
 /**
- * Purges all cached active or pending booking session keys across localStorage and sessionStorage
- * without erasing permanent cancellation tombstones.
+ * Subscribes to synchronous in-app ride cancellation broadcasts so global monitors
+ * immediately drop cancelled rides without waiting for Firestore snapshot round-trips.
+ */
+export function subscribeToRideCancellationEvents(
+  listener: (rideId: string) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handler = (ev: Event) => {
+    const rideId = (ev as CustomEvent<{ rideId?: string }>)?.detail?.rideId;
+    if (typeof rideId === 'string' && rideId.trim()) {
+      listener(rideId.trim());
+    }
+  };
+  window.addEventListener(RIDE_CANCELLED_EVENT_NAME, handler);
+  return () => {
+    window.removeEventListener(RIDE_CANCELLED_EVENT_NAME, handler);
+  };
+}
+
+/**
+ * Purges all cached active or pending booking session keys, queued offline transitions,
+ * and recovery snapshots across localStorage and sessionStorage without erasing permanent
+ * cancellation tombstones.
  */
 export function clearActiveRideBrowserStorage(): void {
   if (typeof window === 'undefined') return;
@@ -137,6 +196,20 @@ export function clearActiveRideBrowserStorage(): void {
       } catch {
         // Ignore storage restrictions
       }
+    }
+    try {
+      const recoveryKeys: string[] = [];
+      for (let i = 0; i < storage.length; i += 1) {
+        const k = storage.key(i);
+        if (k && k.startsWith(RECOVERY_SNAPSHOT_KEY_PREFIX)) {
+          recoveryKeys.push(k);
+        }
+      }
+      for (const k of recoveryKeys) {
+        storage.removeItem(k);
+      }
+    } catch {
+      // Ignore storage restrictions
     }
   }
 }
@@ -198,10 +271,22 @@ export function markCustomerAnnouncedAcceptance(rideId?: string | null): void {
   persistIdSetToStorage(CUSTOMER_ANNOUNCED_ACCEPT_KEY, memoryCustomerAnnouncedRides);
 }
 
+const ACTIVE_RIDE_STATUS_LIST = [
+  'pending',
+  'searching',
+  'offered',
+  'assigned',
+  'accepted',
+  'arriving',
+  'picked_up',
+  'in_progress',
+] as const;
+
 /**
  * Terminates ALL lingering non-terminal bookings in Firestore for a customer
  * (except an optional newly created ride ID) so a fresh booking never collides with
  * or loops back a previously cancelled or abandoned request.
+ * Filters strictly by active statuses so historical completed/cancelled trips never push active docs past limit().
  */
 export async function terminateCustomerStaleBookings(
   customerId: string,
@@ -215,7 +300,12 @@ export async function terminateCustomerStaleBookings(
 
   try {
     const snap = await getDocs(
-      query(collection(db, 'rides'), where('customerId', '==', cleanUid), limit(25))
+      query(
+        collection(db, 'rides'),
+        where('customerId', '==', cleanUid),
+        where('status', 'in', [...ACTIVE_RIDE_STATUS_LIST]),
+        limit(25)
+      )
     );
 
     const pendingDocs = snap.docs.filter((docSnap) => {
@@ -226,19 +316,30 @@ export async function terminateCustomerStaleBookings(
 
     if (pendingDocs.length === 0) return [];
 
-    const batch = writeBatch(db);
-    for (const docSnap of pendingDocs) {
-      markRidePermanentlyCancelled(docSnap.id);
-      terminatedIds.push(docSnap.id);
-      batch.update(doc(db, 'rides', docSnap.id), {
-        status: 'cancelled',
-        currentOfferDriverId: '',
-        offerExpiresAt: 0,
-        notificationSent: true,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
+    // Terminate each stale booking independently so one already-terminal doc cannot abort the rest
+    await Promise.allSettled(
+      pendingDocs.map(async (docSnap) => {
+        const data = docSnap.data() as Partial<RideRecord>;
+        const isPreAcceptance =
+          data?.status === 'pending' || data?.status === 'searching' || data?.status === 'offered';
+        markRidePermanentlyCancelled(docSnap.id);
+        terminatedIds.push(docSnap.id);
+        try {
+          await updateDoc(doc(db, 'rides', docSnap.id), {
+            status: 'cancelled',
+            currentOfferDriverId: '',
+            offerExpiresAt: 0,
+            dispatchLocked: false,
+            notificationSent: true,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          if (isPreAcceptance) {
+            await deleteDoc(doc(db, 'rides', docSnap.id)).catch(() => {});
+          }
+        }
+      })
+    );
   } catch (err) {
     console.warn('Stale customer booking sweep encountered a non-fatal error:', err);
   }
@@ -261,7 +362,7 @@ export async function terminateRidePermanently(params: {
     return;
   }
 
-  // 1. Immediately tombstone locally so real-time snapshots cannot re-hydrate the cancelled ride
+  // 1. Immediately tombstone locally, wipe caches/recovery snapshots, & broadcast cancellation
   markRidePermanentlyCancelled(ride.id);
 
   // 2. Persist permanent cancellation to Firestore using the exact role-permitted keys
@@ -290,8 +391,9 @@ export async function terminateRidePermanently(params: {
         throw updateErr;
       }
     }
-    // Also sweep any lingering pending/searching/offered ghost bookings for this customer (non-blocking)
+    // Also sweep any lingering pending/searching/offered/active ghost bookings for this customer
     await terminateCustomerStaleBookings(ride.customerId, ride.id).catch(() => {});
+    clearActiveRideBrowserStorage();
     return;
   }
 
@@ -303,35 +405,38 @@ export async function terminateRidePermanently(params: {
       ? [...existingOffered, driverUid].slice(-20)
       : existingOffered;
 
-  if (isAssignedDriver) {
-    await updateDoc(doc(db, 'rides', ride.id), {
-      status: 'cancelled',
-      currentOfferDriverId: '',
-      dispatchLocked: false,
-      notificationSent: true,
-      updatedAt: serverTimestamp(),
-    });
-  } else {
-    await updateDoc(doc(db, 'rides', ride.id), {
-      status: 'cancelled',
-      currentOfferDriverId: '',
-      offeredDriverIds: nextOffered,
-      notificationSent: true,
-      updatedAt: serverTimestamp(),
-    });
-  }
-
-  // Release the driver's busy flag and revert dispatchStatus back to 'available' in the database
-  if (driverUid) {
-    const releasePayload = {
-      isBusy: false,
-      dispatchStatus: 'available' as const,
-      updatedAt: serverTimestamp(),
-    };
-    await Promise.allSettled([
-      updateDoc(doc(db, 'drivers', driverUid), releasePayload),
-      updateDoc(doc(db, 'drivers_public', driverUid), releasePayload),
-    ]);
+  try {
+    if (isAssignedDriver) {
+      await updateDoc(doc(db, 'rides', ride.id), {
+        status: 'cancelled',
+        currentOfferDriverId: '',
+        dispatchLocked: false,
+        notificationSent: true,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(doc(db, 'rides', ride.id), {
+        status: 'cancelled',
+        currentOfferDriverId: '',
+        offeredDriverIds: nextOffered,
+        notificationSent: true,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } finally {
+    // Always release the driver's busy flag and revert dispatchStatus back to 'available' in the database
+    if (driverUid) {
+      const releasePayload = {
+        isBusy: false,
+        dispatchStatus: 'available' as const,
+        updatedAt: serverTimestamp(),
+      };
+      await Promise.allSettled([
+        updateDoc(doc(db, 'drivers', driverUid), releasePayload),
+        updateDoc(doc(db, 'drivers_public', driverUid), releasePayload),
+      ]);
+    }
+    clearActiveRideBrowserStorage();
   }
 }
 
@@ -447,7 +552,7 @@ export function computeSafeDriveMetrics(
 
   const directMeters =
     safeOrigin && safeDest
-      ? Math.max(0, Math.round(distanceBetweenMeters(safeOrigin, safeDest)))
+      ? Math.max(0, Math.round(computeGeodeticDistanceMeters(safeOrigin, safeDest)))
       : null;
 
   // Zero-minute ETA once driver enters the designated pickup zone
@@ -506,7 +611,7 @@ export function computeSafeDriveMetrics(
     };
   }
 
-  const rawKm = haversineKm(safeOrigin, safeDest);
+  const rawKm = computeGeodeticDistanceKm(safeOrigin, safeDest);
   const straightKm = Math.max(0.05, Number.isFinite(rawKm) ? rawKm : 0.05);
   // Apply realistic Nakonde road-network factor (~1.28x straight line)
   const roadKm = Math.max(0.1, Number(safeFormatNumber(straightKm * 1.28, 1, '0.1')));
@@ -547,7 +652,7 @@ export function computeSafePassengerProximity(
   const safePickup = extractRidePointCoord(ride, 'pickup');
   if (!safeDriver || !safePickup) return null;
 
-  const rawMeters = distanceBetweenMeters(safeDriver, safePickup);
+  const rawMeters = computeGeodeticDistanceMeters(safeDriver, safePickup);
   const distanceMeters = Number.isFinite(rawMeters) && rawMeters >= 0 ? Math.round(rawMeters) : 0;
   const status: 'immediate' | 'approaching' | 'distant' =
     distanceMeters <= 120 ? 'immediate' : distanceMeters <= 500 ? 'approaching' : 'distant';

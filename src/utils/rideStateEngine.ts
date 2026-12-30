@@ -266,7 +266,7 @@ export async function reDispatchTimedOutOfferAtomically(params: {
   freeDrivers: DriverPublic[];
 }): Promise<'reassigned' | 'searching' | 'skipped'> {
   const { rideId, customerId, freeDrivers } = params;
-  if (!rideId || !customerId) return 'skipped';
+  if (!rideId || !customerId || isRidePermanentlyCancelled(rideId)) return 'skipped';
 
   const rideRef = doc(db, 'rides', rideId);
   try {
@@ -374,7 +374,7 @@ export async function dispatchSearchingRideAtomically(params: {
   tier?: DispatchEscalationTier;
 }> {
   const { rideId, customerId, freeDrivers } = params;
-  if (!rideId || !customerId || freeDrivers.length === 0) {
+  if (!rideId || !customerId || freeDrivers.length === 0 || isRidePermanentlyCancelled(rideId)) {
     return { outcome: 'skipped' };
   }
 
@@ -574,6 +574,17 @@ function writePendingTransitions(list: QueuedRideTransition[]): void {
   }
 }
 
+export function purgeQueuedTransitionsForRide(rideId?: string | null): void {
+  if (typeof window === 'undefined') return;
+  const clean = typeof rideId === 'string' ? rideId.trim() : '';
+  if (!clean) {
+    writePendingTransitions([]);
+    return;
+  }
+  const filtered = readPendingTransitions().filter((item) => item.rideId !== clean);
+  writePendingTransitions(filtered);
+}
+
 /**
  * Queues a critical ride state transition locally if a network drop interrupts the write,
  * guaranteeing it replays immediately once connectivity returns.
@@ -582,7 +593,7 @@ export function enqueueOfflineRideTransition(
   rideId: string,
   patch: Record<string, unknown>
 ): void {
-  if (!rideId) return;
+  if (!rideId || isRidePermanentlyCancelled(rideId)) return;
   const list = readPendingTransitions();
   list.push({
     id: `${rideId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -608,7 +619,8 @@ export async function flushOfflineRideTransitions(): Promise<number> {
 
   try {
     for (const item of queued) {
-      // Drop stale transitions older than 4 hours
+      // Never replay queued transitions for cancelled rides or stale transitions older than 4 hours
+      if (isRidePermanentlyCancelled(item.rideId)) continue;
       if (now - item.queuedAt > 4 * 60 * 60 * 1000) continue;
       try {
         await updateDoc(doc(db, 'rides', item.rideId), {

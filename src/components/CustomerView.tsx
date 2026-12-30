@@ -109,6 +109,7 @@ import {
   markRidePermanentlyCancelled,
   recordActiveRideSession,
   safeFormatNumber,
+  subscribeToRideCancellationEvents,
   terminateCustomerStaleBookings,
   terminateRidePermanently,
 } from '../utils/rideSessionManager';
@@ -131,6 +132,7 @@ import {
   isPickupPhaseStatus,
   isPreAcceptanceStatus,
   loadRideRecoverySnapshot,
+  purgeQueuedTransitionsForRide,
   reDispatchTimedOutOfferAtomically,
   saveRideRecoverySnapshot,
 } from '../utils/rideStateEngine';
@@ -1215,7 +1217,21 @@ export function CustomerView({
     };
   }, [user?.uid]);
 
-  // Live Customer Active Ride Subscription (strictly ignores permanently cancelled tombstones & never resets on offline cache miss)
+  // Synchronous cancellation sync: immediately drop active booking state if cancelled from any handler
+  useEffect(() => {
+    return subscribeToRideCancellationEvents((cancelledRideId) => {
+      if (prevActiveRideIdRef.current === cancelledRideId) {
+        prevActiveRideIdRef.current = null;
+      }
+      if (lastScrolledPendingRideIdRef.current === cancelledRideId) {
+        lastScrolledPendingRideIdRef.current = null;
+      }
+      setActiveRide((curr) => (curr?.id === cancelledRideId ? null : curr));
+    });
+  }, []);
+
+  // Live Customer Active Ride Subscription (strictly queries ONLY active statuses so historical
+  // completed/cancelled rides never push new bookings past limit() or loop back cancelled rides)
   useEffect(() => {
     if (!user?.uid) {
       setActiveRide(null);
@@ -1234,7 +1250,17 @@ export function CustomerView({
     const q = query(
       collection(db, 'rides'),
       where('customerId', '==', user.uid),
-      limit(25)
+      where('status', 'in', [
+        'pending',
+        'searching',
+        'offered',
+        'assigned',
+        'accepted',
+        'arriving',
+        'picked_up',
+        'in_progress',
+      ]),
+      limit(10)
     );
 
     const unsub = onSnapshot(
@@ -1249,20 +1275,19 @@ export function CustomerView({
           return;
         }
 
-        const allRides = snap.docs
+        const activeRides = snap.docs
           .map((d) => ({
             id: d.id,
             ...(d.data() as Omit<RideRecord, 'id'>),
           }))
+          .filter((r) => isRideStatusActive(r.status) && !isRidePermanentlyCancelled(r.id))
           .sort(
             (a, b) =>
               Math.max(getDocMillis(b.updatedAt), getDocMillis(b.createdAt)) -
               Math.max(getDocMillis(a.updatedAt), getDocMillis(a.createdAt))
           );
 
-        const live = allRides.find(
-          (r) => isRideStatusActive(r.status) && !isRidePermanentlyCancelled(r.id)
-        );
+        const live = activeRides[0] ?? null;
 
         if (live) {
           prevActiveRideIdRef.current = live.id;
@@ -1272,51 +1297,68 @@ export function CustomerView({
           return;
         }
 
-        // No active ride remains: check if our previously tracked ride completed or was cancelled
+        // No active ride remains: inspect the previously tracked ride directly to distinguish completion vs cancellation
         const prevId = prevActiveRideIdRef.current;
+        setActiveRide(null);
+
         if (prevId) {
-          const prevDoc = allRides.find((r) => r.id === prevId);
           prevActiveRideIdRef.current = null;
           clearActiveRideBrowserStorage();
           clearRideRecoverySnapshot('customer', user.uid);
+          purgeQueuedTransitionsForRide(prevId);
 
-          if (prevDoc?.status === 'completed') {
-            stopPassengerArrivalRingtone();
-            closePassengerProximityNotification(prevDoc.id);
-            setPassengerTrackingActive(false);
-            setDriverNearbyBannerActive(false);
-            setVoiceNavActive(false);
-            if (!announcedCompletedIdsRef.current.has(prevDoc.id)) {
-              announcedCompletedIdsRef.current.add(prevDoc.id);
-              setArrivalCongratulation(
-                prevDoc.endedLocationName || prevDoc.dropoffName || 'your destination'
-              );
-              speakNavigationEnd(
-                prevDoc.endedLocationName || prevDoc.dropoffName || 'your destination',
-                true,
-                true
-              );
-            }
-            // Always show the Final Trip Receipt Summary on completion
-            setCompletedRideToRate(prevDoc);
-            setRatingValue(5);
-            setRatingComment('');
-          } else if (prevDoc?.status === 'cancelled') {
-            markRidePermanentlyCancelled(prevDoc.id);
-            stopVoiceNavigation();
-            stopPassengerArrivalRingtone();
-            closePassengerProximityNotification(prevDoc.id);
-            setPassengerTrackingActive(false);
-            setDriverNearbyBannerActive(false);
-            setVoiceNavActive(false);
-            setBoundaryNotice('Ride cancelled. Active navigation cleared — returning home.');
-            setActiveRide(null);
-            onReturnHome?.();
+          if (isRidePermanentlyCancelled(prevId)) {
             return;
           }
-        }
 
-        setActiveRide(null);
+          void getDoc(doc(db, 'rides', prevId))
+            .then((prevSnap) => {
+              if (!prevSnap.exists()) {
+                markRidePermanentlyCancelled(prevId);
+                return;
+              }
+              const prevDoc = {
+                id: prevSnap.id,
+                ...(prevSnap.data() as Omit<RideRecord, 'id'>),
+              };
+              if (prevDoc.status === 'completed') {
+                stopPassengerArrivalRingtone();
+                closePassengerProximityNotification(prevDoc.id);
+                setPassengerTrackingActive(false);
+                setDriverNearbyBannerActive(false);
+                setVoiceNavActive(false);
+                if (!announcedCompletedIdsRef.current.has(prevDoc.id)) {
+                  announcedCompletedIdsRef.current.add(prevDoc.id);
+                  setArrivalCongratulation(
+                    prevDoc.endedLocationName || prevDoc.dropoffName || 'your destination'
+                  );
+                  speakNavigationEnd(
+                    prevDoc.endedLocationName || prevDoc.dropoffName || 'your destination',
+                    true,
+                    true
+                  );
+                }
+                setCompletedRideToRate(prevDoc);
+                setRatingValue(5);
+                setRatingComment('');
+              } else if (prevDoc.status === 'cancelled') {
+                markRidePermanentlyCancelled(prevDoc.id);
+                stopVoiceNavigation();
+                stopPassengerArrivalRingtone();
+                closePassengerProximityNotification(prevDoc.id);
+                setPassengerTrackingActive(false);
+                setDriverNearbyBannerActive(false);
+                setVoiceNavActive(false);
+                setRouteMetrics(null);
+                setBoundaryNotice('Ride cancelled. Active navigation cleared — returning home.');
+                setActiveRide(null);
+                onReturnHome?.();
+              }
+            })
+            .catch(() => {
+              // Non-fatal: already returned cleanly to idle
+            });
+        }
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'rides')
     );
@@ -1682,7 +1724,17 @@ export function CustomerView({
     setArrivalCongratulation(null);
 
     try {
-      // 1. Permanently terminate any lingering stale bookings & wipe cached storage before creating a new ride
+      // 1. Permanently terminate ANY lingering stale bookings & wipe all cached/pending session state
+      //    before creating a brand-new ride so a prior cancelled ride can never loop back.
+      purgeQueuedTransitionsForRide();
+      clearRideRecoverySnapshot('customer', user.uid);
+      clearActiveRideBrowserStorage();
+      prevActiveRideIdRef.current = null;
+      lastScrolledPendingRideIdRef.current = null;
+      failoverInFlightRef.current = null;
+      searchingDispatchInFlightRef.current = null;
+      syncedPickupRideKeyRef.current = '';
+      setCompletedRideToRate(null);
       await terminateCustomerStaleBookings(user.uid);
       clearActiveRideBrowserStorage();
 
@@ -1838,7 +1890,17 @@ export function CustomerView({
       };
 
       await setDoc(newRideRef, payload);
+      const optimisticNewRide: RideRecord = {
+        ...payload,
+        id: newRideRef.id,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      prevActiveRideIdRef.current = newRideRef.id;
       recordActiveRideSession(newRideRef.id, 'customer');
+      saveRideRecoverySnapshot('customer', user.uid, optimisticNewRide);
+      setActiveRide(optimisticNewRide);
+
       const etaLabel = matchedPickupEtaMins > 0 ? ` · ~${matchedPickupEtaMins} min to reach you` : '';
       setBoundaryNotice(
         firstDriver
@@ -1860,7 +1922,8 @@ export function CustomerView({
   };
 
   // Passenger Permanent Cancellation at ANY Point Prior to Completion:
-  // Immediately terminates the active ride state, clears all HUDs/snapshots without re-dispatch, and redirects home.
+  // Completely terminates the active booking session, purges all cached/pending state so new bookings
+  // never loop the cancelled ride, clears all HUDs/snapshots, and redirects home.
   const handleCancelActiveRide = useCallback(async () => {
     if (!activeRide || cancelBusy) return;
     setCancelBusy(true);
@@ -1873,12 +1936,18 @@ export function CustomerView({
     setDriverNearbyBannerActive(false);
     setDriverAcceptedFlashRideId(null);
     setVoiceNavActive(false);
+    setRouteMetrics(null);
+    setCompletedRideToRate(null);
 
     const rideToCancel = activeRide;
-    // Immediately clear UI state, recovery snapshot, & tombstone locally so HUD clears right away with zero re-dispatch
+    // Immediately tombstone, purge queued transitions & recovery snapshots, reset in-flight refs, & broadcast cancel
     markRidePermanentlyCancelled(rideToCancel.id);
+    purgeQueuedTransitionsForRide(rideToCancel.id);
     prevActiveRideIdRef.current = null;
     lastScrolledPendingRideIdRef.current = null;
+    failoverInFlightRef.current = null;
+    searchingDispatchInFlightRef.current = null;
+    syncedPickupRideKeyRef.current = '';
     clearActiveRideBrowserStorage();
     if (user?.uid) {
       clearRideRecoverySnapshot('customer', user.uid);
@@ -1897,6 +1966,10 @@ export function CustomerView({
       void notifyRideCancelledApi(user, rideToCancel.id, rideToCancel.driverId);
       setBoundaryNotice('Ride cancelled. Returning to Home.');
     } finally {
+      clearActiveRideBrowserStorage();
+      if (user?.uid) {
+        clearRideRecoverySnapshot('customer', user.uid);
+      }
       setCancelBusy(false);
       onReturnHome?.();
     }

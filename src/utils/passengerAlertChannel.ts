@@ -611,12 +611,13 @@ export function triggerPassengerRideAcceptedAlert(
         : 3
     )
   );
-  const minsText = safeMins === 1 ? '1 minute' : `${safeMins} minutes`;
-  const verb = safeMins === 1 ? 'is' : 'are';
+  const minsUnit = safeMins === 1 ? 'minute' : 'minutes';
   const vehicleSummary = [safeCar, safePlate].filter(Boolean).join(' · ');
 
-  const title = `Ride Accepted by ${safeDriver} (${safeMins} min)`;
-  const body = `Your ride has been accepted by ${safeDriver}${vehicleSummary ? ` (${vehicleSummary})` : ''}. ${minsText} ${verb} remaining for the driver to come and pick you up.`;
+  const title = `Driver accepted your request (${safeMins} ${minsUnit})`;
+  const body = `Driver accepted your request, arriving in ${safeMins} ${minsUnit}.${
+    vehicleSummary ? ` ${safeDriver} (${vehicleSummary}).` : ` ${safeDriver}.`
+  }`;
   const tag = `bexpress-accepted-${safeRideId}`;
 
   // 1. Audible voiceover + short alert chime + vibration

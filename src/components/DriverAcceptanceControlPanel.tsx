@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Compass,
+  ExternalLink,
   Flag,
   Lock,
   MapPin,
@@ -14,8 +15,9 @@ import {
   Volume2,
   XCircle,
 } from 'lucide-react';
-import { DEFAULT_DRIVER_PHOTO, haversineKm } from '../data/nakondePlaces';
+import { DEFAULT_DRIVER_PHOTO } from '../data/nakondePlaces';
 import type { LatLngLiteral, RideRecord, RouteMetrics, VehicleType } from '../types';
+import { computeGeodeticDistanceMeters } from '../utils/geodetic';
 import { PICKUP_ZONE_RADIUS_METERS } from '../utils/passengerAlertChannel';
 import {
   computeSafeDriveMetrics,
@@ -63,9 +65,9 @@ export function DriverAcceptanceControlPanel({
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
 
   // Strict 3-Stage Driver State Machine:
-  // 1) Pickup Lock: assigned | accepted | arriving (non-dismissible Blue/Amber pickup HUD)
-  // 2) Pickup Confirmed: picked_up (Green drop-off route shown; awaits driver-initiated 'Start Navigation')
-  // 3) Active Drop-off Navigation: in_progress (Green active turn-by-turn navigation until driver executes End Trip)
+  // 1) Pickup Lock: assigned | accepted | arriving (Blue/Amber pickup HUD)
+  // 2) Pickup Confirmed: picked_up (Green drop-off route shown; ready for Start Trip)
+  // 3) Active Drop-off Navigation: in_progress (Green turn-by-turn navigation until End Trip)
   const isDropoffPhase = isDropoffPhaseStatus(ride?.status);
   const isPickupConfirmedAwaitingNav = ride?.status === 'picked_up';
   const isNavigatingDropoff = ride?.status === 'in_progress';
@@ -76,6 +78,7 @@ export function DriverAcceptanceControlPanel({
     ? ride?.dropoffName || 'Destination'
     : ride?.pickupName || 'Customer Pickup';
 
+  // Exact drive time & distance computed from Google Routes API when available or exact WGS-84 geodetic distance
   const liveMetrics = computeSafeDriveMetrics(
     driverCoords,
     activeTargetCoords,
@@ -85,12 +88,12 @@ export function DriverAcceptanceControlPanel({
   );
 
   const pickupDistanceMeters =
-    !isDropoffPhase && driverCoords && customerCoords
-      ? Math.round(haversineKm(driverCoords, customerCoords) * 1000)
+    driverCoords && customerCoords
+      ? Math.round(computeGeodeticDistanceMeters(driverCoords, customerCoords))
       : null;
   const dropoffDistanceMeters =
-    isDropoffPhase && driverCoords && dropoffCoords
-      ? Math.round(haversineKm(driverCoords, dropoffCoords) * 1000)
+    driverCoords && dropoffCoords
+      ? Math.round(computeGeodeticDistanceMeters(driverCoords, dropoffCoords))
       : null;
   const insidePickupZone =
     !isDropoffPhase &&
@@ -111,13 +114,15 @@ export function DriverAcceptanceControlPanel({
       ? liveMetrics.etaMins
       : liveMetrics.etaMins || syncedEtaMins;
   const displayEtaText =
-    displayEtaMins === 0 ? '0 mins (Nearby)' : displayEtaMins === 1 ? '1 min' : `${displayEtaMins} mins`;
+    displayEtaMins === 0 ? '0 mins (Arrived)' : displayEtaMins === 1 ? '1 min' : `${displayEtaMins} mins`;
+  const customerVoiceMins = Math.max(1, syncedEtaMins || liveMetrics.etaMins || 1);
   const customerVoiceEtaText =
-    syncedEtaMins === 0
-      ? '0 minutes'
-      : syncedEtaMins === 1
-        ? '1 minute'
-        : `${syncedEtaMins} minutes`;
+    customerVoiceMins === 1 ? '1 minute' : `${customerVoiceMins} minutes`;
+
+  const externalDirectionsUrl =
+    driverCoords && activeTargetCoords
+      ? `https://www.google.com/maps/dir/?api=1&origin=${driverCoords.lat.toFixed(6)},${driverCoords.lng.toFixed(6)}&destination=${activeTargetCoords.lat.toFixed(6)},${activeTargetCoords.lng.toFixed(6)}&travelmode=driving`
+      : null;
 
   const themeBorder = isDropoffPhase
     ? 'border-emerald-500'
@@ -144,7 +149,7 @@ export function DriverAcceptanceControlPanel({
     <div
       className={`rounded-2xl border-2 ${themeBorder} bg-white shadow-md overflow-hidden transition-colors`}
     >
-      {/* Top Persistent HUD Header — Blue/Amber for Pickup Lock, Green for Pickup Confirmed & Active Drop-off */}
+      {/* Top Dedicated Acceptance Control Panel Header */}
       <div className={`${themeHeaderBg} px-4 py-3 flex flex-wrap items-center justify-between gap-2`}>
         <div className="flex items-center gap-2 min-w-0">
           <div className="w-8 h-8 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
@@ -163,12 +168,12 @@ export function DriverAcceptanceControlPanel({
               <Lock className="w-3 h-3 shrink-0" />
               <span>
                 {isNavigatingDropoff
-                  ? 'Active Drop-off Navigation HUD · Green Route'
+                  ? 'Driver Control Panel · Active Trip Navigation'
                   : isPickupConfirmedAwaitingNav
-                    ? 'Pickup Confirmed · Ready to Start Drop-off Navigation'
+                    ? 'Driver Control Panel · Passenger Picked Up'
                     : insidePickupZone
-                      ? 'Pickup HUD Locked · Inside Pickup Zone'
-                      : 'Persistent Pickup Navigation HUD · Blue Route'}
+                      ? 'Driver Control Panel · At Pickup Zone'
+                      : 'Driver Acceptance Control Panel · En Route to Customer'}
               </span>
             </div>
             <div className="text-sm font-extrabold truncate">
@@ -230,7 +235,7 @@ export function DriverAcceptanceControlPanel({
           ) : null}
         </div>
 
-        {/* Stage Status Notice */}
+        {/* Stage Status & Customer Voiceover Confirmation */}
         {!isDropoffPhase ? (
           <div
             className={`rounded-xl border px-3 py-2 flex items-center gap-2 text-xs ${
@@ -248,16 +253,15 @@ export function DriverAcceptanceControlPanel({
               {insidePickupZone ? (
                 <>
                   <strong>Inside Pickup Zone</strong> — Passenger phone rung with{' '}
-                  <span className="font-extrabold">&ldquo;Your driver has arrived.&rdquo;</span> Confirm
-                  passenger pickup below to unlock drop-off navigation.
+                  <span className="font-extrabold">&ldquo;Your driver has arrived.&rdquo;</span> Tap{' '}
+                  <strong>Pick Up</strong> or <strong>Start Trip</strong> below once boarded.
                 </>
               ) : (
                 <>
-                  Passenger notified:{' '}
+                  Customer voiceover sent:{' '}
                   <span className="font-extrabold">
-                    &ldquo;Your ride has been accepted by {ride?.driverName || 'your driver'}. {customerVoiceEtaText} remaining.&rdquo;
-                  </span>{' '}
-                  Pickup window stays locked to you until you confirm pickup.
+                    &ldquo;Driver accepted your request, arriving in {customerVoiceEtaText}.&rdquo;
+                  </span>
                 </>
               )}
             </span>
@@ -266,19 +270,19 @@ export function DriverAcceptanceControlPanel({
           <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 flex items-center gap-2 text-xs text-emerald-950">
             <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
             <span className="font-semibold">
-              <strong>Passenger Pickup Confirmed.</strong> Drop-off road route to{' '}
-              <strong>{ride?.dropoffName || 'destination'}</strong> is live on both maps. Tap{' '}
-              <strong>Start Navigation</strong> below when ready to depart.
+              <strong>Passenger Picked Up.</strong> Route to{' '}
+              <strong>{ride?.dropoffName || 'destination'}</strong> is live. Tap{' '}
+              <strong>Start Trip</strong> below to begin turn-by-turn drop-off navigation.
             </span>
           </div>
         ) : null}
 
-        {/* Real-Time Telemetry: Live Driver & Target Coordinates + Calculated Drive Time & Distance */}
+        {/* Real-Time Driver & Customer Coordinates + Exact Calculated Drive Time */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-2.5">
             <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 flex items-center gap-1">
               <Compass className="w-3 h-3 text-blue-600" />
-              Live Driver Coords
+              Real-Time Driver Coords
             </div>
             <div className="font-mono text-xs font-extrabold text-blue-950 mt-1 tabular-nums">
               {safeFormatCoords(driverCoords, 5)}
@@ -287,14 +291,17 @@ export function DriverAcceptanceControlPanel({
 
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-2.5">
             <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 flex items-center gap-1">
-              <MapPin
-                className={`w-3 h-3 ${isDropoffPhase ? 'text-emerald-600' : 'text-blue-600'}`}
-              />
-              {isDropoffPhase ? 'Drop-off Coords' : 'Pickup Coords'}
+              <MapPin className="w-3 h-3 text-blue-600" />
+              Real-Time Customer Coords
             </div>
             <div className="font-mono text-xs font-extrabold text-blue-950 mt-1 tabular-nums">
-              {safeFormatCoords(activeTargetCoords, 5)}
+              {safeFormatCoords(customerCoords, 5)}
             </div>
+            {isDropoffPhase && dropoffCoords && (
+              <div className="text-[10px] font-mono text-emerald-700 font-bold mt-1 truncate">
+                Dest: {safeFormatCoords(dropoffCoords, 5)}
+              </div>
+            )}
           </div>
 
           <div
@@ -304,9 +311,14 @@ export function DriverAcceptanceControlPanel({
                 : 'border-blue-300 bg-blue-50/80'
             }`}
           >
-            <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600 flex items-center gap-1">
-              <Clock className="w-3 h-3 text-emerald-700" />
-              Live Drive Time &amp; Dist
+            <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600 flex items-center justify-between gap-1">
+              <span className="inline-flex items-center gap-1">
+                <Clock className="w-3 h-3 text-emerald-700" />
+                Exact Drive Time
+              </span>
+              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-white/80 text-slate-700">
+                {liveMetrics.source === 'google_routes' ? 'Road ETA' : 'Geodetic'}
+              </span>
             </div>
             <div className="font-mono text-xs font-extrabold text-blue-950 mt-1 tabular-nums">
               {displayEtaText} ·{' '}
@@ -319,84 +331,97 @@ export function DriverAcceptanceControlPanel({
           </div>
         </div>
 
-        {/* Strict 3-Step Driver Controls:
-            1) Pickup Lock -> Confirm Passenger Pickup (sets status: 'picked_up')
-            2) Pickup Confirmed -> Start Navigation (sets status: 'in_progress')
-            3) Navigating Drop-off -> End Trip at Destination · Complete & Finalize Fare (sets status: 'completed') */}
+        {/* Dedicated Actionable Control Buttons: Navigate · Pick Up · Start Trip (+ Complete & Cancel) */}
         <div className="space-y-2">
-          {!isDropoffPhase ? (
-            <button
-              type="button"
-              disabled={actionBusy}
-              onClick={onConfirmPickup}
-              className="w-full min-h-[50px] px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 active:bg-blue-900 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors disabled:opacity-60"
-            >
-              <UserCheck className="w-4 h-4 shrink-0" />
-              <span>
-                {actionBusy
-                  ? 'Confirming Pickup...'
-                  : `Confirm Passenger Pickup (${ride?.customerName || 'Passenger'})`}
-              </span>
-            </button>
-          ) : isPickupConfirmedAwaitingNav ? (
-            <button
-              type="button"
-              disabled={actionBusy}
-              onClick={onStartTrip}
-              className="w-full min-h-[52px] px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors disabled:opacity-60"
-            >
-              <Play className="w-4 h-4 shrink-0 fill-white" />
-              <span>
-                {actionBusy
-                  ? 'Starting Navigation...'
-                  : `Start Navigation → ${ride?.dropoffName || 'Drop-off'}`}
-              </span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={actionBusy}
-              onClick={onCompleteTrip}
-              className="w-full min-h-[52px] px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 active:bg-amber-500 text-slate-950 font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors disabled:opacity-60"
-            >
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span>
-                {actionBusy
-                  ? 'Finalizing Trip & Fare...'
-                  : 'End Trip at Destination · Complete & Finalize Fare'}
-              </span>
-            </button>
-          )}
-
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {/* 1. Navigate */}
             <button
               type="button"
               disabled={actionBusy}
               onClick={onNavigate}
-              className={`min-h-[42px] px-3 py-2 rounded-xl font-extrabold text-xs flex items-center justify-center gap-1.5 shadow-xs transition-colors disabled:opacity-60 ${
+              className={`min-h-[48px] px-3 py-2.5 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-sm transition-colors disabled:opacity-60 ${
                 isDropoffPhase
                   ? 'bg-emerald-700 hover:bg-emerald-800 text-white'
                   : 'bg-blue-700 hover:bg-blue-800 text-white'
               }`}
             >
               <Navigation className="w-4 h-4 shrink-0" />
-              <span>{isDropoffPhase ? 'Focus Drop-off Map' : 'Focus Pickup Map'}</span>
+              <span>Navigate</span>
             </button>
 
+            {/* 2. Pick Up */}
+            <button
+              type="button"
+              disabled={actionBusy || isDropoffPhase}
+              onClick={onConfirmPickup}
+              className={`min-h-[48px] px-3 py-2.5 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-sm transition-colors disabled:opacity-70 ${
+                isDropoffPhase
+                  ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                  : 'bg-amber-400 hover:bg-amber-300 active:bg-amber-500 text-slate-950'
+              }`}
+            >
+              <UserCheck className="w-4 h-4 shrink-0" />
+              <span>
+                {isDropoffPhase
+                  ? 'Picked Up'
+                  : actionBusy
+                    ? 'Updating...'
+                    : 'Pick Up'}
+              </span>
+            </button>
+
+            {/* 3. Start Trip (transitions cleanly to Complete Trip once in_progress) */}
+            {!isNavigatingDropoff ? (
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={onStartTrip}
+                className="min-h-[48px] px-3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-sm transition-colors disabled:opacity-60"
+              >
+                <Play className="w-4 h-4 shrink-0 fill-white" />
+                <span>{actionBusy ? 'Starting...' : 'Start Trip'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={onCompleteTrip}
+                className="min-h-[48px] px-3 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 active:bg-amber-500 text-slate-950 font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-sm transition-colors disabled:opacity-60"
+              >
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{actionBusy ? 'Finishing...' : 'End Trip'}</span>
+              </button>
+            )}
+          </div>
+
+          {/* Secondary Utility Row: Alert Nearby (pickup phase) · Open Google Maps Route · Cancel Ride */}
+          <div className="flex flex-wrap items-center gap-2">
             {!isDropoffPhase && (
               <button
                 type="button"
                 disabled={actionBusy || isArrivingAtPickup}
                 onClick={onPickUp}
-                className={`min-h-[42px] px-3 py-2 rounded-xl font-extrabold text-xs flex items-center justify-center gap-1.5 border-2 transition-colors disabled:opacity-75 ${
+                className={`min-h-[38px] px-3 py-1.5 rounded-xl font-extrabold text-xs flex items-center justify-center gap-1.5 border transition-colors disabled:opacity-75 ${
                   isArrivingAtPickup
-                    ? 'bg-amber-500 border-amber-600 text-slate-950'
-                    : 'bg-blue-50 hover:bg-blue-100 border-blue-600 text-blue-950'
+                    ? 'bg-amber-100 border-amber-400 text-amber-950'
+                    : 'bg-blue-50 hover:bg-blue-100 border-blue-300 text-blue-950'
                 }`}
               >
-                <BellRing className="w-4 h-4 shrink-0" />
-                <span>{isArrivingAtPickup ? 'Nearby Alert Sent' : 'Alert Passenger Nearby'}</span>
+                <BellRing className="w-3.5 h-3.5 shrink-0" />
+                <span>{isArrivingAtPickup ? 'Arrival Alert Sent' : 'Alert Customer Nearby'}</span>
               </button>
+            )}
+
+            {externalDirectionsUrl && (
+              <a
+                href={externalDirectionsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 font-bold text-xs inline-flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                <span>Google Maps Route</span>
+              </a>
             )}
 
             {!confirmCancelOpen ? (
@@ -404,19 +429,13 @@ export function DriverAcceptanceControlPanel({
                 type="button"
                 disabled={actionBusy}
                 onClick={() => setConfirmCancelOpen(true)}
-                className={`${
-                  isDropoffPhase ? 'sm:col-span-2' : ''
-                } min-h-[42px] px-3 py-2 rounded-xl bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 font-extrabold text-xs flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60`}
+                className="ml-auto min-h-[38px] px-3 py-1.5 rounded-xl bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 font-extrabold text-xs flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60"
               >
-                <XCircle className="w-4 h-4 shrink-0" />
+                <XCircle className="w-3.5 h-3.5 shrink-0" />
                 <span>Cancel Ride</span>
               </button>
             ) : (
-              <div
-                className={`${
-                  isDropoffPhase ? 'sm:col-span-2' : ''
-                } flex items-center gap-1.5 bg-red-50 border border-red-300 rounded-xl p-1`}
-              >
+              <div className="ml-auto flex items-center gap-1.5 bg-red-50 border border-red-300 rounded-xl p-1">
                 <button
                   type="button"
                   disabled={actionBusy}
@@ -424,7 +443,7 @@ export function DriverAcceptanceControlPanel({
                     setConfirmCancelOpen(false);
                     onCancelRide();
                   }}
-                  className="flex-1 min-h-[34px] px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-extrabold text-[11px] transition-colors disabled:opacity-60"
+                  className="min-h-[32px] px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-extrabold text-[11px] transition-colors disabled:opacity-60"
                 >
                   {actionBusy ? 'Cancelling...' : 'Confirm Cancel'}
                 </button>
@@ -432,7 +451,7 @@ export function DriverAcceptanceControlPanel({
                   type="button"
                   disabled={actionBusy}
                   onClick={() => setConfirmCancelOpen(false)}
-                  className="min-h-[34px] px-2.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 font-bold text-[11px] transition-colors"
+                  className="min-h-[32px] px-2.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 font-bold text-[11px] transition-colors"
                 >
                   Keep
                 </button>
@@ -441,18 +460,15 @@ export function DriverAcceptanceControlPanel({
           </div>
         </div>
 
-        {/* Persistent Non-Dismissible Turn-by-Turn Navigation System
-            - Pickup Lock: active turn-by-turn to pickup (non-dismissible)
-            - Pickup Confirmed (picked_up): shows drop-off road route preview until driver initiates Start Navigation
-            - Active Drop-off (in_progress): active turn-by-turn to drop-off; HUD clears ONLY when driver executes End Trip */}
+        {/* Integrated Legacy Turn-by-Turn Navigation System from Repository (NavigationDirectionsCard) */}
         <NavigationDirectionsCard
           isTripStarted={isDropoffPhase}
           title={
             isNavigatingDropoff
               ? 'Drop-off Destination Navigation (Green)'
               : isPickupConfirmedAwaitingNav
-                ? 'Drop-off Road Route Ready · Press Start Navigation'
-                : 'Pickup Zone Navigation (Blue)'
+                ? 'Drop-off Road Route Ready · Press Start Trip'
+                : 'Pickup Turn-by-Turn Navigation (Blue)'
           }
           subtitle={`${safeFormatNumber(liveMetrics.distanceKm, 1, '0.1')} km · ~${displayEtaText}`}
           originLabel="Driver Live GPS"
@@ -477,7 +493,7 @@ export function DriverAcceptanceControlPanel({
             <Flag className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
             <span>
               Active drop-off navigation to <strong>{ride?.dropoffName || 'destination'}</strong>.
-              Route and HUD remain active until you execute <strong>End Trip at Destination</strong> or cancel.
+              Tap <strong>End Trip</strong> when you arrive at the destination.
             </span>
           </div>
         )}

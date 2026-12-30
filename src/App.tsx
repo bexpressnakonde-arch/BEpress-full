@@ -67,6 +67,7 @@ import {
   isRidePermanentlyCancelled,
   markDriverHandledOffer,
   markDriverNotifiedOffer,
+  subscribeToRideCancellationEvents,
 } from './utils/rideSessionManager';
 import { shouldForwardPromoForApproval } from './utils/promoRecovery';
 import type {
@@ -364,6 +365,30 @@ function AppContent() {
       emitDriverAudioEvent({ type: 'silence_offer', rideId: event.rideId });
     });
   }, [user?.uid]);
+
+  // Synchronous cancellation sync: immediately terminate all global cached ride states the moment
+  // any booking is cancelled so background monitors can never re-dispatch or loop the cancelled ride.
+  useEffect(() => {
+    return subscribeToRideCancellationEvents((cancelledRideId) => {
+      setBgPassengerPendingRide((curr) => (curr?.id === cancelledRideId ? null : curr));
+      setBgPassengerRide((curr) => {
+        if (curr?.id === cancelledRideId) {
+          setPassengerTrackingActive(false);
+          closePassengerProximityNotification(cancelledRideId);
+          return null;
+        }
+        return curr;
+      });
+      setBgDriverActiveRide((curr) => (curr?.id === cancelledRideId ? null : curr));
+      setBgDriverOffer((curr) => {
+        if (curr?.id === cancelledRideId) {
+          emitDriverAudioEvent({ type: 'silence_offer', rideId: cancelledRideId });
+          return null;
+        }
+        return curr;
+      });
+    });
+  }, []);
 
   // Global Unblockable Passenger Pending-Ride Monitor:
   // Operates continuously and independently of UI transitions or persistent HUD locks so pending/searching/offered

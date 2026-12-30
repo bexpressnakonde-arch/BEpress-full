@@ -130,6 +130,7 @@ import {
   isDropoffPhaseStatus,
   isPickupPhaseStatus,
   loadRideRecoverySnapshot,
+  purgeQueuedTransitionsForRide,
   saveRideRecoverySnapshot,
 } from '../utils/rideStateEngine';
 import {
@@ -148,6 +149,7 @@ import {
   resolveSafeCoordOrFallback,
   safeFormatCoords,
   safeFormatNumber,
+  subscribeToRideCancellationEvents,
   terminateRidePermanently,
 } from '../utils/rideSessionManager';
 import { stopVoiceNavigation, unlockVoiceNavigationAudio } from '../utils/voiceNavigation';
@@ -257,6 +259,8 @@ export function DriverView({
   const [tripNotice, setTripNotice] = useState<string | null>(null);
   const [navAutoStartSignal, setNavAutoStartSignal] = useState(0);
   const [paymentPendingRide, setPaymentPendingRide] = useState<RideRecord | null>(null);
+  const [liveActiveDriverRide, setLiveActiveDriverRide] = useState<RideRecord | null>(null);
+  const [activeDriverRideHydrated, setActiveDriverRideHydrated] = useState(false);
   const [recoveredActiveRide, setRecoveredActiveRide] = useState<RideRecord | null>(null);
   const [driverTripsHydrated, setDriverTripsHydrated] = useState(false);
 
@@ -283,6 +287,7 @@ export function DriverView({
     isOnline: false,
     subActive: false,
   });
+  const controlPanelSectionRef = useRef<HTMLDivElement | null>(null);
   const prevActiveRideIdRef = useRef<string | null>(null);
   const tripTraveledMetersRef = useRef<number>(0);
   const lastTripGpsRef = useRef<{ rideId: string; coord: LatLngLiteral; ts: number } | null>(null);
@@ -480,6 +485,62 @@ export function DriverView({
     };
   }, [driverAudioChannelShouldBeOnline]);
 
+  // Dedicated lightweight listener for the driver's live active ride (never crowded out by >200 historical trips)
+  useEffect(() => {
+    if (!user?.uid || !driverUid) {
+      setLiveActiveDriverRide(null);
+      setActiveDriverRideHydrated(false);
+      return;
+    }
+    const q = query(
+      collection(db, 'rides'),
+      where('driverId', '==', user.uid),
+      where('status', 'in', ['assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
+      limit(5)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        if (
+          snap.empty &&
+          snap.metadata.fromCache &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === false
+        ) {
+          return;
+        }
+        const activeList = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<RideRecord, 'id'>),
+          }))
+          .filter((r) => isActiveTrackingStatus(r.status) && !isRidePermanentlyCancelled(r.id))
+          .sort((a, b) => {
+            const aTime = a.pickedUpAt || a.assignedAt || a.offerExpiresAt || 0;
+            const bTime = b.pickedUpAt || b.assignedAt || b.offerExpiresAt || 0;
+            return bTime - aTime;
+          });
+        setLiveActiveDriverRide(activeList[0] ?? null);
+        setActiveDriverRideHydrated(true);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'rides')
+    );
+    return unsub;
+  }, [user?.uid, driverUid]);
+
+  // Synchronous cancellation sync: immediately clear all cached/active driver ride state when cancelled
+  useEffect(() => {
+    return subscribeToRideCancellationEvents((cancelledRideId) => {
+      setLiveActiveDriverRide((curr) => (curr?.id === cancelledRideId ? null : curr));
+      setRecoveredActiveRide((curr) => (curr?.id === cancelledRideId ? null : curr));
+      setIncomingOffer((curr) => (curr?.id === cancelledRideId ? null : curr));
+      if (prevActiveRideIdRef.current === cancelledRideId) {
+        prevActiveRideIdRef.current = null;
+        setActiveTripRouteMetrics(null);
+      }
+    });
+  }, []);
+
   // Read-only trip history listener for syncing historical rating average & completed count
   useEffect(() => {
     if (!user || !driverUid) {
@@ -514,9 +575,16 @@ export function DriverView({
     return unsub;
   }, [user, driverUid]);
 
-  // Active assigned/accepted/en-route/in-progress ride derived cleanly from live driverTrips
-  // Falls back to local recovery snapshot ONLY while offline/hydrating after restart
+  // Active assigned/accepted/en-route/in-progress ride derived cleanly from dedicated live listener,
+  // falling back to optimistic/recovered ride while Firestore snapshot syncs
   const activeRide = useMemo<RideRecord | null>(() => {
+    if (
+      liveActiveDriverRide &&
+      isActiveTrackingStatus(liveActiveDriverRide.status) &&
+      !isRidePermanentlyCancelled(liveActiveDriverRide.id)
+    ) {
+      return liveActiveDriverRide;
+    }
     const candidates = driverTrips.filter(
       (r) => isActiveTrackingStatus(r.status) && !isRidePermanentlyCancelled(r.id)
     );
@@ -529,15 +597,21 @@ export function DriverView({
       return candidates[0];
     }
     if (
-      !driverTripsHydrated &&
       recoveredActiveRide &&
       isActiveTrackingStatus(recoveredActiveRide.status) &&
-      !isRidePermanentlyCancelled(recoveredActiveRide.id)
+      !isRidePermanentlyCancelled(recoveredActiveRide.id) &&
+      (!activeDriverRideHydrated || !driverTripsHydrated)
     ) {
       return recoveredActiveRide;
     }
     return null;
-  }, [driverTrips, driverTripsHydrated, recoveredActiveRide]);
+  }, [
+    liveActiveDriverRide,
+    driverTrips,
+    activeDriverRideHydrated,
+    driverTripsHydrated,
+    recoveredActiveRide,
+  ]);
 
   const activeRideId = activeRide?.id ?? null;
 
@@ -553,7 +627,7 @@ export function DriverView({
           lastGpsCoord: lastTripGpsRef.current?.coord ?? null,
         });
       }
-      if (driverTripsHydrated && recoveredActiveRide) {
+      if (activeDriverRideHydrated && driverTripsHydrated && recoveredActiveRide) {
         setRecoveredActiveRide(null);
       }
       markDriverHandledOffer(activeRide.id);
@@ -562,10 +636,31 @@ export function DriverView({
       return;
     }
 
-    if (driverTripsHydrated && recoveredActiveRide) {
+    if (activeDriverRideHydrated && driverTripsHydrated && recoveredActiveRide) {
       setRecoveredActiveRide(null);
       if (user?.uid) clearRideRecoverySnapshot('driver', user.uid);
     }
+
+    const finalizeDriverRemoteCancel = (cancelledId: string) => {
+      markRidePermanentlyCancelled(cancelledId);
+      clearActiveRideBrowserStorage();
+      emitDriverAudioEvent({ type: 'stop_all' });
+      stopVoiceNavigation();
+      setTripNotice('Passenger cancelled the ride. Status reverted to Available — navigation cleared.');
+      if (user) {
+        const releasePayload = {
+          isBusy: false,
+          dispatchStatus: 'available' as const,
+          updatedAt: serverTimestamp(),
+        };
+        void Promise.allSettled([
+          updateDoc(doc(db, 'drivers', user.uid), releasePayload),
+          updateDoc(doc(db, 'drivers_public', user.uid), releasePayload),
+          notifyRideCancelledApi(user, cancelledId, user.uid),
+        ]);
+      }
+      onReturnHome?.();
+    };
 
     if (prevId && !activeRide) {
       prevActiveRideIdRef.current = null;
@@ -575,31 +670,36 @@ export function DriverView({
       if (user?.uid) clearRideRecoverySnapshot('driver', user.uid);
       const prevTrip = driverTrips.find((t) => t.id === prevId);
       if (prevTrip && prevTrip.status === 'cancelled') {
-        markRidePermanentlyCancelled(prevId);
-        clearActiveRideBrowserStorage();
-        emitDriverAudioEvent({ type: 'stop_all' });
-        stopVoiceNavigation();
-        setTripNotice('Passenger cancelled the ride. Status reverted to Available — navigation cleared.');
-        if (user) {
-          const releasePayload = {
-            isBusy: false,
-            dispatchStatus: 'available' as const,
-            updatedAt: serverTimestamp(),
-          };
-          void Promise.allSettled([
-            updateDoc(doc(db, 'drivers', user.uid), releasePayload),
-            updateDoc(doc(db, 'drivers_public', user.uid), releasePayload),
-            notifyRideCancelledApi(user, prevId, user.uid),
-          ]);
-        }
-        onReturnHome?.();
+        finalizeDriverRemoteCancel(prevId);
       } else if (prevTrip && prevTrip.status === 'completed') {
         clearActiveRideBrowserStorage();
         if (!prevTrip.paidMarkedByDriver) {
           setPaymentPendingRide(prevTrip);
         }
+      } else if (!isRidePermanentlyCancelled(prevId)) {
+        // Authoritative check in case the ride fell outside driverTrips or was cancelled/deleted remotely
+        void getDoc(doc(db, 'rides', prevId))
+          .then((snap) => {
+            if (!snap.exists()) {
+              finalizeDriverRemoteCancel(prevId);
+              return;
+            }
+            const latest = { id: snap.id, ...snap.data() } as RideRecord;
+            if (latest.status === 'completed') {
+              clearActiveRideBrowserStorage();
+              if (!latest.paidMarkedByDriver) {
+                setPaymentPendingRide(latest);
+              }
+            } else if (latest.status === 'cancelled' || latest.driverId !== user?.uid) {
+              finalizeDriverRemoteCancel(prevId);
+            }
+          })
+          .catch(() => {
+            clearActiveRideBrowserStorage();
+          });
       }
     } else if (
+      activeDriverRideHydrated &&
       driverTripsHydrated &&
       !activeRide &&
       user &&
@@ -617,7 +717,16 @@ export function DriverView({
         updateDoc(doc(db, 'drivers_public', user.uid), releasePayload),
       ]);
     }
-  }, [activeRide, driver, driverTrips, driverTripsHydrated, recoveredActiveRide, user, onReturnHome]);
+  }, [
+    activeRide,
+    activeDriverRideHydrated,
+    driver,
+    driverTrips,
+    driverTripsHydrated,
+    recoveredActiveRide,
+    user,
+    onReturnHome,
+  ]);
 
   // Strict One-Shot Incoming Ride Offer Listener (Concurrency Control: immediately drops locked/claimed offers)
   useEffect(() => {
@@ -2199,14 +2308,44 @@ export function DriverView({
         ts: Date.now(),
       };
 
+      // Open the dedicated Driver Acceptance Control Panel instantaneously without waiting for Firestore snapshot lag
+      if (offer && user?.uid && driver) {
+        const acceptedRide: RideRecord = {
+          ...offer,
+          id: claim.rideId,
+          status: 'assigned',
+          dispatchLocked: true,
+          assignedAt: Date.now(),
+          driverId: user.uid,
+          driverName: driver.name || user.displayName || 'B-Express Driver',
+          driverPhone: driver.phone || '',
+          driverMomo: driver.momoNumber || driver.phone || '',
+          driverVehicleType: driver.vehicleType || 'car',
+          driverCar: driver.carModel || 'B-Express Vehicle',
+          driverPlate: driver.carPlate || '',
+          driverPhoto: driver.driverPhoto || user.photoURL || '',
+          currentOfferDriverId: '',
+          offerExpiresAt: 0,
+          notificationSent: true,
+          pickupEtaMins: claim.etaMins,
+          pickupDistanceKm: claim.distanceKm,
+          pickupRouteMode: 'go_pick_customer',
+        };
+        setLiveActiveDriverRide(acceptedRide);
+        setRecoveredActiveRide(acceptedRide);
+        saveRideRecoverySnapshot('driver', user.uid, acceptedRide);
+      }
+
       // Trigger API status transition -> 'in_transit' & sync live navigation map
       void notifyRideAcceptedApi(user, claim.rideId);
       setActiveTab('dispatch');
       setNavAutoStartSignal((n) => n + 1);
       setLiveTrackingLocked(true);
-      driverMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      window.setTimeout(() => {
+        controlPanelSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 80);
       setTripNotice(
-        `Ride accepted! Status updated to In Transit — pickup navigation map active (~${claim.etaLabel}).`
+        `Ride accepted! Control panel opened & navigation active (~${claim.etaLabel}). Customer notified.`
       );
 
       try {
@@ -2386,11 +2525,18 @@ export function DriverView({
     }
   };
 
-  // Step 2 (Strictly Driver-Initiated ONLY AFTER confirming passenger pickup): Start drop-off navigation -> 'in_progress'
+  // Step 2 (Driver-Initiated Start Trip): transitions cleanly to 'in_progress' drop-off navigation.
+  // If tapped while still in pickup phase ('assigned'/'accepted'/'arriving'), confirms 'picked_up' first
+  // so Firestore security rules' ordered state transition is strictly satisfied.
   const handleStartDestinationNavigation = async () => {
     const rideId = activeRide?.id;
     if (!user?.uid || !rideId || !activeRide || tripActionBusy) return;
-    if (activeRide.status !== 'picked_up') return;
+    if (activeRide.status === 'in_progress') {
+      setLiveTrackingLocked(true);
+      setNavAutoStartSignal((n) => n + 1);
+      driverMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
     setTripActionBusy(true);
     try {
       unlockVoiceNavigationAudio();
@@ -2398,6 +2544,22 @@ export function DriverView({
       // Non-fatal
     }
     try {
+      if (isPickupPhaseStatus(activeRide.status)) {
+        const startCoord = resolveSafeCoordOrFallback(
+          NAKONDE_CENTER,
+          latestPhoneFixRef.current,
+          liveDriverCoords,
+          { lat: driver?.lat, lng: driver?.lng }
+        );
+        tripTraveledMetersRef.current = 0;
+        lastTripGpsRef.current = { rideId, coord: startCoord, ts: Date.now() };
+        await commitRideTransitionResilient(rideId, {
+          status: 'picked_up',
+          pickedUpAt: Date.now(),
+          pickupRouteMode: 'pending_choice',
+        });
+      }
+
       await commitRideTransitionResilient(rideId, {
         status: 'in_progress',
         pickupRouteMode: 'navigation_route',
@@ -2406,7 +2568,7 @@ export function DriverView({
       setLiveTrackingLocked(true);
       setNavAutoStartSignal((n) => n + 1);
       setTripNotice(
-        `Drop-off navigation started! Following map roads to ${activeRide?.dropoffName || 'destination'}.`
+        `Trip started! Navigating via map roads to ${activeRide?.dropoffName || 'destination'}.`
       );
 
       try {
@@ -2538,13 +2700,20 @@ export function DriverView({
     setTripActionBusy(true);
     const rideToCancel = activeRide;
 
-    // Immediately tombstone, wipe recovery snapshot, & silence audio
+    // Immediately tombstone, purge all cached/pending session state & recovery snapshots, reset HUD, & silence audio
     markRidePermanentlyCancelled(rideId);
     markDriverHandledOffer(rideId);
+    purgeQueuedTransitionsForRide(rideId);
+    prevActiveRideIdRef.current = null;
     tripTraveledMetersRef.current = 0;
     lastTripGpsRef.current = null;
+    lastSyncedEtaRef.current = { rideId: '', etaMins: 0, ts: 0 };
+    clearActiveRideBrowserStorage();
     clearRideRecoverySnapshot('driver', driverUidValue);
+    setLiveActiveDriverRide(null);
     setRecoveredActiveRide(null);
+    setActiveTripRouteMetrics(null);
+    setLiveTrackingLocked(false);
     try {
       emitDriverAudioEvent({ type: 'stop_all' });
       stopVoiceNavigation();
@@ -2559,13 +2728,16 @@ export function DriverView({
         driverUid: driverUidValue,
       });
       await notifyRideCancelledApi(user, rideId, driverUidValue);
-      setActiveTripRouteMetrics(null);
       setTripNotice('Ride cancelled. Status automatically reverted to Available — navigation cleared.');
-      onReturnHome?.();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `rides/${rideId}`);
+      console.warn('Driver cancel sync warning:', err);
+      void notifyRideCancelledApi(user, rideId, driverUidValue);
+      setTripNotice('Ride cancelled. Status reverted to Available — navigation cleared.');
     } finally {
+      clearActiveRideBrowserStorage();
+      clearRideRecoverySnapshot('driver', driverUidValue);
       setTripActionBusy(false);
+      onReturnHome?.();
     }
   };
 
@@ -3709,38 +3881,40 @@ export function DriverView({
                 );
               })()}
 
-              {/* Dedicated Driver Acceptance Control Panel (Blue Pickup Lock -> Confirm Pickup -> Driver-Initiated Green Navigation) */}
+              {/* Dedicated Driver Acceptance Control Panel (Real-Time Coords, Exact Drive Time, Navigate/Pick Up/Start Trip, & Integrated Legacy Navigation) */}
               {activeRide && (
-                <DriverAcceptanceControlPanel
-                  ride={activeRide}
-                  driverCoords={currentDriverCoords}
-                  customerCoords={(() => {
-                    const liveCustRec =
-                      activeRide.customerId && isPickupPhaseStatus(activeRide.status)
-                        ? liveBackendLocations[activeRide.customerId]
-                        : undefined;
-                    if (
-                      liveCustRec &&
-                      liveCustRec.role === 'customer' &&
-                      Date.now() - liveCustRec.updatedAt <= 5 * 60 * 1000 &&
-                      isValidGeoCoord({ lat: liveCustRec.lat, lng: liveCustRec.lng })
-                    ) {
-                      return { lat: liveCustRec.lat, lng: liveCustRec.lng };
-                    }
-                    return extractRidePointCoord(activeRide, 'pickup');
-                  })()}
-                  dropoffCoords={extractRidePointCoord(activeRide, 'dropoff')}
-                  routeMetrics={activeTripRouteMetrics}
-                  vehicleType={driver?.vehicleType || 'car'}
-                  navAutoStartSignal={navAutoStartSignal}
-                  actionBusy={tripActionBusy}
-                  onNavigate={() => void handleNavigateActiveRide()}
-                  onPickUp={() => void handlePickUpCustomer()}
-                  onConfirmPickup={() => void handleConfirmPassengerPickup()}
-                  onStartTrip={() => void handleStartDestinationNavigation()}
-                  onCompleteTrip={() => void handleCompleteActiveTrip()}
-                  onCancelRide={() => void handleCancelActiveTrip()}
-                />
+                <div ref={controlPanelSectionRef}>
+                  <DriverAcceptanceControlPanel
+                    ride={activeRide}
+                    driverCoords={currentDriverCoords}
+                    customerCoords={(() => {
+                      const liveCustRec =
+                        activeRide.customerId && isPickupPhaseStatus(activeRide.status)
+                          ? liveBackendLocations[activeRide.customerId]
+                          : undefined;
+                      if (
+                        liveCustRec &&
+                        liveCustRec.role === 'customer' &&
+                        Date.now() - liveCustRec.updatedAt <= 5 * 60 * 1000 &&
+                        isValidGeoCoord({ lat: liveCustRec.lat, lng: liveCustRec.lng })
+                      ) {
+                        return { lat: liveCustRec.lat, lng: liveCustRec.lng };
+                      }
+                      return extractRidePointCoord(activeRide, 'pickup');
+                    })()}
+                    dropoffCoords={extractRidePointCoord(activeRide, 'dropoff')}
+                    routeMetrics={activeTripRouteMetrics}
+                    vehicleType={driver?.vehicleType || 'car'}
+                    navAutoStartSignal={navAutoStartSignal}
+                    actionBusy={tripActionBusy}
+                    onNavigate={() => void handleNavigateActiveRide()}
+                    onPickUp={() => void handlePickUpCustomer()}
+                    onConfirmPickup={() => void handleConfirmPassengerPickup()}
+                    onStartTrip={() => void handleStartDestinationNavigation()}
+                    onCompleteTrip={() => void handleCompleteActiveTrip()}
+                    onCancelRide={() => void handleCancelActiveTrip()}
+                  />
+                </div>
               )}
 
               {/* Post-Trip Payment Confirmation */}
