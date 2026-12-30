@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react';
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { isSubscriptionCurrentlyActive } from '../data/nakondePlaces';
 import { db } from '../firebase';
-import type { DriverPublic, VehicleType } from '../types';
+import type { DriverDispatchStatus, DriverPublic, VehicleType } from '../types';
 import {
+  type LiveDriverStatusUpdateEvent,
   type LiveDriverStreamRecord,
   fetchLiveDriverSnapshot,
   subscribeToLiveDriverStream,
@@ -48,9 +49,25 @@ function normalizeDriverVehicleType(value?: string | null): VehicleType {
 function mergeDriverWithLiveStream(
   driver: DriverPublic,
   live: LiveDriverStreamRecord | undefined,
+  liveStatusOverride: LiveDriverStatusUpdateEvent | undefined,
   nowMs: number
 ): DriverPublic {
   const safeVehicleType = normalizeDriverVehicleType(driver.vehicleType);
+  const dbDispatchStatus: DriverDispatchStatus =
+    driver.dispatchStatus === 'in_transit' || driver.isBusy === true ? 'in_transit' : 'available';
+  const liveOverrideFresh =
+    liveStatusOverride && nowMs - liveStatusOverride.updatedAt <= LIVE_COORD_MAX_AGE_MS
+      ? liveStatusOverride
+      : undefined;
+  const resolvedDispatchStatus: DriverDispatchStatus =
+    liveOverrideFresh?.dispatchStatus ??
+    (live &&
+    nowMs - live.updatedAt <= LIVE_COORD_MAX_AGE_MS &&
+    (live.dispatchStatus === 'in_transit' || live.dispatchStatus === 'available')
+      ? live.dispatchStatus
+      : dbDispatchStatus);
+  const resolvedIsBusy = resolvedDispatchStatus === 'in_transit';
+
   if (
     !live ||
     live.role !== 'driver' ||
@@ -59,6 +76,8 @@ function mergeDriverWithLiveStream(
     return {
       ...driver,
       vehicleType: safeVehicleType,
+      dispatchStatus: resolvedDispatchStatus,
+      isBusy: resolvedIsBusy,
     };
   }
 
@@ -77,6 +96,8 @@ function mergeDriverWithLiveStream(
   return {
     ...driver,
     vehicleType: safeVehicleType,
+    dispatchStatus: resolvedDispatchStatus,
+    isBusy: resolvedIsBusy,
     lat: hasValidLiveCoord ? live.lat : driver.lat,
     lng: hasValidLiveCoord ? live.lng : driver.lng,
     heading: liveHeading,
@@ -92,6 +113,7 @@ function mergeDriverWithLiveStream(
 function computeSnapshot(
   rawPublicDrivers: DriverPublic[],
   liveRecords: Record<string, LiveDriverStreamRecord>,
+  liveStatusOverrides: Record<string, LiveDriverStatusUpdateEvent>,
   sseConnected: boolean,
   hydrated: boolean
 ): LiveDriverPoolSnapshot {
@@ -114,7 +136,12 @@ function computeSnapshot(
     if (!isSubscriptionCurrentlyActive(raw.subscriptionStatus, raw.subscriptionEndDate, nowMs)) {
       continue;
     }
-    const merged = mergeDriverWithLiveStream(raw, liveRecords[raw.uid], nowMs);
+    const merged = mergeDriverWithLiveStream(
+      raw,
+      liveRecords[raw.uid],
+      liveStatusOverrides[raw.uid],
+      nowMs
+    );
     if (!isValidGeoCoord({ lat: merged.lat, lng: merged.lng })) continue;
 
     allOnlineDrivers.push(merged);
@@ -123,7 +150,7 @@ function computeSnapshot(
     else if (merged.vehicleType === 'truck') countsByVehicle.truck += 1;
     else countsByVehicle.car += 1;
 
-    if (merged.isBusy !== true) {
+    if (merged.isBusy !== true && merged.dispatchStatus !== 'in_transit') {
       availableDrivers.push(merged);
       countsByVehicle.availableTotal += 1;
       if (merged.vehicleType === 'motorcycle') countsByVehicle.availableMotorcycle += 1;
@@ -172,6 +199,7 @@ class ContinuousLiveDriverPoolEngine {
   private activeUserUid: string | null = null;
   private rawPublicDrivers: DriverPublic[] = [];
   private liveRecords: Record<string, LiveDriverStreamRecord> = {};
+  private liveStatusOverrides: Record<string, LiveDriverStatusUpdateEvent> = {};
   private sseConnected = false;
   private hydrated = false;
   private snapshot: LiveDriverPoolSnapshot = EMPTY_SNAPSHOT;
@@ -199,6 +227,7 @@ class ContinuousLiveDriverPoolEngine {
     this.snapshot = computeSnapshot(
       this.rawPublicDrivers,
       this.liveRecords,
+      this.liveStatusOverrides,
       this.sseConnected,
       this.hydrated
     );
@@ -250,6 +279,8 @@ class ContinuousLiveDriverPoolEngine {
             Math.abs(prev.lng - vehicle.lng) >= 0.00004 ||
             Math.abs((prev.rotationDeg ?? 0) - (vehicle.rotationDeg ?? 0)) >= 6 ||
             prev.isMoving !== vehicle.isMoving ||
+            prev.dispatchStatus !== vehicle.dispatchStatus ||
+            prev.isBusy !== vehicle.isBusy ||
             vehicle.updatedAt - prev.updatedAt >= 5000;
 
           if (!movedSignificantly) {
@@ -263,12 +294,40 @@ class ContinuousLiveDriverPoolEngine {
           this.liveRecords = { ...this.liveRecords, [vehicle.uid]: vehicle };
           this.emit();
         },
-        onDriverOffline: (uid) => {
-          if (!(uid in this.liveRecords)) return;
-          const next = { ...this.liveRecords };
-          delete next[uid];
-          this.liveRecords = next;
+        onDriverStatusUpdate: (update) => {
+          this.liveStatusOverrides = {
+            ...this.liveStatusOverrides,
+            [update.uid]: update,
+          };
+          const existing = this.liveRecords[update.uid];
+          if (existing) {
+            this.liveRecords = {
+              ...this.liveRecords,
+              [update.uid]: {
+                ...existing,
+                dispatchStatus: update.dispatchStatus,
+                isBusy: update.isBusy,
+                updatedAt: Math.max(existing.updatedAt, update.updatedAt),
+              },
+            };
+          }
           this.emit();
+        },
+        onDriverOffline: (uid) => {
+          let changed = false;
+          if (uid in this.liveRecords) {
+            const next = { ...this.liveRecords };
+            delete next[uid];
+            this.liveRecords = next;
+            changed = true;
+          }
+          if (uid in this.liveStatusOverrides) {
+            const nextStatus = { ...this.liveStatusOverrides };
+            delete nextStatus[uid];
+            this.liveStatusOverrides = nextStatus;
+            changed = true;
+          }
+          if (changed) this.emit();
         },
       });
     }

@@ -634,25 +634,47 @@ function AppContent() {
     });
   }, [bgPassengerRide, onlineDrivers, navigateToPage]);
 
-  // Trigger high-priority background push notification + ring when assigned driver enters passenger pickup zone (0 mins ETA)
+  // Trigger high-priority background push notification + ring ('Your ride has arrived')
+  // when assigned driver reaches the passenger's designated current GPS / pickup zone.
   useEffect(() => {
     if (!bgPassengerRide || !bgPassengerRide.driverId || !isPickupPhaseStatus(bgPassengerRide.status)) {
       return;
     }
+    const driverStream = liveDriverPool.liveBackendLocations[bgPassengerRide.driverId];
     const driverMatch = onlineDrivers.find((d) => d.uid === bgPassengerRide.driverId);
-    const distMeters =
-      driverMatch &&
-      Number.isFinite(driverMatch.lat) &&
-      Number.isFinite(driverMatch.lng) &&
-      Number.isFinite(bgPassengerRide.pickupLat) &&
-      Number.isFinite(bgPassengerRide.pickupLng)
-        ? Math.round(
-            haversineKm(
-              { lat: driverMatch.lat, lng: driverMatch.lng },
-              { lat: bgPassengerRide.pickupLat, lng: bgPassengerRide.pickupLng }
-            ) * 1000
-          )
+    const driverCoord =
+      driverStream &&
+      driverStream.role === 'driver' &&
+      Number.isFinite(driverStream.lat) &&
+      Number.isFinite(driverStream.lng)
+        ? { lat: driverStream.lat, lng: driverStream.lng }
+        : driverMatch && Number.isFinite(driverMatch.lat) && Number.isFinite(driverMatch.lng)
+          ? { lat: driverMatch.lat, lng: driverMatch.lng }
+          : null;
+
+    const customerStream = user?.uid ? liveDriverPool.liveBackendLocations[user.uid] : undefined;
+    const customerLiveCoord =
+      customerStream &&
+      customerStream.role === 'customer' &&
+      Number.isFinite(customerStream.lat) &&
+      Number.isFinite(customerStream.lng)
+        ? { lat: customerStream.lat, lng: customerStream.lng }
         : null;
+    const ridePinCoord =
+      Number.isFinite(bgPassengerRide.pickupLat) && Number.isFinite(bgPassengerRide.pickupLng)
+        ? { lat: bgPassengerRide.pickupLat, lng: bgPassengerRide.pickupLng }
+        : null;
+
+    const distToPin =
+      driverCoord && ridePinCoord ? Math.round(haversineKm(driverCoord, ridePinCoord) * 1000) : null;
+    const distToLiveCustomer =
+      driverCoord && customerLiveCoord
+        ? Math.round(haversineKm(driverCoord, customerLiveCoord) * 1000)
+        : null;
+    const distMeters =
+      distToPin !== null && distToLiveCustomer !== null
+        ? Math.min(distToPin, distToLiveCustomer)
+        : distToLiveCustomer ?? distToPin;
 
     const enteredPickupZone =
       bgPassengerRide.status === 'arriving' ||
@@ -671,7 +693,7 @@ function AppContent() {
         onNotificationOpen: () => navigateToPage('customer'),
       });
     }
-  }, [bgPassengerRide, onlineDrivers, navigateToPage]);
+  }, [bgPassengerRide, onlineDrivers, liveDriverPool.liveBackendLocations, user?.uid, navigateToPage]);
 
   // Listen for Service Worker notification clicks to load the EXACT rideId straight into DriverView or CustomerView
   useEffect(() => {

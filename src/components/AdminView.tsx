@@ -4107,6 +4107,8 @@ export function AdminView({
                               lat: selectedRideDriver.lat,
                               lng: selectedRideDriver.lng,
                               heading: selectedRideDriver.heading ?? 0,
+                              rotationDeg:
+                                selectedRideDriver.rotationDeg ?? selectedRideDriver.heading ?? 0,
                               isMoving: Boolean(selectedRideDriver.isMoving),
                               speedKmh: selectedRideDriver.speedKmh ?? 0,
                             }

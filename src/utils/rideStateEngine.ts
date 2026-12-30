@@ -196,7 +196,7 @@ export async function claimRideAtomically(params: {
           reason: 'This ride offer expired and was reassigned.',
         };
       }
-      if (driverData.isBusy === true) {
+      if (driverData.isBusy === true || driverData.dispatchStatus === 'in_transit') {
         return {
           ok: false as const,
           code: 'ALREADY_CLAIMED' as const,
@@ -204,7 +204,7 @@ export async function claimRideAtomically(params: {
         };
       }
 
-      // Atomic commit: lock the ride to this driver's session AND remove driver from available pool together
+      // Atomic commit: lock the ride to this driver's session AND transition driver status to 'in_transit'
       tx.update(rideRef, {
         ...plan.rideUpdatePayload,
         status: 'assigned',
@@ -214,11 +214,13 @@ export async function claimRideAtomically(params: {
       });
       tx.update(driverRef, {
         isBusy: true,
+        dispatchStatus: 'in_transit',
         updatedAt: serverTimestamp(),
       });
       if (driverPubSnap.exists()) {
         tx.update(driverPublicRef, {
           isBusy: true,
+          dispatchStatus: 'in_transit',
           updatedAt: serverTimestamp(),
         });
       }
@@ -303,16 +305,16 @@ export async function reDispatchTimedOutOfferAtomically(params: {
         lng: Number(current.pickupLng ?? 0),
       };
 
-      // Dynamic GPS matching + automatic radius & system-wide escalation across all online drivers
+      // Dynamic GPS matching strictly within the requested vehicle type (expanding distance if needed)
       let escalatedSelection = selectBestDriverWithEscalation(pickupCoord, freeDrivers, {
         requestedVehicleType: reqType,
         excludeDriverIds: alreadyOffered,
         selfUid: customerId,
         allowSelfFallback: false,
-        escalateToAnyOnlineDriver: true,
+        escalateToAnyOnlineDriver: false,
       });
 
-      // If every online driver in the pool was already tried, recycle cleanly (excluding current timed-out driver first)
+      // If every online matching-vehicle driver in the pool was already tried, recycle cleanly
       if (!escalatedSelection.match && freeDrivers.length > 0) {
         const onlyExcludeCurrent = new Set<string>(
           current.currentOfferDriverId ? [current.currentOfferDriverId] : []
@@ -322,7 +324,7 @@ export async function reDispatchTimedOutOfferAtomically(params: {
           excludeDriverIds: onlyExcludeCurrent,
           selfUid: customerId,
           allowSelfFallback: false,
-          escalateToAnyOnlineDriver: true,
+          escalateToAnyOnlineDriver: false,
         });
       }
 
@@ -406,17 +408,17 @@ export async function dispatchSearchingRideAtomically(params: {
         excludeDriverIds: alreadyOffered,
         selfUid: customerId,
         allowSelfFallback: false,
-        escalateToAnyOnlineDriver: true,
+        escalateToAnyOnlineDriver: false,
       });
 
-      // If all currently online drivers were previously offered in an earlier cycle, recycle so request is fulfilled
+      // If all currently online matching-vehicle drivers were previously offered in an earlier cycle, recycle cleanly
       if (!selection.match && freeDrivers.length > 0) {
         selection = selectBestDriverWithEscalation(pickupCoord, freeDrivers, {
           requestedVehicleType: reqType,
           excludeDriverIds: new Set<string>(),
           selfUid: customerId,
           allowSelfFallback: false,
-          escalateToAnyOnlineDriver: true,
+          escalateToAnyOnlineDriver: false,
         });
       }
 

@@ -61,6 +61,10 @@ import { NakondeSearchBox, type SelectedLocation } from './NakondeSearchBox';
 import { NavigationDirectionsCard } from './NavigationDirectionsCard';
 import { GpsPermissionPrompt } from './GpsPermissionPrompt';
 import {
+  notifyRideCancelledApi,
+  requestMatchingDriverViaApi,
+} from '../utils/rideDispatchApi';
+import {
   type PhoneLocationFix,
   type PhoneLocationPermissionState,
   analyzeLocationFixQuality,
@@ -936,7 +940,7 @@ export function CustomerView({
         requestedVehicleType: latest.reqType,
         selfUid: user?.uid,
         allowSelfFallback: false,
-        escalateToAnyOnlineDriver: true,
+        escalateToAnyOnlineDriver: false,
         maxDrivers: 10,
         signal: controller.signal,
       })
@@ -1352,10 +1356,15 @@ export function CustomerView({
     if (!activeRide || !isPickupPhaseStatus(activeRide.status)) {
       return null;
     }
-    const pickupCoord = normalizeGeoCoord({
+    const ridePickupCoord = normalizeGeoCoord({
       lat: activeRide.pickupLat,
       lng: activeRide.pickupLng,
     });
+    const liveCustomerCoord =
+      gpsStatus === 'active' && userLocation && isValidGeoCoord(userLocation)
+        ? userLocation
+        : null;
+    const pickupCoord = liveCustomerCoord ?? ridePickupCoord;
     const computed = computeSafeDriveMetrics(
       assignedDriverLive,
       pickupCoord,
@@ -1367,12 +1376,20 @@ export function CustomerView({
       assignedDriverLive &&
         Number.isFinite(assignedDriverLive.lat) &&
         Number.isFinite(assignedDriverLive.lng) &&
-        pickupCoord
+        (pickupCoord || ridePickupCoord)
     );
-    const liveDistanceMeters =
-      hasLiveDriverCoords && pickupCoord && assignedDriverLive
-        ? Math.round(haversineKm(assignedDriverLive, pickupCoord) * 1000)
+    const distToRidePinMeters =
+      hasLiveDriverCoords && ridePickupCoord && assignedDriverLive
+        ? Math.round(haversineKm(assignedDriverLive, ridePickupCoord) * 1000)
         : null;
+    const distToLiveGpsMeters =
+      hasLiveDriverCoords && liveCustomerCoord && assignedDriverLive
+        ? Math.round(haversineKm(assignedDriverLive, liveCustomerCoord) * 1000)
+        : null;
+    const liveDistanceMeters =
+      distToRidePinMeters !== null && distToLiveGpsMeters !== null
+        ? Math.min(distToRidePinMeters, distToLiveGpsMeters)
+        : distToLiveGpsMeters ?? distToRidePinMeters;
 
     const syncedDist =
       typeof activeRide.pickupDistanceKm === 'number' &&
@@ -1668,20 +1685,29 @@ export function CustomerView({
       await terminateCustomerStaleBookings(user.uid);
       clearActiveRideBrowserStorage();
 
-      // 2. Dynamically refresh live GPS coordinates and match closest available driver
-      //    Immediate 5 km radius first -> automatically escalates to any distance & any online category if needed
-      const refreshedPool = await refreshLiveDriverCoordinates();
+      // 2. Call the server-side ride request endpoint (`POST /api/rides/request`) to strictly filter
+      //    for online, unbooked ('available') drivers matching the exact requested vehicle type (car, motorbike, or truck).
+      const reqVehicle: VehicleType = estimatedMetrics.vehicleType;
+      const [apiMatchResult, refreshedPool] = await Promise.all([
+        requestMatchingDriverViaApi({
+          user,
+          pickup,
+          vehicleType: reqVehicle,
+        }),
+        refreshLiveDriverCoordinates(),
+      ]);
+
       const latestAvailableDrivers =
         refreshedPool.availableDrivers.length > 0
           ? refreshedPool.availableDrivers
           : freeStationaryDrivers;
 
-      const reqVehicle: VehicleType = estimatedMetrics.vehicleType;
-      const escalatedSelection = selectBestDriverWithEscalation(pickup, latestAvailableDrivers, {
+      // Local fallback strictly matching the exact requested vehicle type (never cross-category)
+      const localSelection = selectBestDriverWithEscalation(pickup, latestAvailableDrivers, {
         requestedVehicleType: reqVehicle,
         selfUid: user.uid,
         allowSelfFallback: false,
-        escalateToAnyOnlineDriver: true,
+        escalateToAnyOnlineDriver: false,
         maxDrivers: 15,
       });
 
@@ -1698,30 +1724,40 @@ export function CustomerView({
         void persistCustomerPhoneNumber(effectivePhone);
       }
 
+      const apiMatchedDriver = apiMatchResult?.matchedDriver ?? null;
       const allocated = proximityAllocation?.nearestDriver;
       const allocatedDriver = allocated?.driver;
       const useAllocated =
         Boolean(
-          allocatedDriver &&
+          !apiMatchedDriver &&
+            allocatedDriver &&
             allocatedDriver.uid !== user.uid &&
-            escalatedSelection.rankedMatches.some((m) => m.driver.uid === allocatedDriver.uid)
+            (allocatedDriver.vehicleType || 'car') === reqVehicle &&
+            allocatedDriver.dispatchStatus !== 'in_transit' &&
+            allocatedDriver.isBusy !== true &&
+            localSelection.rankedMatches.some((m) => m.driver.uid === allocatedDriver.uid)
         );
-      const firstDriver = useAllocated
-        ? allocatedDriver!
-        : escalatedSelection.match?.driver ?? null;
-      const wasEscalated = !useAllocated && escalatedSelection.escalated;
+      const firstDriver = apiMatchedDriver
+        ? apiMatchedDriver
+        : useAllocated
+          ? allocatedDriver!
+          : localSelection.match?.driver ?? null;
+      const wasEscalated = !apiMatchedDriver && !useAllocated && localSelection.escalated;
 
-      // Compute exact arrival minutes and pickup distance for the matched nearest / extended online driver
+      // Compute exact arrival minutes and pickup distance for the matched online unbooked driver
       let matchedPickupDistanceKm = 0;
       let matchedPickupEtaMins = 0;
-      if (useAllocated && allocated) {
+      if (apiMatchedDriver) {
+        matchedPickupDistanceKm = Math.max(0.1, Number(apiMatchedDriver.distanceKm.toFixed(2)));
+        matchedPickupEtaMins = Math.max(1, Math.round(apiMatchedDriver.etaMinutes));
+      } else if (useAllocated && allocated) {
         matchedPickupDistanceKm = Math.max(0.1, Number(allocated.distanceKm.toFixed(2)));
         matchedPickupEtaMins = Math.max(1, Math.round(allocated.etaMinutes));
-      } else if (escalatedSelection.match && firstDriver) {
-        const roadKm = Math.max(0.1, escalatedSelection.match.distanceKm * 1.25);
+      } else if (localSelection.match && firstDriver) {
+        const roadKm = Math.max(0.1, localSelection.match.distanceKm * 1.25);
         const speedKmh =
           firstDriver.vehicleType === 'motorcycle'
-            ? 30
+            ? 34
             : firstDriver.vehicleType === 'truck'
               ? 24
               : 28;
@@ -1795,9 +1831,9 @@ export function CustomerView({
       setBoundaryNotice(
         firstDriver
           ? wasEscalated
-            ? `Extended to nearest online driver: ${firstDriver.displayName} (${firstDriver.carPlate})${etaLabel}`
+            ? `Extended to nearest available ${formatVehicleTypeLabel(reqVehicle)}: ${firstDriver.displayName} (${firstDriver.carPlate})${etaLabel}`
             : `Ride request sent to ${firstDriver.displayName} (${firstDriver.carPlate})${etaLabel}`
-          : 'Booking created — continuously scanning for the next online driver...'
+          : `Booking created — waiting for an online available ${formatVehicleTypeLabel(reqVehicle)} driver...`
       );
     } catch (err) {
       setBookingError(
@@ -1842,15 +1878,17 @@ export function CustomerView({
         ride: rideToCancel,
         actor: 'customer',
       });
+      await notifyRideCancelledApi(user, rideToCancel.id, rideToCancel.driverId);
       setBoundaryNotice('Ride permanently cancelled. Returning to Home.');
     } catch (err) {
       console.warn('Customer cancel sync warning:', err);
+      void notifyRideCancelledApi(user, rideToCancel.id, rideToCancel.driverId);
       setBoundaryNotice('Ride cancelled. Returning to Home.');
     } finally {
       setCancelBusy(false);
       onReturnHome?.();
     }
-  }, [activeRide, cancelBusy, user?.uid, onReturnHome]);
+  }, [activeRide, cancelBusy, user, onReturnHome]);
 
   const handleSubmitRating = async () => {
     if (!completedRideToRate || ratingSubmitting) return;
@@ -3138,7 +3176,7 @@ export function CustomerView({
                             requestedVehicleType: estimatedMetrics.vehicleType,
                             selfUid: user?.uid,
                             allowSelfFallback: false,
-                            escalateToAnyOnlineDriver: true,
+                            escalateToAnyOnlineDriver: false,
                           })
                         : null;
                     const displayMatch = proximityAllocation?.nearestDriver

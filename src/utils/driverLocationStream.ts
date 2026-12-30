@@ -1,7 +1,7 @@
 import type { User } from 'firebase/auth';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
-import type { RideCategory, VehicleType } from '../types';
+import type { DriverDispatchStatus, RideCategory, VehicleType } from '../types';
 
 export type LivePresenceRole = 'driver' | 'customer' | 'admin';
 
@@ -24,6 +24,8 @@ export interface LiveDriverStreamRecord {
   rideCategory?: RideCategory;
   carModel?: string;
   carPlate?: string;
+  dispatchStatus?: DriverDispatchStatus;
+  isBusy?: boolean;
   source?: 'watchPosition' | 'gps' | 'google_maps_share';
   updatedAt: number;
 }
@@ -45,6 +47,8 @@ export interface PublishLivePresenceParams {
   photoUrl?: string | null;
   carModel?: string;
   carPlate?: string;
+  dispatchStatus?: DriverDispatchStatus;
+  isBusy?: boolean;
   source?: 'watchPosition' | 'gps' | 'google_maps_share';
 }
 
@@ -199,6 +203,8 @@ export async function sendLiveLocationToBackend(
         photoUrl: params.photoUrl ?? user.photoURL ?? undefined,
         carModel: params.carModel,
         carPlate: params.carPlate,
+        dispatchStatus: params.dispatchStatus,
+        isBusy: params.isBusy,
         source: params.source || 'watchPosition',
       }),
     });
@@ -307,9 +313,18 @@ export async function fetchLiveDriverSnapshot(
   }
 }
 
+export interface LiveDriverStatusUpdateEvent {
+  uid: string;
+  dispatchStatus: DriverDispatchStatus;
+  isBusy: boolean;
+  activeRideId?: string | null;
+  updatedAt: number;
+}
+
 export interface LiveDriverStreamHandlers {
   onSnapshot?: (vehicles: LiveDriverStreamRecord[]) => void;
   onLocationUpdate?: (vehicle: LiveDriverStreamRecord) => void;
+  onDriverStatusUpdate?: (update: LiveDriverStatusUpdateEvent) => void;
   onDriverOffline?: (uid: string) => void;
   onConnectionState?: (connected: boolean) => void;
 }
@@ -380,6 +395,31 @@ export function subscribeToLiveDriverStream(handlers: LiveDriverStreamHandlers):
                 typeof parsed.rotationDeg === 'number' && Number.isFinite(parsed.rotationDeg)
                   ? parsed.rotationDeg
                   : parsed.heading || 0,
+            });
+          }
+        } catch {
+          // Ignore malformed event
+        }
+      });
+
+      source.addEventListener('driver_status_update', (ev) => {
+        if (closed) return;
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data) as Partial<LiveDriverStatusUpdateEvent>;
+          if (
+            parsed &&
+            typeof parsed.uid === 'string' &&
+            (parsed.dispatchStatus === 'available' || parsed.dispatchStatus === 'in_transit')
+          ) {
+            handlers.onDriverStatusUpdate?.({
+              uid: parsed.uid,
+              dispatchStatus: parsed.dispatchStatus,
+              isBusy: parsed.dispatchStatus === 'in_transit' || Boolean(parsed.isBusy),
+              activeRideId: typeof parsed.activeRideId === 'string' ? parsed.activeRideId : null,
+              updatedAt:
+                typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
+                  ? parsed.updatedAt
+                  : Date.now(),
             });
           }
         } catch {

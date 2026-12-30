@@ -582,6 +582,11 @@ export function NakondeMap({
     animateCameraTo,
   ]);
 
+  const assignedDriverUidRef = useRef<string | null>(assignedDriver?.uid ?? null);
+  useEffect(() => {
+    assignedDriverUidRef.current = assignedDriver?.uid ?? null;
+  }, [assignedDriver?.uid]);
+
   // Subscribe to real-time backend SSE live presence stream (drivers + customers)
   useEffect(() => {
     return subscribeToLiveDriverStream({
@@ -601,6 +606,18 @@ export function NakondeMap({
             { lat: rec.lat, lng: rec.lng },
             { heading: rec.heading, rotationDeg: rec.rotationDeg, immediate: true }
           );
+          if (rec.role === 'driver' && assignedDriverUidRef.current === rec.uid) {
+            markerRegistryRef.current?.ensureMarker(
+              'driver:assigned',
+              { lat: rec.lat, lng: rec.lng },
+              { heading: rec.heading, rotationDeg: rec.rotationDeg }
+            );
+            markerRegistryRef.current?.setPosition(
+              'driver:assigned',
+              { lat: rec.lat, lng: rec.lng },
+              { heading: rec.heading, rotationDeg: rec.rotationDeg, immediate: true }
+            );
+          }
         }
         setStreamPresenceMap(next);
       },
@@ -617,6 +634,20 @@ export function NakondeMap({
           { lat: rec.lat, lng: rec.lng },
           { heading: rec.heading, rotationDeg: rec.rotationDeg, durationMs: 650 }
         );
+
+        // Mirror live point A -> point B movement instantaneously on the active assigned vehicle icon too
+        if (rec.role === 'driver' && assignedDriverUidRef.current === rec.uid) {
+          markerRegistryRef.current?.ensureMarker(
+            'driver:assigned',
+            { lat: rec.lat, lng: rec.lng },
+            { heading: rec.heading, rotationDeg: rec.rotationDeg }
+          );
+          markerRegistryRef.current?.setPosition(
+            'driver:assigned',
+            { lat: rec.lat, lng: rec.lng },
+            { heading: rec.heading, rotationDeg: rec.rotationDeg, durationMs: 650 }
+          );
+        }
 
         const now = Date.now();
         const existingTrail = driverTrailsRef.current.get(rec.uid) ?? [];
@@ -639,9 +670,10 @@ export function NakondeMap({
             prevRec.displayName === rec.displayName &&
             prevRec.photoUrl === rec.photoUrl &&
             prevRec.isMoving === rec.isMoving &&
-            Math.abs(prevRec.speedKmh - rec.speedKmh) < 2 &&
-            Math.abs(prevRec.lat - rec.lat) < 0.00015 &&
-            Math.abs(prevRec.lng - rec.lng) < 0.00015
+            Math.abs(prevRec.speedKmh - rec.speedKmh) < 1.5 &&
+            Math.abs(shortestAngleDiff(prevRec.rotationDeg ?? prevRec.heading, rec.rotationDeg ?? rec.heading)) < 5 &&
+            Math.abs(prevRec.lat - rec.lat) < 0.000018 &&
+            Math.abs(prevRec.lng - rec.lng) < 0.000018
           ) {
             return prev;
           }
@@ -721,6 +753,30 @@ export function NakondeMap({
     );
   }, [streamPresenceMap, currentUserUid]);
 
+  // Overlay live SSE presence onto assignedDriver so Customer & Admin maps mirror point A -> B movement seamlessly
+  const liveAssignedDriver = useMemo(() => {
+    if (!assignedDriver) return null;
+    const liveRec = assignedDriver.uid ? streamPresenceMap[assignedDriver.uid] : undefined;
+    if (
+      liveRec &&
+      liveRec.role === 'driver' &&
+      isValidGeoCoord({ lat: liveRec.lat, lng: liveRec.lng })
+    ) {
+      return {
+        ...assignedDriver,
+        lat: liveRec.lat,
+        lng: liveRec.lng,
+        heading: Number.isFinite(liveRec.heading) ? liveRec.heading : assignedDriver.heading,
+        rotationDeg: Number.isFinite(liveRec.rotationDeg)
+          ? liveRec.rotationDeg
+          : assignedDriver.rotationDeg ?? assignedDriver.heading,
+        isMoving: Boolean(liveRec.isMoving),
+        speedKmh: Number.isFinite(liveRec.speedKmh) ? liveRec.speedKmh : assignedDriver.speedKmh,
+      };
+    }
+    return assignedDriver;
+  }, [assignedDriver, streamPresenceMap]);
+
   // Keep ImperativeMarkerRegistry synced with all drivers, assigned driver, remote customers & current user
   useEffect(() => {
     const registry = markerRegistryRef.current;
@@ -728,7 +784,7 @@ export function NakondeMap({
     const activeIds = new Set<string>();
 
     for (const d of mergedDrivers) {
-      if (assignedDriver?.uid && d.uid === assignedDriver.uid) continue;
+      if (liveAssignedDriver?.uid && d.uid === liveAssignedDriver.uid) continue;
       const id = `driver:${d.uid}`;
       activeIds.add(id);
       const rot = d.rotationDeg ?? d.heading ?? 0;
@@ -736,19 +792,19 @@ export function NakondeMap({
       registry.setPosition(id, { lat: d.lat, lng: d.lng }, { heading: d.heading ?? 0, rotationDeg: rot });
     }
 
-    if (assignedDriver && isValidGeoCoord({ lat: assignedDriver.lat, lng: assignedDriver.lng })) {
+    if (liveAssignedDriver && isValidGeoCoord({ lat: liveAssignedDriver.lat, lng: liveAssignedDriver.lng })) {
       const id = 'driver:assigned';
       activeIds.add(id);
-      const rot = assignedDriver.rotationDeg ?? assignedDriver.heading ?? 0;
+      const rot = liveAssignedDriver.rotationDeg ?? liveAssignedDriver.heading ?? 0;
       registry.ensureMarker(
         id,
-        { lat: assignedDriver.lat, lng: assignedDriver.lng },
-        { heading: assignedDriver.heading ?? 0, rotationDeg: rot }
+        { lat: liveAssignedDriver.lat, lng: liveAssignedDriver.lng },
+        { heading: liveAssignedDriver.heading ?? 0, rotationDeg: rot }
       );
       registry.setPosition(
         id,
-        { lat: assignedDriver.lat, lng: assignedDriver.lng },
-        { heading: assignedDriver.heading ?? 0, rotationDeg: rot }
+        { lat: liveAssignedDriver.lat, lng: liveAssignedDriver.lng },
+        { heading: liveAssignedDriver.heading ?? 0, rotationDeg: rot }
       );
     }
 
@@ -761,7 +817,7 @@ export function NakondeMap({
 
     const showOwnUserPin =
       Boolean(userLocation && isValidGeoCoord(userLocation)) &&
-      (!assignedDriver || !assignedDriver.uid || assignedDriver.uid !== currentUserUid);
+      (!liveAssignedDriver || !liveAssignedDriver.uid || liveAssignedDriver.uid !== currentUserUid);
 
     if (showOwnUserPin && userLocation) {
       const id = 'user:self';
@@ -781,7 +837,7 @@ export function NakondeMap({
     }
   }, [
     mergedDrivers,
-    assignedDriver,
+    liveAssignedDriver,
     liveRemoteCustomers,
     userLocation,
     userHeading,
@@ -1752,7 +1808,7 @@ export function NakondeMap({
         })}
 
         {/* Assigned / Own Active Driver Vehicle (Prominent Upright 3D Standing Vehicle + Live Compass Beam) */}
-        {assignedDriver && isValidGeoCoord({ lat: assignedDriver.lat, lng: assignedDriver.lng }) && (
+        {liveAssignedDriver && isValidGeoCoord({ lat: liveAssignedDriver.lat, lng: liveAssignedDriver.lng }) && (
           <div
             ref={(el) => registerMarkerNode('driver:assigned', 'root', el)}
             className="absolute top-0 left-0 will-change-transform pointer-events-none z-30"
@@ -1773,18 +1829,18 @@ export function NakondeMap({
                 className="relative z-10 will-change-transform bg-transparent"
               >
                 <TransparentVehicleMarker
-                  vehicleType={assignedDriver.vehicleType || 'car'}
-                  rideCategory={resolveDriverRideCategory(assignedDriver)}
-                  alt={`${assignedDriver.name} ${formatVehicleTypeLabel(assignedDriver.vehicleType)}`}
+                  vehicleType={liveAssignedDriver.vehicleType || 'car'}
+                  rideCategory={resolveDriverRideCategory(liveAssignedDriver)}
+                  alt={`${liveAssignedDriver.name} ${formatVehicleTypeLabel(liveAssignedDriver.vehicleType)}`}
                   sizePx={82}
-                  heading={assignedDriver.rotationDeg ?? assignedDriver.heading}
+                  heading={liveAssignedDriver.rotationDeg ?? liveAssignedDriver.heading}
                   highlighted={true}
                 />
               </div>
               <span className="mt-1 px-2.5 py-0.5 rounded-md bg-slate-900/95 text-white text-[10.5px] font-bold shadow-md whitespace-nowrap">
-                {assignedDriver.name.split(' ')[0]} · {assignedDriver.carPlate}
-                {assignedDriver.isMoving && assignedDriver.speedKmh && assignedDriver.speedKmh >= 2
-                  ? ` · ${Math.round(assignedDriver.speedKmh)} km/h`
+                {liveAssignedDriver.name.split(' ')[0]} · {liveAssignedDriver.carPlate}
+                {liveAssignedDriver.isMoving && liveAssignedDriver.speedKmh && liveAssignedDriver.speedKmh >= 2
+                  ? ` · ${Math.round(liveAssignedDriver.speedKmh)} km/h`
                   : ''}
               </span>
             </div>

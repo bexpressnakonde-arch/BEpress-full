@@ -497,10 +497,10 @@ export function speakDriverNearbyAtPickup(
   const safePickup = pickupName.trim() || 'your pickup point';
   const distClause =
     typeof distanceMeters === 'number' && Number.isFinite(distanceMeters) && distanceMeters > 10
-      ? ` about ${Math.round(distanceMeters)} meters away`
+      ? ` (${Math.round(distanceMeters)} meters away)`
       : '';
   speakNavigationText(
-    `Attention! ${safeDriver} is nearby${distClause} at ${safePickup}. Please prepare to board.`,
+    `Your ride has arrived! ${safeDriver} has reached your location at ${safePickup}${distClause}. Please come out and board.`,
     { enabled, chime: 'arrive', force: true }
   );
 }

@@ -111,7 +111,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'uid', 'name', 'phone', 'nrc', 'licenseNumber', 'vehicleType', 'rideCategory', 'carModel', 'carPlate',
-          'carPhoto', 'driverPhoto', 'momoNumber', 'isOnline', 'isBusy', 'isMoving', 'speedKmh', 'status',
+          'carPhoto', 'driverPhoto', 'momoNumber', 'isOnline', 'isBusy', 'dispatchStatus', 'isMoving', 'speedKmh', 'status',
           'subscriptionPlan', 'subscriptionStatus', 'subscriptionStartDate', 'subscriptionEndDate',
           'lat', 'lng', 'heading', 'ratingAvg', 'ratingCount', 'totalRides', 'lastReceiptCode',
           'referralPromoCode', 'referralPromoOwnerUid',
@@ -131,6 +131,7 @@ service cloud.firestore {
         data.momoNumber is string && data.momoNumber.size() >= 6 && data.momoNumber.size() <= 32 &&
         data.isOnline is bool &&
         (!('isBusy' in data.keys()) || data.isBusy is bool) &&
+        (!('dispatchStatus' in data.keys()) || data.dispatchStatus in ['available', 'in_transit']) &&
         (!('isMoving' in data.keys()) || data.isMoving is bool) &&
         (!('speedKmh' in data.keys()) || (data.speedKmh is number && data.speedKmh >= 0 && data.speedKmh <= 200)) &&
         data.status in ['pending', 'active', 'blocked'] &&
@@ -158,7 +159,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'uid', 'displayName', 'vehicleType', 'rideCategory', 'carModel', 'carPlate', 'carPhoto', 'driverPhoto',
-          'isOnline', 'isBusy', 'isMoving', 'speedKmh', 'status', 'subscriptionPlan', 'subscriptionStatus', 'subscriptionStartDate', 'subscriptionEndDate',
+          'isOnline', 'isBusy', 'dispatchStatus', 'isMoving', 'speedKmh', 'status', 'subscriptionPlan', 'subscriptionStatus', 'subscriptionStartDate', 'subscriptionEndDate',
           'lat', 'lng', 'heading', 'ratingAvg', 'ratingCount', 'totalRides',
           'referralPromoCode', 'referralPromoOwnerUid', 'updatedAt'
         ]) &&
@@ -172,6 +173,7 @@ service cloud.firestore {
         data.driverPhoto is string && data.driverPhoto.size() <= 200000 &&
         data.isOnline is bool &&
         (!('isBusy' in data.keys()) || data.isBusy is bool) &&
+        (!('dispatchStatus' in data.keys()) || data.dispatchStatus in ['available', 'in_transit']) &&
         (!('isMoving' in data.keys()) || data.isMoving is bool) &&
         (!('speedKmh' in data.keys()) || (data.speedKmh is number && data.speedKmh >= 0 && data.speedKmh <= 200)) &&
         data.status in ['pending', 'active', 'blocked'] &&
@@ -815,7 +817,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time && (
           hasAdminTask('drivers') || hasAdminTask('subscriptions') || hasAdminTask('alerts') ||
           ((hasAdminTask('rides') || hasAdminTask('overview')) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'isMoving', 'speedKmh', 'updatedAt']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'dispatchStatus', 'isMoving', 'speedKmh', 'updatedAt']) &&
             (!incoming().isOnline || (
               existing().status == 'active' &&
               existing().subscriptionStatus == 'active' &&
@@ -823,25 +825,26 @@ service cloud.firestore {
             ))) ||
           (driverId == request.auth.uid && (
             // Action: Go Online/Offline, Update Nakonde GPS location & Stationary/Moving telemetry
-            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'dispatchStatus', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
               (!incoming().isOnline || (
                 existing().status == 'active' &&
                 existing().subscriptionStatus == 'active' &&
                 existing().subscriptionEndDate > request.time.toMillis()
               ))) ||
             // Action: Sync Mission Busy / Online / Stationary State when accepting, cancelling, or completing a trip
-            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'isMoving', 'speedKmh', 'updatedAt']) &&
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'dispatchStatus', 'isMoving', 'speedKmh', 'updatedAt']) &&
               (!incoming().isOnline || (
                 existing().status == 'active' &&
                 existing().subscriptionStatus == 'active' &&
                 existing().subscriptionEndDate > request.time.toMillis()
               ))) ||
-            (incoming().diff(existing()).affectedKeys().hasOnly(['isBusy', 'isMoving', 'speedKmh', 'updatedAt'])) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isBusy', 'dispatchStatus', 'isMoving', 'speedKmh', 'updatedAt'])) ||
             // Action: Submit or Update Subscription Renewal (locks dispatch status, forces offline & non-busy until Admin approval)
-            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'subscriptionPlan', 'subscriptionStatus', 'isOnline', 'isBusy', 'updatedAt']) &&
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'subscriptionPlan', 'subscriptionStatus', 'isOnline', 'isBusy', 'dispatchStatus', 'updatedAt']) &&
               incoming().subscriptionStatus == 'pending' &&
               incoming().isOnline == false &&
               (!('isBusy' in incoming().keys()) || incoming().isBusy == false) &&
+              (!('dispatchStatus' in incoming().keys()) || incoming().dispatchStatus == 'available') &&
               (incoming().status == existing().status || incoming().status in ['blocked', 'pending'])) ||
             // Action: Redeem Admin-Issued Once-Used Permit Code to Activate Driver & Start Subscription Countdown
             (existing().subscriptionStatus == 'code_issued' &&
@@ -920,7 +923,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time && (
           hasAdminTask('drivers') || hasAdminTask('subscriptions') || hasAdminTask('alerts') ||
           ((hasAdminTask('rides') || hasAdminTask('overview')) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'isMoving', 'speedKmh', 'updatedAt']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'dispatchStatus', 'isMoving', 'speedKmh', 'updatedAt']) &&
             (!incoming().isOnline || (
               existing().status == 'active' &&
               existing().subscriptionStatus == 'active' &&
@@ -928,25 +931,26 @@ service cloud.firestore {
             ))) ||
           (driverId == request.auth.uid && (
             // Action: Go Online/Offline, Update GPS & Stationary/Moving telemetry
-            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'dispatchStatus', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
               (!incoming().isOnline || (
                 existing().status == 'active' &&
                 existing().subscriptionStatus == 'active' &&
                 existing().subscriptionEndDate > request.time.toMillis()
               ))) ||
             // Action: Sync Mission Busy / Online / Stationary State when accepting, cancelling, or completing a trip
-            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'isMoving', 'speedKmh', 'updatedAt']) &&
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'isBusy', 'dispatchStatus', 'isMoving', 'speedKmh', 'updatedAt']) &&
               (!incoming().isOnline || (
                 existing().status == 'active' &&
                 existing().subscriptionStatus == 'active' &&
                 existing().subscriptionEndDate > request.time.toMillis()
               ))) ||
-            (incoming().diff(existing()).affectedKeys().hasOnly(['isBusy', 'isMoving', 'speedKmh', 'updatedAt'])) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isBusy', 'dispatchStatus', 'isMoving', 'speedKmh', 'updatedAt'])) ||
             // Action: Submit or Update Subscription Renewal (locks public dispatch status, forces offline & non-busy until Admin approval)
-            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'subscriptionPlan', 'subscriptionStatus', 'isOnline', 'isBusy', 'updatedAt']) &&
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'subscriptionPlan', 'subscriptionStatus', 'isOnline', 'isBusy', 'dispatchStatus', 'updatedAt']) &&
               incoming().subscriptionStatus == 'pending' &&
               incoming().isOnline == false &&
               (!('isBusy' in incoming().keys()) || incoming().isBusy == false) &&
+              (!('dispatchStatus' in incoming().keys()) || incoming().dispatchStatus == 'available') &&
               (incoming().status == existing().status || incoming().status in ['blocked', 'pending'])) ||
             // Action: Sync public driver activation upon valid once-used permit code redemption
             (existing().subscriptionStatus == 'code_issued' &&

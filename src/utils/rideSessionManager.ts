@@ -321,10 +321,11 @@ export async function terminateRidePermanently(params: {
     });
   }
 
-  // Release the driver's busy flag so they return immediately to online standby
+  // Release the driver's busy flag and revert dispatchStatus back to 'available' in the database
   if (driverUid) {
     const releasePayload = {
       isBusy: false,
+      dispatchStatus: 'available' as const,
       updatedAt: serverTimestamp(),
     };
     await Promise.allSettled([

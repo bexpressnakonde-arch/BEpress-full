@@ -101,6 +101,7 @@ export interface CustomerProfile {
 }
 
 export type DriverAccountStatus = 'pending' | 'active' | 'blocked';
+export type DriverDispatchStatus = 'available' | 'in_transit';
 export type SubscriptionStatus = 'none' | 'pending' | 'code_issued' | 'active' | 'expired' | 'rejected';
 
 export interface DriverProfile {
@@ -118,6 +119,7 @@ export interface DriverProfile {
   momoNumber: string;
   isOnline: boolean;
   isBusy?: boolean;
+  dispatchStatus?: DriverDispatchStatus;
   isMoving?: boolean;
   speedKmh?: number;
   status: DriverAccountStatus;
@@ -149,6 +151,7 @@ export interface DriverPublic {
   driverPhoto: string;
   isOnline: boolean;
   isBusy?: boolean;
+  dispatchStatus?: DriverDispatchStatus;
   isMoving?: boolean;
   speedKmh?: number;
   status: DriverAccountStatus;

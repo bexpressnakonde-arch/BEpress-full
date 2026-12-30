@@ -169,7 +169,7 @@ export function isApprovedAvailableDriver(driver: DriverPublic, nowMs = Date.now
   if (!driver) return false;
   if (driver.status !== 'active') return false;
   if (driver.isOnline !== true) return false;
-  if (driver.isBusy === true) return false;
+  if (driver.isBusy === true || driver.dispatchStatus === 'in_transit') return false;
   if (!isValidGeoCoord({ lat: driver.lat, lng: driver.lng })) return false;
   return isSubscriptionCurrentlyActive(
     driver.subscriptionStatus,
@@ -344,13 +344,12 @@ function rankDriverPoolSynchronously(
         speedKmh: driver.speedKmh,
       });
       const alignment = computeDriverOrientationAlignment(target, driver);
-      const effectiveDistanceMeters =
-        metric.distanceMeters + alignment.orientationPenaltyMeters;
-      const effectiveDurationSeconds =
-        metric.durationSeconds + alignment.orientationPenaltySeconds;
+      const effectiveDistanceMeters = straightMeters;
+      const effectiveDurationSeconds = metric.durationSeconds;
       return {
         driver,
         straightMeters,
+        orientationPenaltyMeters: alignment.orientationPenaltyMeters,
         durationSeconds: effectiveDurationSeconds,
         etaMinutes: Math.max(1, Math.round(effectiveDurationSeconds / 60)),
         distanceMeters: metric.distanceMeters,
@@ -364,11 +363,13 @@ function rankDriverPoolSynchronously(
     })
     .sort(
       (a, b) =>
-        a.effectiveDistanceMeters - b.effectiveDistanceMeters ||
+        // Priority 1 & 2: Strictly follow live coordinates of who is nearest first
         a.straightMeters - b.straightMeters ||
+        a.distanceMeters - b.distanceMeters ||
+        a.orientationPenaltyMeters - b.orientationPenaltyMeters ||
         a.durationSeconds - b.durationSeconds
     )
-    .map(({ straightMeters: _s, ...match }) => match);
+    .map(({ straightMeters: _s, orientationPenaltyMeters: _p, ...match }) => match);
 }
 
 /**
@@ -401,7 +402,7 @@ function resolveEscalatedDriverPool(
     typeof options?.immediateRadiusKm === 'number' && options.immediateRadiusKm > 0
       ? options.immediateRadiusKm
       : IMMEDIATE_DISPATCH_RADIUS_KM;
-  const escalateAnyVehicle = options?.escalateToAnyOnlineDriver !== false;
+  const escalateAnyVehicle = options?.escalateToAnyOnlineDriver === true;
   const nowMs = Date.now();
 
   const allApproved = activeDrivers.filter((d) => {
@@ -535,7 +536,7 @@ export async function allocateNearestDriverByTravelTime(
     selfUid: options?.selfUid,
     allowSelfFallback: options?.allowSelfFallback ?? true,
     immediateRadiusKm: options?.immediateRadiusKm,
-    escalateToAnyOnlineDriver: options?.escalateToAnyOnlineDriver ?? true,
+    escalateToAnyOnlineDriver: options?.escalateToAnyOnlineDriver ?? false,
   });
 
   if (pool.length === 0 || tier === 'none') {
@@ -574,10 +575,11 @@ export async function allocateNearestDriverByTravelTime(
     const driver = driverMap.get(row.vehicleId);
     if (!driver) continue;
     const alignment = computeDriverOrientationAlignment(target, driver);
-    const effectiveDistanceMeters =
-      row.distanceMeters + alignment.orientationPenaltyMeters;
-    const effectiveDurationSeconds =
-      row.durationSeconds + alignment.orientationPenaltySeconds;
+    const straightMeters = Math.round(
+      haversineKm(target, { lat: driver.lat, lng: driver.lng }) * 1000
+    );
+    const effectiveDistanceMeters = straightMeters;
+    const effectiveDurationSeconds = row.durationSeconds;
     rankedDrivers.push({
       driver,
       durationSeconds: effectiveDurationSeconds,
@@ -592,13 +594,11 @@ export async function allocateNearestDriverByTravelTime(
     });
   }
 
-  // Nearest-neighbor + orientation/rotation alignment ranking
+  // Strict coordinate-first nearest ranking, using road distance & ETA only as tie-breakers
   rankedDrivers.sort(
     (a, b) =>
       a.effectiveDistanceMeters - b.effectiveDistanceMeters ||
       a.distanceMeters - b.distanceMeters ||
-      haversineKm(target, { lat: a.driver.lat, lng: a.driver.lng }) -
-        haversineKm(target, { lat: b.driver.lat, lng: b.driver.lng }) ||
       a.durationSeconds - b.durationSeconds
   );
 

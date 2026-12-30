@@ -1297,7 +1297,16 @@ Return strictly valid JSON matching the schema.`;
     rideCategory?: string;
     carModel?: string;
     carPlate?: string;
+    dispatchStatus?: 'available' | 'in_transit';
+    isBusy?: boolean;
     source: 'watchPosition' | 'gps' | 'google_maps_share';
+    updatedAt: number;
+  }
+
+  interface DriverDispatchCacheEntry {
+    dispatchStatus: 'available' | 'in_transit';
+    isBusy: boolean;
+    activeRideId: string | null;
     updatedAt: number;
   }
 
@@ -1305,6 +1314,7 @@ Return strictly valid JSON matching the schema.`;
   const MAX_LIVE_DRIVERS = 500;
   const MAX_SSE_CLIENTS = 200;
   const liveDriverStreamStore = new Map<string, LivePresenceLocationRecord>();
+  const driverDispatchStatusCache = new Map<string, DriverDispatchCacheEntry>();
   const sseSubscribers = new Set<Response>();
 
   const pruneStaleLiveDrivers = (nowMs: number) => {
@@ -1548,6 +1558,26 @@ Return strictly valid JSON matching the schema.`;
       if (oldestUid) liveDriverStreamStore.delete(oldestUid);
     }
 
+    const existingPresence = liveDriverStreamStore.get(verified.uid);
+    const cachedDispatch = driverDispatchStatusCache.get(verified.uid);
+    const incomingDispatchStatus: 'available' | 'in_transit' | undefined =
+      body?.dispatchStatus === 'in_transit' || body?.dispatchStatus === 'available'
+        ? body.dispatchStatus
+        : typeof body?.isBusy === 'boolean'
+          ? body.isBusy
+            ? 'in_transit'
+            : 'available'
+          : undefined;
+    const resolvedDispatchStatus: 'available' | 'in_transit' | undefined =
+      role === 'driver'
+        ? incomingDispatchStatus ??
+          cachedDispatch?.dispatchStatus ??
+          existingPresence?.dispatchStatus ??
+          'available'
+        : undefined;
+    const resolvedIsBusy: boolean | undefined =
+      role === 'driver' ? resolvedDispatchStatus === 'in_transit' : undefined;
+
     // Strict PII isolation: never store or broadcast email or private contact info
     const record: LivePresenceLocationRecord = {
       uid: verified.uid,
@@ -1568,6 +1598,8 @@ Return strictly valid JSON matching the schema.`;
       rideCategory,
       carModel,
       carPlate,
+      dispatchStatus: resolvedDispatchStatus,
+      isBusy: resolvedIsBusy,
       source,
       updatedAt: now,
     };
@@ -1688,6 +1720,677 @@ Return strictly valid JSON matching the schema.`;
     req.on('close', () => {
       clearInterval(keepaliveTimer);
       sseSubscribers.delete(res);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Ride Lifecycle & Strict Vehicle-Filtered Dispatch API Endpoints
+  //   - POST /api/rides/request        : Filter strictly for online, unbooked drivers matching requested vehicleType
+  //   - POST /api/rides/:rideId/accept : Transition driver status -> 'in_transit' in DB + live stream + nav payload
+  //   - POST /api/rides/:rideId/complete: Automatically revert driver status -> 'available' in DB + live stream
+  //   - POST /api/rides/:rideId/cancel : Automatically revert driver status -> 'available' in DB + live stream
+  // ---------------------------------------------------------------------------
+  const DOC_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+  const normalizeRequestedVehicleType = (raw: unknown): 'car' | 'motorcycle' | 'truck' | null => {
+    if (typeof raw !== 'string') return null;
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'car' || normalized === 'taxi') return 'car';
+    if (normalized === 'motorcycle' || normalized === 'motorbike' || normalized === 'moto') {
+      return 'motorcycle';
+    }
+    if (normalized === 'truck' || normalized === 'ride_truck') return 'truck';
+    return null;
+  };
+
+  const haversineDistanceKm = (
+    a: { lat: number; lng: number },
+    b: { lat: number; lng: number }
+  ): number => {
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const R = 6371;
+    const dLat = toRad(b.lat - a.lat);
+    const dLng = toRad(b.lng - a.lng);
+    const sinLat = Math.sin(dLat / 2);
+    const sinLng = Math.sin(dLng / 2);
+    const h =
+      sinLat * sinLat +
+      Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinLng * sinLng;
+    return 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
+  };
+
+  type FirestoreRestValue = {
+    stringValue?: string;
+    booleanValue?: boolean;
+    integerValue?: string;
+    doubleValue?: number;
+    nullValue?: null;
+    timestampValue?: string;
+    arrayValue?: { values?: FirestoreRestValue[] };
+    mapValue?: { fields?: Record<string, FirestoreRestValue> };
+  };
+
+  const decodeFirestoreValue = (val: FirestoreRestValue | undefined): unknown => {
+    if (!val || typeof val !== 'object') return undefined;
+    if ('stringValue' in val) return val.stringValue;
+    if ('booleanValue' in val) return val.booleanValue;
+    if ('doubleValue' in val) return Number(val.doubleValue);
+    if ('integerValue' in val) return Number(val.integerValue);
+    if ('nullValue' in val) return null;
+    if ('timestampValue' in val) return val.timestampValue;
+    if ('arrayValue' in val) {
+      const vals = val.arrayValue?.values;
+      return Array.isArray(vals) ? vals.map((v) => decodeFirestoreValue(v)) : [];
+    }
+    if ('mapValue' in val) {
+      const out: Record<string, unknown> = {};
+      const fields = val.mapValue?.fields || {};
+      for (const [k, v] of Object.entries(fields)) {
+        out[k] = decodeFirestoreValue(v);
+      }
+      return out;
+    }
+    return undefined;
+  };
+
+  const decodeFirestoreDoc = (
+    docObj: { name?: string; fields?: Record<string, FirestoreRestValue> } | undefined
+  ): Record<string, unknown> | null => {
+    if (!docObj || !docObj.fields) return null;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(docObj.fields)) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    if (typeof docObj.name === 'string') {
+      const segments = docObj.name.split('/');
+      out._docId = segments[segments.length - 1] || '';
+    }
+    return out;
+  };
+
+  async function getFirestoreDocWithToken(
+    authHeader: string,
+    collectionName: 'rides' | 'drivers' | 'drivers_public',
+    docId: string
+  ): Promise<Record<string, unknown> | null> {
+    if (!FIREBASE_PROJECT_ID || !authHeader || !DOC_ID_REGEX.test(docId)) return null;
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents/${collectionName}/${encodeURIComponent(
+      docId
+    )}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const resp = await fetch(docUrl, {
+        method: 'GET',
+        headers: { Authorization: authHeader },
+        signal: controller.signal,
+      });
+      if (!resp.ok) return null;
+      const json = (await resp.json()) as {
+        name?: string;
+        fields?: Record<string, FirestoreRestValue>;
+      };
+      return decodeFirestoreDoc(json);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function queryOnlineDriversPublicWithToken(
+    authHeader: string
+  ): Promise<Array<Record<string, unknown>>> {
+    if (!FIREBASE_PROJECT_ID || !authHeader) return [];
+    const queryUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents:runQuery`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5500);
+    try {
+      const resp = await fetch(queryUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'drivers_public' }],
+            where: {
+              compositeFilter: {
+                op: 'AND',
+                filters: [
+                  {
+                    fieldFilter: {
+                      field: { fieldPath: 'status' },
+                      op: 'EQUAL',
+                      value: { stringValue: 'active' },
+                    },
+                  },
+                  {
+                    fieldFilter: {
+                      field: { fieldPath: 'isOnline' },
+                      op: 'EQUAL',
+                      value: { booleanValue: true },
+                    },
+                  },
+                  {
+                    fieldFilter: {
+                      field: { fieldPath: 'subscriptionStatus' },
+                      op: 'EQUAL',
+                      value: { stringValue: 'active' },
+                    },
+                  },
+                ],
+              },
+            },
+            limit: 150,
+          },
+        }),
+        signal: controller.signal,
+      });
+      if (!resp.ok) return [];
+      const rows = (await resp.json()) as Array<{
+        document?: { name?: string; fields?: Record<string, FirestoreRestValue> };
+      }>;
+      if (!Array.isArray(rows)) return [];
+      const drivers: Array<Record<string, unknown>> = [];
+      for (const row of rows) {
+        const parsed = decodeFirestoreDoc(row?.document);
+        if (parsed) drivers.push(parsed);
+      }
+      return drivers;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function updateDriverDispatchStatusInFirestore(
+    authHeader: string,
+    driverUid: string,
+    nextStatus: 'available' | 'in_transit'
+  ): Promise<boolean> {
+    if (!FIREBASE_PROJECT_ID || !authHeader || !DOC_ID_REGEX.test(driverUid)) {
+      return false;
+    }
+    const isBusy = nextStatus === 'in_transit';
+    const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents:commit`;
+    const baseDocPath = `projects/${FIREBASE_PROJECT_ID}/databases/${FIREBASE_DATABASE_ID}/documents`;
+    const buildWrite = (col: 'drivers' | 'drivers_public') => ({
+      update: {
+        name: `${baseDocPath}/${col}/${driverUid}`,
+        fields: {
+          isBusy: { booleanValue: isBusy },
+          dispatchStatus: { stringValue: nextStatus },
+        },
+      },
+      updateMask: {
+        fieldPaths: ['isBusy', 'dispatchStatus'],
+      },
+      currentDocument: { exists: true },
+      updateTransforms: [
+        {
+          fieldPath: 'updatedAt',
+          setToServerValue: 'REQUEST_TIME',
+        },
+      ],
+    });
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const resp = await fetch(commitUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          writes: [buildWrite('drivers'), buildWrite('drivers_public')],
+        }),
+        signal: controller.signal,
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const syncLiveDriverDispatchState = (
+    driverUid: string,
+    nextStatus: 'available' | 'in_transit',
+    activeRideId: string | null
+  ) => {
+    const now = Date.now();
+    const isBusy = nextStatus === 'in_transit';
+    driverDispatchStatusCache.set(driverUid, {
+      dispatchStatus: nextStatus,
+      isBusy,
+      activeRideId,
+      updatedAt: now,
+    });
+    const liveRec = liveDriverStreamStore.get(driverUid);
+    if (liveRec) {
+      const updatedRecord: LivePresenceLocationRecord = {
+        ...liveRec,
+        dispatchStatus: nextStatus,
+        isBusy,
+        updatedAt: now,
+      };
+      liveDriverStreamStore.set(driverUid, updatedRecord);
+      broadcastSseEvent('location_update', updatedRecord);
+    }
+    broadcastSseEvent('driver_status_update', {
+      uid: driverUid,
+      dispatchStatus: nextStatus,
+      isBusy,
+      activeRideId,
+      updatedAt: now,
+    });
+  };
+
+  // 1) Ride Request Matching Endpoint: strictly filters for online, unbooked drivers matching requested vehicleType
+  app.post('/api/rides/request', async (req: Request, res: Response) => {
+    const authHeader = req.header('authorization');
+    const verified = await verifyFirebaseBearerToken(authHeader);
+    if (!verified || !authHeader) {
+      res.status(401).json({
+        ok: false,
+        error: 'Verified account authentication is required to request a ride.',
+      });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const requestedVehicleType = normalizeRequestedVehicleType(
+      body?.vehicleType ?? body?.requestedVehicleType
+    );
+    if (!requestedVehicleType) {
+      res.status(400).json({
+        ok: false,
+        error: 'A valid vehicleType ("car", "motorcycle", or "truck") is required.',
+      });
+      return;
+    }
+
+    const pickupRaw = (body?.pickup ?? {}) as Record<string, unknown>;
+    const pickupLat = Number(pickupRaw?.lat ?? body?.pickupLat);
+    const pickupLng = Number(pickupRaw?.lng ?? body?.pickupLng);
+    if (
+      !Number.isFinite(pickupLat) ||
+      !Number.isFinite(pickupLng) ||
+      Math.abs(pickupLat) > 90 ||
+      Math.abs(pickupLng) > 180
+    ) {
+      res.status(400).json({
+        ok: false,
+        error: 'Valid pickup latitude and longitude coordinates are required.',
+      });
+      return;
+    }
+
+    const excludeSet = new Set<string>();
+    if (Array.isArray(body?.excludeDriverIds)) {
+      for (const item of body.excludeDriverIds.slice(0, 30)) {
+        if (typeof item === 'string' && DOC_ID_REGEX.test(item.trim())) {
+          excludeSet.add(item.trim());
+        }
+      }
+    }
+
+    const now = Date.now();
+    pruneStaleLiveDrivers(now);
+    const publicDrivers = await queryOnlineDriversPublicWithToken(authHeader);
+
+    const avgSpeedKmh =
+      requestedVehicleType === 'motorcycle' ? 34 : requestedVehicleType === 'truck' ? 24 : 28;
+
+    const matchedDrivers: Array<{
+      uid: string;
+      displayName: string;
+      vehicleType: 'car' | 'motorcycle' | 'truck';
+      rideCategory?: string;
+      carModel: string;
+      carPlate: string;
+      carPhoto: string;
+      driverPhoto: string;
+      isOnline: boolean;
+      isBusy: boolean;
+      dispatchStatus: 'available';
+      status: 'active';
+      subscriptionStatus: 'active';
+      subscriptionEndDate: number;
+      lat: number;
+      lng: number;
+      heading: number;
+      rotationDeg: number;
+      speedKmh: number;
+      isMoving: boolean;
+      ratingAvg: number;
+      ratingCount: number;
+      totalRides: number;
+      distanceKm: number;
+      etaMinutes: number;
+      straightKm: number;
+    }> = [];
+
+    for (const raw of publicDrivers) {
+      const uid =
+        typeof raw.uid === 'string' && raw.uid.trim()
+          ? raw.uid.trim()
+          : typeof raw._docId === 'string'
+            ? raw._docId.trim()
+            : '';
+      if (!uid || uid === verified.uid || excludeSet.has(uid)) continue;
+
+      if (raw.status !== 'active' || raw.isOnline !== true) continue;
+
+      const subEnd = Number(raw.subscriptionEndDate ?? 0);
+      if (raw.subscriptionStatus !== 'active' || !Number.isFinite(subEnd) || subEnd <= now) {
+        continue;
+      }
+
+      // Strict Vehicle Type Filtering: car, motorcycle (motorbike), or truck MUST match exactly
+      const driverVehicleType = normalizeRequestedVehicleType(raw.vehicleType) || 'car';
+      if (driverVehicleType !== requestedVehicleType) continue;
+
+      // Strict Unbooked Filtering: exclude any driver currently booked / 'in_transit' in DB or live state
+      const cachedState = driverDispatchStatusCache.get(uid);
+      const liveRec = liveDriverStreamStore.get(uid);
+      const dbIsBusy = raw.isBusy === true || raw.dispatchStatus === 'in_transit';
+      const cacheIsBusy =
+        cachedState && now - cachedState.updatedAt < 4 * 60 * 60 * 1000
+          ? cachedState.dispatchStatus === 'in_transit' || cachedState.isBusy
+          : false;
+      const liveIsBusy =
+        liveRec && now - liveRec.updatedAt < LIVE_DRIVER_TTL_MS
+          ? liveRec.dispatchStatus === 'in_transit' || liveRec.isBusy === true
+          : false;
+
+      if (dbIsBusy || cacheIsBusy || liveIsBusy) continue;
+
+      const hasFreshLive = Boolean(
+        liveRec &&
+          liveRec.role === 'driver' &&
+          now - liveRec.updatedAt <= 5 * 60 * 1000 &&
+          Number.isFinite(liveRec.lat) &&
+          Number.isFinite(liveRec.lng)
+      );
+      const lat = hasFreshLive ? liveRec!.lat : Number(raw.lat);
+      const lng = hasFreshLive ? liveRec!.lng : Number(raw.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        continue;
+      }
+
+      const straightKm = haversineDistanceKm({ lat: pickupLat, lng: pickupLng }, { lat, lng });
+      const roadKm = Math.max(0.1, Number((straightKm * 1.25).toFixed(2)));
+      const etaMinutes = Math.max(1, Math.round((roadKm / avgSpeedKmh) * 60));
+
+      matchedDrivers.push({
+        uid,
+        displayName:
+          typeof raw.displayName === 'string' && raw.displayName.trim()
+            ? raw.displayName.trim()
+            : 'Online Driver',
+        vehicleType: driverVehicleType,
+        rideCategory: typeof raw.rideCategory === 'string' ? raw.rideCategory : undefined,
+        carModel: typeof raw.carModel === 'string' ? raw.carModel : '',
+        carPlate: typeof raw.carPlate === 'string' ? raw.carPlate : '',
+        carPhoto: typeof raw.carPhoto === 'string' ? raw.carPhoto : '',
+        driverPhoto: typeof raw.driverPhoto === 'string' ? raw.driverPhoto : '',
+        isOnline: true,
+        isBusy: false,
+        dispatchStatus: 'available',
+        status: 'active',
+        subscriptionStatus: 'active',
+        subscriptionEndDate: subEnd,
+        lat,
+        lng,
+        heading: hasFreshLive ? liveRec!.heading : Number(raw.heading ?? 0),
+        rotationDeg: hasFreshLive ? liveRec!.rotationDeg : Number(raw.heading ?? 0),
+        speedKmh: hasFreshLive ? liveRec!.speedKmh : Number(raw.speedKmh ?? 0),
+        isMoving: hasFreshLive ? liveRec!.isMoving : Boolean(raw.isMoving),
+        ratingAvg: Number(raw.ratingAvg ?? 5),
+        ratingCount: Number(raw.ratingCount ?? 0),
+        totalRides: Number(raw.totalRides ?? 0),
+        distanceKm: roadKm,
+        etaMinutes,
+        straightKm,
+      });
+    }
+
+    // Nearest available matching driver first using live coordinates
+    matchedDrivers.sort((a, b) => a.straightKm - b.straightKm || a.etaMinutes - b.etaMinutes);
+
+    const availableDrivers = matchedDrivers.slice(0, 20).map(({ straightKm: _s, ...d }) => d);
+    res.json({
+      ok: true,
+      requestedVehicleType,
+      totalMatching: availableDrivers.length,
+      matchedDriver: availableDrivers[0] ?? null,
+      availableDrivers,
+      serverTime: now,
+    });
+  });
+
+  // 2) Driver Ride Acceptance Endpoint: transitions driver status -> 'in_transit' & returns navigation map target
+  app.post('/api/rides/:rideId/accept', async (req: Request, res: Response) => {
+    const authHeader = req.header('authorization');
+    const verified = await verifyFirebaseBearerToken(authHeader);
+    if (!verified || !authHeader) {
+      res.status(401).json({
+        ok: false,
+        error: 'Verified driver authentication is required.',
+      });
+      return;
+    }
+
+    const rideId = typeof req.params.rideId === 'string' ? req.params.rideId.trim() : '';
+    if (!DOC_ID_REGEX.test(rideId)) {
+      res.status(400).json({ ok: false, error: 'Invalid ride identifier.' });
+      return;
+    }
+
+    const rideDoc = await getFirestoreDocWithToken(authHeader, 'rides', rideId);
+    if (!rideDoc) {
+      res.status(404).json({ ok: false, error: 'Ride not found or access denied.' });
+      return;
+    }
+
+    const rideDriverId = typeof rideDoc.driverId === 'string' ? rideDoc.driverId.trim() : '';
+    const offerDriverId =
+      typeof rideDoc.currentOfferDriverId === 'string' ? rideDoc.currentOfferDriverId.trim() : '';
+    const rideStatus = typeof rideDoc.status === 'string' ? rideDoc.status : '';
+
+    if (rideStatus === 'cancelled' || rideStatus === 'completed') {
+      res.status(409).json({ ok: false, error: 'Ride is already completed or cancelled.' });
+      return;
+    }
+
+    if (rideDriverId !== verified.uid && offerDriverId !== verified.uid) {
+      res.status(403).json({
+        ok: false,
+        error: 'Only the assigned or offered driver can transition to in transit for this ride.',
+      });
+      return;
+    }
+
+    const databaseUpdated = await updateDriverDispatchStatusInFirestore(
+      authHeader,
+      verified.uid,
+      'in_transit'
+    );
+    syncLiveDriverDispatchState(verified.uid, 'in_transit', rideId);
+
+    res.json({
+      ok: true,
+      rideId,
+      driverId: verified.uid,
+      driverStatus: 'in_transit',
+      databaseUpdated,
+      navigationTarget: {
+        pickup: {
+          lat: Number(rideDoc.pickupLat ?? 0),
+          lng: Number(rideDoc.pickupLng ?? 0),
+          name: typeof rideDoc.pickupName === 'string' ? rideDoc.pickupName : 'Pickup',
+        },
+        dropoff: {
+          lat: Number(rideDoc.dropoffLat ?? 0),
+          lng: Number(rideDoc.dropoffLng ?? 0),
+          name: typeof rideDoc.dropoffName === 'string' ? rideDoc.dropoffName : 'Destination',
+        },
+        mode:
+          rideStatus === 'picked_up' || rideStatus === 'in_progress'
+            ? 'dropoff_navigation'
+            : 'pickup_navigation',
+      },
+    });
+  });
+
+  // 3) Drop-Off Completion Endpoint: automatically reverts driver status back to 'available' in DB & live stream
+  app.post('/api/rides/:rideId/complete', async (req: Request, res: Response) => {
+    const authHeader = req.header('authorization');
+    const verified = await verifyFirebaseBearerToken(authHeader);
+    if (!verified || !authHeader) {
+      res.status(401).json({
+        ok: false,
+        error: 'Verified authentication is required to complete a ride.',
+      });
+      return;
+    }
+
+    const rideId = typeof req.params.rideId === 'string' ? req.params.rideId.trim() : '';
+    if (!DOC_ID_REGEX.test(rideId)) {
+      res.status(400).json({ ok: false, error: 'Invalid ride identifier.' });
+      return;
+    }
+
+    const rideDoc = await getFirestoreDocWithToken(authHeader, 'rides', rideId);
+    if (!rideDoc) {
+      res.status(404).json({ ok: false, error: 'Ride not found or access denied.' });
+      return;
+    }
+
+    const assignedDriverId = typeof rideDoc.driverId === 'string' ? rideDoc.driverId.trim() : '';
+    const isAdmin = await isAuthorizedAdminCaller(authHeader);
+
+    if (assignedDriverId !== verified.uid && !isAdmin) {
+      res.status(403).json({
+        ok: false,
+        error: 'Only the assigned driver or an authorized admin can complete this drop-off.',
+      });
+      return;
+    }
+
+    const targetDriverUid = assignedDriverId || verified.uid;
+    const databaseUpdated = await updateDriverDispatchStatusInFirestore(
+      authHeader,
+      targetDriverUid,
+      'available'
+    );
+    syncLiveDriverDispatchState(targetDriverUid, 'available', null);
+
+    res.json({
+      ok: true,
+      rideId,
+      driverId: targetDriverUid,
+      driverStatus: 'available',
+      databaseUpdated,
+    });
+  });
+
+  // 4) Cancellation Endpoint: automatically reverts assigned driver status back to 'available' in DB & live stream
+  app.post('/api/rides/:rideId/cancel', async (req: Request, res: Response) => {
+    const authHeader = req.header('authorization');
+    const verified = await verifyFirebaseBearerToken(authHeader);
+    if (!verified || !authHeader) {
+      res.status(401).json({
+        ok: false,
+        error: 'Verified authentication is required to cancel a ride.',
+      });
+      return;
+    }
+
+    const rideId = typeof req.params.rideId === 'string' ? req.params.rideId.trim() : '';
+    if (!DOC_ID_REGEX.test(rideId)) {
+      res.status(400).json({ ok: false, error: 'Invalid ride identifier.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const requestedDriverId =
+      typeof body.driverId === 'string' && DOC_ID_REGEX.test(body.driverId.trim())
+        ? body.driverId.trim()
+        : '';
+
+    const rideDoc = await getFirestoreDocWithToken(authHeader, 'rides', rideId);
+    const isAdmin = await isAuthorizedAdminCaller(authHeader);
+
+    let targetDriverUid = '';
+    if (rideDoc) {
+      const customerId = typeof rideDoc.customerId === 'string' ? rideDoc.customerId.trim() : '';
+      const assignedDriverId = typeof rideDoc.driverId === 'string' ? rideDoc.driverId.trim() : '';
+      const offerDriverId =
+        typeof rideDoc.currentOfferDriverId === 'string' ? rideDoc.currentOfferDriverId.trim() : '';
+
+      const isParticipant =
+        customerId === verified.uid ||
+        assignedDriverId === verified.uid ||
+        offerDriverId === verified.uid ||
+        isAdmin;
+
+      if (!isParticipant) {
+        res.status(403).json({
+          ok: false,
+          error: 'Only the passenger, assigned driver, or an authorized admin can cancel this ride.',
+        });
+        return;
+      }
+
+      targetDriverUid = assignedDriverId || (requestedDriverId === verified.uid ? requestedDriverId : '');
+    } else if (requestedDriverId === verified.uid || isAdmin) {
+      // Pre-acceptance ride may have already been deleted by customer; allow driver/admin self-release
+      targetDriverUid = requestedDriverId;
+    } else {
+      // Pre-acceptance deleted ride by customer (no assigned driver to revert)
+      res.json({
+        ok: true,
+        rideId,
+        driverId: null,
+        driverStatus: 'available',
+        databaseUpdated: false,
+      });
+      return;
+    }
+
+    let databaseUpdated = false;
+    if (targetDriverUid) {
+      if (targetDriverUid === verified.uid || isAdmin) {
+        databaseUpdated = await updateDriverDispatchStatusInFirestore(
+          authHeader,
+          targetDriverUid,
+          'available'
+        );
+      }
+      // Immediately revert driver status in live presence cache & SSE stream so dispatch pool updates right away
+      syncLiveDriverDispatchState(targetDriverUid, 'available', null);
+    }
+
+    res.json({
+      ok: true,
+      rideId,
+      driverId: targetDriverUid || null,
+      driverStatus: 'available',
+      databaseUpdated,
     });
   });
 

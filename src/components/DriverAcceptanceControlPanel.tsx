@@ -247,16 +247,17 @@ export function DriverAcceptanceControlPanel({
             <span className="font-semibold">
               {insidePickupZone ? (
                 <>
-                  <strong>Inside Pickup Zone</strong> — High-priority arrival alert sent to{' '}
-                  {ride?.customerName || 'passenger'}. Confirm passenger pickup below to unlock drop-off navigation.
+                  <strong>Inside Pickup Zone</strong> — Passenger phone rung with{' '}
+                  <span className="font-extrabold">&ldquo;Your ride has arrived!&rdquo;</span> Confirm
+                  passenger pickup below to unlock drop-off navigation.
                 </>
               ) : (
                 <>
                   Passenger notified:{' '}
                   <span className="font-extrabold">
-                    &ldquo;Driver accepted your request, arriving in {customerVoiceEtaText}.&rdquo;
+                    &ldquo;Your ride has been accepted by {ride?.driverName || 'your driver'}. {customerVoiceEtaText} remaining.&rdquo;
                   </span>{' '}
-                  Pickup HUD stays locked until you confirm passenger pickup.
+                  Pickup window stays locked to you until you confirm pickup.
                 </>
               )}
             </span>

@@ -477,12 +477,12 @@ export function triggerPassengerDriverNearbyAlert(params: PassengerProximityAler
   const vehicleSummary = [safeCar, safePlate].filter(Boolean).join(' · ');
   const distText =
     safeMeters !== null && safeMeters > 0 ? ` (~${safeMeters}m away)` : '';
-  const title = `Driver Nearby · ${safeDriver}`;
-  const body = `${safeDriver}${vehicleSummary ? ` (${vehicleSummary})` : ''} has entered your pickup zone at ${safePickup}${distText}. Please get ready to board!`;
+  const title = `Your Ride Has Arrived · ${safeDriver}`;
+  const body = `Your ride has arrived! ${safeDriver}${vehicleSummary ? ` (${vehicleSummary})` : ''} has reached your pickup zone at ${safePickup}${distText}. Please come out and board.`;
   const tag = `bexpress-nearby-${safeRideId}`;
 
-  // 1. Background-capable HTML5 ringtone + vibration + voiceover
-  startPassengerArrivalRingtone(3);
+  // 1. Background-capable HTML5 ringtone + vibration + 'Your ride has arrived' voiceover
+  startPassengerArrivalRingtone(4);
   speakDriverNearbyAtPickup(safeDriver, safePickup, safeMeters ?? undefined, true);
 
   // 2. High-priority OS push notification via Service Worker (works in background/lock screen)
