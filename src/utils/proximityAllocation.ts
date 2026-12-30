@@ -1,5 +1,6 @@
-import { haversineKm, isSubscriptionCurrentlyActive } from '../data/nakondePlaces';
+import { isSubscriptionCurrentlyActive } from '../data/nakondePlaces';
 import type { DriverPublic, LatLngLiteral, VehicleType } from '../types';
+import { computeGeodeticDistanceKm, computeGeodeticDistanceMeters } from './geodetic';
 import { computeBearingDegrees, isValidGeoCoord } from './phoneLocation';
 
 export interface VehicleLocationInput {
@@ -182,7 +183,7 @@ export function estimateVehicleTravelMetric(
   target: LatLngLiteral,
   vehicle: VehicleLocationInput
 ): VehicleMatrixResult {
-  const straightKm = haversineKm(target, { lat: vehicle.lat, lng: vehicle.lng });
+  const straightKm = computeGeodeticDistanceKm(target, { lat: vehicle.lat, lng: vehicle.lng });
   const roadKm = Math.max(0.05, straightKm * ROAD_DETOUR_FACTOR);
   const distanceMeters = Math.round(roadKm * 1000);
   const speedKmh = averageSpeedKmhForVehicle(vehicle.vehicleType);
@@ -222,12 +223,12 @@ export async function computeDistanceMatrixForVehicles(
     return { results: [], source: 'estimated' };
   }
 
-  // Pre-filter to the closest 25 vehicles geographically to stay strictly within Routes Matrix limits
+  // Pre-filter to the closest 25 vehicles geographically using exact WGS-84 geodetic distance
   const shortlisted = [...validVehicles]
     .sort(
       (a, b) =>
-        haversineKm(target, { lat: a.lat, lng: a.lng }) -
-        haversineKm(target, { lat: b.lat, lng: b.lng })
+        computeGeodeticDistanceMeters(target, { lat: a.lat, lng: a.lng }) -
+        computeGeodeticDistanceMeters(target, { lat: b.lat, lng: b.lng })
     )
     .slice(0, 25);
 
@@ -331,7 +332,7 @@ function rankDriverPoolSynchronously(
   return pool
     .map((driver) => {
       const straightMeters = Math.round(
-        haversineKm(target, { lat: driver.lat, lng: driver.lng }) * 1000
+        computeGeodeticDistanceMeters(target, { lat: driver.lat, lng: driver.lng })
       );
       const metric = estimateVehicleTravelMetric(target, {
         id: driver.uid,
@@ -430,9 +431,9 @@ function resolveEscalatedDriverPool(
       ? basePool
       : basePool.filter((d) => (d.vehicleType || 'car') === reqType);
 
-  // Tier 1: Closest matching driver(s) within immediate radius
+  // Tier 1: Closest matching driver(s) within immediate geodetic radius
   const immediateMatches = categoryMatches.filter(
-    (d) => haversineKm(target, { lat: d.lat, lng: d.lng }) <= immediateRadiusKm
+    (d) => computeGeodeticDistanceKm(target, { lat: d.lat, lng: d.lng }) <= immediateRadiusKm
   );
   if (immediateMatches.length > 0) {
     return { pool: immediateMatches, tier: 'immediate_radius' };
@@ -576,7 +577,7 @@ export async function allocateNearestDriverByTravelTime(
     if (!driver) continue;
     const alignment = computeDriverOrientationAlignment(target, driver);
     const straightMeters = Math.round(
-      haversineKm(target, { lat: driver.lat, lng: driver.lng }) * 1000
+      computeGeodeticDistanceMeters(target, { lat: driver.lat, lng: driver.lng })
     );
     const effectiveDistanceMeters = straightMeters;
     const effectiveDurationSeconds = row.durationSeconds;

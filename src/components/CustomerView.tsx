@@ -89,6 +89,7 @@ import {
   refreshLiveDriverCoordinates,
   useLiveDriverPool,
 } from '../utils/liveDriverPool';
+import { computeGeodeticDistanceMeters } from '../utils/geodetic';
 import {
   requestDeviceOrientationAccess,
   startDeviceOrientationTracker,
@@ -1380,11 +1381,11 @@ export function CustomerView({
     );
     const distToRidePinMeters =
       hasLiveDriverCoords && ridePickupCoord && assignedDriverLive
-        ? Math.round(haversineKm(assignedDriverLive, ridePickupCoord) * 1000)
+        ? Math.round(computeGeodeticDistanceMeters(assignedDriverLive, ridePickupCoord))
         : null;
     const distToLiveGpsMeters =
       hasLiveDriverCoords && liveCustomerCoord && assignedDriverLive
-        ? Math.round(haversineKm(assignedDriverLive, liveCustomerCoord) * 1000)
+        ? Math.round(computeGeodeticDistanceMeters(assignedDriverLive, liveCustomerCoord))
         : null;
     const liveDistanceMeters =
       distToRidePinMeters !== null && distToLiveGpsMeters !== null
@@ -1422,7 +1423,7 @@ export function CustomerView({
       distanceMeters: resolvedDistanceMeters,
       inPickupZone,
     };
-  }, [activeRide, assignedDriverLive, routeMetrics]);
+  }, [activeRide, assignedDriverLive, routeMetrics, gpsStatus, userLocation]);
 
   // Passenger State Machine:
   // 1) Driver Acceptance: Immediately transition 'Requesting' -> 'Driver Accepted' with live ETA -> 'Waiting for Arrival'
@@ -1685,13 +1686,23 @@ export function CustomerView({
       await terminateCustomerStaleBookings(user.uid);
       clearActiveRideBrowserStorage();
 
-      // 2. Call the server-side ride request endpoint (`POST /api/rides/request`) to strictly filter
-      //    for online, unbooked ('available') drivers matching the exact requested vehicle type (car, motorbike, or truck).
+      // 2. Extract the customer's live GPS coordinates and call the server-side radial search endpoint
+      //    (`POST /api/rides/request`) to compute exact WGS-84 geodetic distances across online, unbooked
+      //    drivers matching the requested vehicle type (car, motorbike, or truck) and dispatch exclusively
+      //    to the nearest available driver.
       const reqVehicle: VehicleType = estimatedMetrics.vehicleType;
+      const liveFix = latestPhoneFixRef.current;
+      const customerLiveGps: LatLngLiteral | null =
+        liveFix && isValidGeoCoord({ lat: liveFix.lat, lng: liveFix.lng })
+          ? { lat: liveFix.lat, lng: liveFix.lng }
+          : gpsStatus === 'active' && userLocation && isValidGeoCoord(userLocation)
+            ? userLocation
+            : null;
       const [apiMatchResult, refreshedPool] = await Promise.all([
         requestMatchingDriverViaApi({
           user,
           pickup,
+          customerLiveGps,
           vehicleType: reqVehicle,
         }),
         refreshLiveDriverCoordinates(),
@@ -1702,8 +1713,9 @@ export function CustomerView({
           ? refreshedPool.availableDrivers
           : freeStationaryDrivers;
 
-      // Local fallback strictly matching the exact requested vehicle type (never cross-category)
-      const localSelection = selectBestDriverWithEscalation(pickup, latestAvailableDrivers, {
+      // Local geodetic fallback strictly matching the exact requested vehicle type (never cross-category)
+      const searchOrigin = customerLiveGps ?? pickup;
+      const localSelection = selectBestDriverWithEscalation(searchOrigin, latestAvailableDrivers, {
         requestedVehicleType: reqVehicle,
         selfUid: user.uid,
         allowSelfFallback: false,

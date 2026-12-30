@@ -477,11 +477,11 @@ export function triggerPassengerDriverNearbyAlert(params: PassengerProximityAler
   const vehicleSummary = [safeCar, safePlate].filter(Boolean).join(' · ');
   const distText =
     safeMeters !== null && safeMeters > 0 ? ` (~${safeMeters}m away)` : '';
-  const title = `Your Ride Has Arrived · ${safeDriver}`;
-  const body = `Your ride has arrived! ${safeDriver}${vehicleSummary ? ` (${vehicleSummary})` : ''} has reached your pickup zone at ${safePickup}${distText}. Please come out and board.`;
+  const title = `Your driver has arrived · ${safeDriver}`;
+  const body = `Your driver has arrived. ${safeDriver}${vehicleSummary ? ` (${vehicleSummary})` : ''} has reached your pickup point at ${safePickup}${distText}.`;
   const tag = `bexpress-nearby-${safeRideId}`;
 
-  // 1. Background-capable HTML5 ringtone + vibration + 'Your ride has arrived' voiceover
+  // 1. Local client-side trigger: device ringtone + vibration + exact voiceover "Your driver has arrived."
   startPassengerArrivalRingtone(4);
   speakDriverNearbyAtPickup(safeDriver, safePickup, safeMeters ?? undefined, true);
 

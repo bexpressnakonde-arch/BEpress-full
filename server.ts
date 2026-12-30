@@ -1310,12 +1310,30 @@ Return strictly valid JSON matching the schema.`;
     updatedAt: number;
   }
 
+  interface LockedRideBroadcastEntry {
+    rideId: string;
+    lockedByDriverId: string;
+    status: 'locked';
+    lockedAt: number;
+  }
+
   const LIVE_DRIVER_TTL_MS = 15 * 60 * 1000;
+  const LOCKED_RIDE_TTL_MS = 4 * 60 * 60 * 1000;
   const MAX_LIVE_DRIVERS = 500;
+  const MAX_LOCKED_RIDES = 1000;
   const MAX_SSE_CLIENTS = 200;
   const liveDriverStreamStore = new Map<string, LivePresenceLocationRecord>();
   const driverDispatchStatusCache = new Map<string, DriverDispatchCacheEntry>();
+  const activeLockedRides = new Map<string, LockedRideBroadcastEntry>();
   const sseSubscribers = new Set<Response>();
+
+  const pruneStaleLockedRides = (nowMs: number) => {
+    for (const [rideId, entry] of activeLockedRides.entries()) {
+      if (nowMs - entry.lockedAt > LOCKED_RIDE_TTL_MS) {
+        activeLockedRides.delete(rideId);
+      }
+    }
+  };
 
   const pruneStaleLiveDrivers = (nowMs: number) => {
     for (const [uid, rec] of liveDriverStreamStore.entries()) {
@@ -1698,12 +1716,14 @@ Return strictly valid JSON matching the schema.`;
 
     const now = Date.now();
     pruneStaleLiveDrivers(now);
+    pruneStaleLockedRides(now);
 
     // Send initial authoritative snapshot for idempotent sync on connect/reconnect
     res.write(
       `event: snapshot\ndata: ${JSON.stringify({
         serverTime: now,
         vehicles: Array.from(liveDriverStreamStore.values()),
+        lockedRides: Array.from(activeLockedRides.values()),
       })}\n\n`
     );
 
@@ -1743,12 +1763,18 @@ Return strictly valid JSON matching the schema.`;
     return null;
   };
 
-  const haversineDistanceKm = (
+  // WGS-84 Ellipsoidal Geodetic Distance (Vincenty's Inverse Formula) for exact radial search
+  const WGS84_A = 6378137.0;
+  const WGS84_F = 1 / 298.257223563;
+  const WGS84_B = WGS84_A * (1 - WGS84_F);
+  const RADIAL_SEARCH_RINGS_KM = [2, 5, 15, 50, Number.POSITIVE_INFINITY] as const;
+
+  const haversineDistanceMeters = (
     a: { lat: number; lng: number },
     b: { lat: number; lng: number }
   ): number => {
     const toRad = (deg: number) => (deg * Math.PI) / 180;
-    const R = 6371;
+    const R = 6371008.8;
     const dLat = toRad(b.lat - a.lat);
     const dLng = toRad(b.lng - a.lng);
     const sinLat = Math.sin(dLat / 2);
@@ -1757,6 +1783,77 @@ Return strictly valid JSON matching the schema.`;
       sinLat * sinLat +
       Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinLng * sinLng;
     return 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
+  };
+
+  const computeGeodeticDistanceMeters = (
+    a: { lat: number; lng: number },
+    b: { lat: number; lng: number }
+  ): number => {
+    const phi1 = (a.lat * Math.PI) / 180;
+    const phi2 = (b.lat * Math.PI) / 180;
+    const L = ((b.lng - a.lng) * Math.PI) / 180;
+    if (Math.abs(phi1 - phi2) < 1e-12 && Math.abs(L) < 1e-12) return 0;
+
+    const U1 = Math.atan((1 - WGS84_F) * Math.tan(phi1));
+    const U2 = Math.atan((1 - WGS84_F) * Math.tan(phi2));
+    const sinU1 = Math.sin(U1);
+    const cosU1 = Math.cos(U1);
+    const sinU2 = Math.sin(U2);
+    const cosU2 = Math.cos(U2);
+
+    let lambda = L;
+    let lambdaP = 0;
+    let iter = 100;
+    let sinSigma = 0;
+    let cosSigma = 0;
+    let sigma = 0;
+    let sinAlpha = 0;
+    let cosSqAlpha = 0;
+    let cos2SigmaM = 0;
+
+    while (iter > 0) {
+      const sinLambda = Math.sin(lambda);
+      const cosLambda = Math.cos(lambda);
+      const t1 = cosU2 * sinLambda;
+      const t2 = cosU1 * sinU2 - sinU1 * cosU2 * cosLambda;
+      sinSigma = Math.sqrt(t1 * t1 + t2 * t2);
+      if (sinSigma === 0) return 0;
+      cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cosLambda;
+      sigma = Math.atan2(sinSigma, cosSigma);
+      sinAlpha = (cosU1 * cosU2 * sinLambda) / sinSigma;
+      cosSqAlpha = 1 - sinAlpha * sinAlpha;
+      cos2SigmaM = cosSqAlpha !== 0 ? cosSigma - (2 * sinU1 * sinU2) / cosSqAlpha : 0;
+      const C = (WGS84_F / 16) * cosSqAlpha * (4 + WGS84_F * (4 - 3 * cosSqAlpha));
+      lambdaP = lambda;
+      lambda =
+        L +
+        (1 - C) *
+          WGS84_F *
+          sinAlpha *
+          (sigma +
+            C *
+              sinSigma *
+              (cos2SigmaM + C * cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM)));
+      if (Math.abs(lambda - lambdaP) <= 1e-12) break;
+      iter -= 1;
+    }
+
+    if (iter === 0) return haversineDistanceMeters(a, b);
+    const uSq = (cosSqAlpha * (WGS84_A * WGS84_A - WGS84_B * WGS84_B)) / (WGS84_B * WGS84_B);
+    const A = 1 + (uSq / 16384) * (4096 + uSq * (-768 + uSq * (320 - 175 * uSq)));
+    const B = (uSq / 1024) * (256 + uSq * (-128 + uSq * (74 - 47 * uSq)));
+    const deltaSigma =
+      B *
+      sinSigma *
+      (cos2SigmaM +
+        (B / 4) *
+          (cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM) -
+            (B / 6) *
+              cos2SigmaM *
+              (-3 + 4 * sinSigma * sinSigma) *
+              (-3 + 4 * cos2SigmaM * cos2SigmaM)));
+    const meters = WGS84_B * A * (sigma - deltaSigma);
+    return Number.isFinite(meters) && meters >= 0 ? meters : haversineDistanceMeters(a, b);
   };
 
   type FirestoreRestValue = {
@@ -2025,18 +2122,37 @@ Return strictly valid JSON matching the schema.`;
     const pickupRaw = (body?.pickup ?? {}) as Record<string, unknown>;
     const pickupLat = Number(pickupRaw?.lat ?? body?.pickupLat);
     const pickupLng = Number(pickupRaw?.lng ?? body?.pickupLng);
-    if (
-      !Number.isFinite(pickupLat) ||
-      !Number.isFinite(pickupLng) ||
-      Math.abs(pickupLat) > 90 ||
-      Math.abs(pickupLng) > 180
-    ) {
+    const liveGpsRaw = (body?.customerLiveGps ?? body?.liveGps ?? {}) as Record<string, unknown>;
+    const liveGpsLat = Number(liveGpsRaw?.lat ?? liveGpsRaw?.latitude);
+    const liveGpsLng = Number(liveGpsRaw?.lng ?? liveGpsRaw?.longitude);
+
+    const hasValidLiveGps =
+      Number.isFinite(liveGpsLat) &&
+      Number.isFinite(liveGpsLng) &&
+      Math.abs(liveGpsLat) <= 90 &&
+      Math.abs(liveGpsLng) <= 180 &&
+      (liveGpsLat !== 0 || liveGpsLng !== 0);
+    const hasValidPickup =
+      Number.isFinite(pickupLat) &&
+      Number.isFinite(pickupLng) &&
+      Math.abs(pickupLat) <= 90 &&
+      Math.abs(pickupLng) <= 180;
+
+    if (!hasValidPickup && !hasValidLiveGps) {
       res.status(400).json({
         ok: false,
-        error: 'Valid pickup latitude and longitude coordinates are required.',
+        error: 'Valid customer live GPS or pickup latitude/longitude coordinates are required.',
       });
       return;
     }
+
+    // Intercept customer live GPS coordinates first (falling back to pickup pin if GPS is unavailable)
+    const searchOriginCoord = hasValidLiveGps
+      ? { lat: liveGpsLat, lng: liveGpsLng }
+      : { lat: pickupLat, lng: pickupLng };
+    const searchOriginSource: 'customer_live_gps' | 'pickup_pin' = hasValidLiveGps
+      ? 'customer_live_gps'
+      : 'pickup_pin';
 
     const excludeSet = new Set<string>();
     if (Array.isArray(body?.excludeDriverIds)) {
@@ -2078,9 +2194,10 @@ Return strictly valid JSON matching the schema.`;
       ratingAvg: number;
       ratingCount: number;
       totalRides: number;
+      geodeticDistanceMeters: number;
+      geodeticDistanceKm: number;
       distanceKm: number;
       etaMinutes: number;
-      straightKm: number;
     }> = [];
 
     for (const raw of publicDrivers) {
@@ -2131,8 +2248,10 @@ Return strictly valid JSON matching the schema.`;
         continue;
       }
 
-      const straightKm = haversineDistanceKm({ lat: pickupLat, lng: pickupLng }, { lat, lng });
-      const roadKm = Math.max(0.1, Number((straightKm * 1.25).toFixed(2)));
+      // Exact WGS-84 geodetic distance between customer's live GPS and driver's live coordinates
+      const geodeticMeters = Math.round(computeGeodeticDistanceMeters(searchOriginCoord, { lat, lng }));
+      const geodeticKm = Number((geodeticMeters / 1000).toFixed(3));
+      const roadKm = Math.max(0.1, Number((geodeticKm * 1.25).toFixed(2)));
       const etaMinutes = Math.max(1, Math.round((roadKm / avgSpeedKmh) * 60));
 
       matchedDrivers.push({
@@ -2162,19 +2281,37 @@ Return strictly valid JSON matching the schema.`;
         ratingAvg: Number(raw.ratingAvg ?? 5),
         ratingCount: Number(raw.ratingCount ?? 0),
         totalRides: Number(raw.totalRides ?? 0),
+        geodeticDistanceMeters: geodeticMeters,
+        geodeticDistanceKm: geodeticKm,
         distanceKm: roadKm,
         etaMinutes,
-        straightKm,
       });
     }
 
-    // Nearest available matching driver first using live coordinates
-    matchedDrivers.sort((a, b) => a.straightKm - b.straightKm || a.etaMinutes - b.etaMinutes);
+    // Radial search expansion: select tightest geodetic radius ring containing at least one matching driver
+    let matchedRadiusKm: number | null = null;
+    let radialPool = matchedDrivers;
+    for (const ringKm of RADIAL_SEARCH_RINGS_KM) {
+      const withinRing = matchedDrivers.filter((d) => d.geodeticDistanceKm <= ringKm);
+      if (withinRing.length > 0) {
+        radialPool = withinRing;
+        matchedRadiusKm = Number.isFinite(ringKm) ? ringKm : null;
+        break;
+      }
+    }
 
-    const availableDrivers = matchedDrivers.slice(0, 20).map(({ straightKm: _s, ...d }) => d);
+    // Exclusive nearest-driver ranking strictly by exact WGS-84 geodetic distance
+    radialPool.sort(
+      (a, b) => a.geodeticDistanceMeters - b.geodeticDistanceMeters || a.etaMinutes - b.etaMinutes
+    );
+
+    const availableDrivers = radialPool.slice(0, 20);
     res.json({
       ok: true,
       requestedVehicleType,
+      searchOriginSource,
+      searchOriginCoord,
+      searchRadiusKm: matchedRadiusKm,
       totalMatching: availableDrivers.length,
       matchedDriver: availableDrivers[0] ?? null,
       availableDrivers,
@@ -2182,7 +2319,8 @@ Return strictly valid JSON matching the schema.`;
     });
   });
 
-  // 2) Driver Ride Acceptance Endpoint: transitions driver status -> 'in_transit' & returns navigation map target
+  // 2) Driver Ride Acceptance Endpoint: atomically locks ride, drops it from all other driver streams,
+  //    transitions driver status -> 'in_transit', & returns dual-sided navigation coordinates
   app.post('/api/rides/:rideId/accept', async (req: Request, res: Response) => {
     const authHeader = req.header('authorization');
     const verified = await verifyFirebaseBearerToken(authHeader);
@@ -2197,6 +2335,17 @@ Return strictly valid JSON matching the schema.`;
     const rideId = typeof req.params.rideId === 'string' ? req.params.rideId.trim() : '';
     if (!DOC_ID_REGEX.test(rideId)) {
       res.status(400).json({ ok: false, error: 'Invalid ride identifier.' });
+      return;
+    }
+
+    const now = Date.now();
+    pruneStaleLockedRides(now);
+    const existingLock = activeLockedRides.get(rideId);
+    if (existingLock && existingLock.lockedByDriverId !== verified.uid) {
+      res.status(409).json({
+        ok: false,
+        error: 'Ride has already been locked by another driver.',
+      });
       return;
     }
 
@@ -2216,13 +2365,35 @@ Return strictly valid JSON matching the schema.`;
       return;
     }
 
-    if (rideDriverId !== verified.uid && offerDriverId !== verified.uid) {
-      res.status(403).json({
+    if (rideDoc.dispatchLocked === true && rideDriverId && rideDriverId !== verified.uid) {
+      res.status(409).json({
         ok: false,
-        error: 'Only the assigned or offered driver can transition to in transit for this ride.',
+        error: 'Ride is already locked to another driver.',
       });
       return;
     }
+
+    if (rideDriverId !== verified.uid && offerDriverId !== verified.uid) {
+      res.status(403).json({
+        ok: false,
+        error: 'Only the assigned or offered driver can accept and lock this ride.',
+      });
+      return;
+    }
+
+    // Record authoritative lock & immediately broadcast ride_locked to drop this request from ALL other driver streams
+    if (!activeLockedRides.has(rideId) && activeLockedRides.size >= MAX_LOCKED_RIDES) {
+      const oldestRideId = activeLockedRides.keys().next().value;
+      if (oldestRideId) activeLockedRides.delete(oldestRideId);
+    }
+    const lockEvent: LockedRideBroadcastEntry = {
+      rideId,
+      lockedByDriverId: verified.uid,
+      status: 'locked',
+      lockedAt: now,
+    };
+    activeLockedRides.set(rideId, lockEvent);
+    broadcastSseEvent('ride_locked', lockEvent);
 
     const databaseUpdated = await updateDriverDispatchStatusInFirestore(
       authHeader,
@@ -2234,6 +2405,7 @@ Return strictly valid JSON matching the schema.`;
     res.json({
       ok: true,
       rideId,
+      rideLocked: true,
       driverId: verified.uid,
       driverStatus: 'in_transit',
       databaseUpdated,
@@ -2292,6 +2464,7 @@ Return strictly valid JSON matching the schema.`;
     }
 
     const targetDriverUid = assignedDriverId || verified.uid;
+    activeLockedRides.delete(rideId);
     const databaseUpdated = await updateDriverDispatchStatusInFirestore(
       authHeader,
       targetDriverUid,
@@ -2372,6 +2545,7 @@ Return strictly valid JSON matching the schema.`;
       return;
     }
 
+    activeLockedRides.delete(rideId);
     let databaseUpdated = false;
     if (targetDriverUid) {
       if (targetDriverUid === verified.uid || isAdmin) {

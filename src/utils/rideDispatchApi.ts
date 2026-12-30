@@ -25,6 +25,8 @@ export interface ServerMatchedDriver {
   ratingAvg: number;
   ratingCount: number;
   totalRides: number;
+  geodeticDistanceMeters: number;
+  geodeticDistanceKm: number;
   distanceKm: number;
   etaMinutes: number;
 }
@@ -32,6 +34,9 @@ export interface ServerMatchedDriver {
 export interface RideRequestMatchResponse {
   ok: boolean;
   requestedVehicleType: VehicleType;
+  searchOriginSource?: 'customer_live_gps' | 'pickup_pin';
+  searchOriginCoord?: LatLngLiteral;
+  searchRadiusKm?: number | null;
   totalMatching: number;
   matchedDriver: ServerMatchedDriver | null;
   availableDrivers: ServerMatchedDriver[];
@@ -42,6 +47,7 @@ export interface RideRequestMatchResponse {
 export interface DriverStatusTransitionResponse {
   ok: boolean;
   rideId: string;
+  rideLocked?: boolean;
   driverId: string | null;
   driverStatus: DriverDispatchStatus;
   databaseUpdated: boolean;
@@ -54,23 +60,33 @@ export interface DriverStatusTransitionResponse {
 }
 
 /**
- * Calls the server-side ride request matching endpoint (`POST /api/rides/request`),
- * strictly filtering for online, unbooked (`dispatchStatus === 'available'`, `isBusy !== true`)
- * drivers whose vehicle type matches the exact requested category (`car`, `motorcycle`, or `truck`).
+ * Intercepts a customer ride request, extracts the customer's live GPS coordinates,
+ * and calls the server-side radial search endpoint (`POST /api/rides/request`),
+ * calculating exact WGS-84 geodetic distances across online, unbooked drivers matching
+ * the requested vehicle type (`car`, `motorcycle`, or `truck`).
  */
 export async function requestMatchingDriverViaApi(params: {
   user: User;
   pickup: LatLngLiteral;
+  customerLiveGps?: LatLngLiteral | null;
   vehicleType: VehicleType;
   excludeDriverIds?: string[];
   signal?: AbortSignal;
 }): Promise<RideRequestMatchResponse | null> {
-  const { user, pickup, vehicleType, excludeDriverIds, signal } = params;
+  const { user, pickup, customerLiveGps, vehicleType, excludeDriverIds, signal } = params;
   if (!user) return null;
 
   try {
     const idToken = await user.getIdToken();
     if (!idToken) return null;
+
+    const hasValidLiveGps = Boolean(
+      customerLiveGps &&
+        Number.isFinite(customerLiveGps.lat) &&
+        Number.isFinite(customerLiveGps.lng) &&
+        Math.abs(customerLiveGps.lat) <= 90 &&
+        Math.abs(customerLiveGps.lng) <= 180
+    );
 
     const response = await fetch('/api/rides/request', {
       method: 'POST',
@@ -80,6 +96,9 @@ export async function requestMatchingDriverViaApi(params: {
       },
       body: JSON.stringify({
         pickup: { lat: pickup.lat, lng: pickup.lng },
+        customerLiveGps: hasValidLiveGps
+          ? { lat: customerLiveGps!.lat, lng: customerLiveGps!.lng }
+          : undefined,
         vehicleType,
         excludeDriverIds: Array.isArray(excludeDriverIds) ? excludeDriverIds.slice(0, 30) : [],
       }),

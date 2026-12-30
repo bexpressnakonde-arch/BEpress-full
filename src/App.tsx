@@ -32,7 +32,13 @@ import {
   primeDriverAudioChannel,
   setDriverAudioChannelOnline,
 } from './utils/driverAudioChannel';
-import { refreshLiveDriverCoordinates, useLiveDriverPool } from './utils/liveDriverPool';
+import {
+  isRideLockedByOtherDriver,
+  refreshLiveDriverCoordinates,
+  subscribeToRideLockEvents,
+  useLiveDriverPool,
+} from './utils/liveDriverPool';
+import { computeGeodeticDistanceMeters } from './utils/geodetic';
 import {
   clearNotifiedSubscriptionKey,
   notifyAdminSubscriptionEscalation,
@@ -286,6 +292,7 @@ function AppContent() {
           if (
             offer.dispatchLocked === true ||
             (typeof offer.driverId === 'string' && offer.driverId.trim() !== '') ||
+            isRideLockedByOtherDriver(offer.id, user.uid) ||
             isRidePermanentlyCancelled(offer.id) ||
             hasDriverHandledOffer(offer.id)
           ) {
@@ -345,6 +352,18 @@ function AppContent() {
     );
     return unsub;
   }, [user, signedInUserIsOnlineDriver, page, bgDriverActiveRide, navigateToPage]);
+
+  // Immediately drop & silence background driver offers when another driver atomically locks the ride via SSE
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid) return;
+    return subscribeToRideLockEvents((event) => {
+      if (event.lockedByDriverId === uid) return;
+      markDriverHandledOffer(event.rideId);
+      setBgDriverOffer((curr) => (curr && curr.id === event.rideId ? null : curr));
+      emitDriverAudioEvent({ type: 'silence_offer', rideId: event.rideId });
+    });
+  }, [user?.uid]);
 
   // Global Unblockable Passenger Pending-Ride Monitor:
   // Operates continuously and independently of UI transitions or persistent HUD locks so pending/searching/offered
@@ -634,8 +653,8 @@ function AppContent() {
     });
   }, [bgPassengerRide, onlineDrivers, navigateToPage]);
 
-  // Trigger high-priority background push notification + ring ('Your ride has arrived')
-  // when assigned driver reaches the passenger's designated current GPS / pickup zone.
+  // Trigger local device ringtone + voiceover ("Your driver has arrived.") + background OS push
+  // the exact moment the assigned driver's coordinates enter the passenger's pickup geofence.
   useEffect(() => {
     if (!bgPassengerRide || !bgPassengerRide.driverId || !isPickupPhaseStatus(bgPassengerRide.status)) {
       return;
@@ -666,10 +685,12 @@ function AppContent() {
         : null;
 
     const distToPin =
-      driverCoord && ridePinCoord ? Math.round(haversineKm(driverCoord, ridePinCoord) * 1000) : null;
+      driverCoord && ridePinCoord
+        ? Math.round(computeGeodeticDistanceMeters(driverCoord, ridePinCoord))
+        : null;
     const distToLiveCustomer =
       driverCoord && customerLiveCoord
-        ? Math.round(haversineKm(driverCoord, customerLiveCoord) * 1000)
+        ? Math.round(computeGeodeticDistanceMeters(driverCoord, customerLiveCoord))
         : null;
     const distMeters =
       distToPin !== null && distToLiveCustomer !== null

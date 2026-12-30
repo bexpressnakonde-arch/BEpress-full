@@ -97,7 +97,12 @@ import {
   publishDriverLocationToBackend,
 } from '../utils/driverLocationStream';
 import { subscribeToGpsPermissionChanges } from '../utils/liveGpsTracker';
-import { useLiveDriverPool } from '../utils/liveDriverPool';
+import {
+  isRideLockedByOtherDriver,
+  subscribeToRideLockEvents,
+  useLiveDriverPool,
+} from '../utils/liveDriverPool';
+import { computeGeodeticDistanceMeters } from '../utils/geodetic';
 import {
   requestDeviceOrientationAccess,
   startDeviceOrientationTracker,
@@ -643,6 +648,7 @@ export function DriverView({
           if (
             offer.dispatchLocked === true ||
             (typeof offer.driverId === 'string' && offer.driverId.trim() !== '') ||
+            isRideLockedByOtherDriver(offer.id, user.uid) ||
             isRidePermanentlyCancelled(offer.id) ||
             hasDriverHandledOffer(offer.id)
           ) {
@@ -707,6 +713,19 @@ export function DriverView({
 
     return unsub;
   }, [user, driverStatus, driverIsOnline, subActive, activeRideId]);
+
+  // Real-time SSE ride_locked broadcast subscriber: immediately drops & silences any ride request
+  // locked by another driver across all driver broadcast streams without waiting for Firestore lag.
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid) return;
+    return subscribeToRideLockEvents((event) => {
+      if (event.lockedByDriverId === uid) return;
+      markDriverHandledOffer(event.rideId);
+      setIncomingOffer((curr) => (curr && curr.id === event.rideId ? null : curr));
+      emitDriverAudioEvent({ type: 'silence_offer', rideId: event.rideId });
+    });
+  }, [user?.uid]);
 
   // Direct Ride Loader when opening a booking notification (?rideId=... or SW OPEN_DRIVER_RIDE_OFFER)
   // Loads that EXACT ride document directly into the incoming offer / active trip screen with Accept/Decline actions.
@@ -926,7 +945,7 @@ export function DriverView({
     const pickupCoord = extractRidePointCoord(activeRide, 'pickup');
     if (!driverCoord || !pickupCoord) return;
 
-    const distMeters = Math.round(haversineKm(driverCoord, pickupCoord) * 1000);
+    const distMeters = Math.round(computeGeodeticDistanceMeters(driverCoord, pickupCoord));
     if (distMeters > PICKUP_ZONE_RADIUS_METERS) return;
 
     void commitRideTransitionResilient(rideId, {

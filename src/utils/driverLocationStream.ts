@@ -321,10 +321,18 @@ export interface LiveDriverStatusUpdateEvent {
   updatedAt: number;
 }
 
+export interface LiveRideLockedEvent {
+  rideId: string;
+  lockedByDriverId: string;
+  status: 'locked';
+  lockedAt: number;
+}
+
 export interface LiveDriverStreamHandlers {
   onSnapshot?: (vehicles: LiveDriverStreamRecord[]) => void;
   onLocationUpdate?: (vehicle: LiveDriverStreamRecord) => void;
   onDriverStatusUpdate?: (update: LiveDriverStatusUpdateEvent) => void;
+  onRideLocked?: (event: LiveRideLockedEvent) => void;
   onDriverOffline?: (uid: string) => void;
   onConnectionState?: (connected: boolean) => void;
 }
@@ -358,9 +366,29 @@ export function subscribeToLiveDriverStream(handlers: LiveDriverStreamHandlers):
         try {
           const parsed = JSON.parse((ev as MessageEvent).data) as {
             vehicles?: LiveDriverStreamRecord[];
+            lockedRides?: Partial<LiveRideLockedEvent>[];
           };
           if (Array.isArray(parsed.vehicles)) {
             handlers.onSnapshot?.(parsed.vehicles);
+          }
+          if (Array.isArray(parsed.lockedRides)) {
+            for (const lock of parsed.lockedRides) {
+              if (
+                lock &&
+                typeof lock.rideId === 'string' &&
+                typeof lock.lockedByDriverId === 'string'
+              ) {
+                handlers.onRideLocked?.({
+                  rideId: lock.rideId,
+                  lockedByDriverId: lock.lockedByDriverId,
+                  status: 'locked',
+                  lockedAt:
+                    typeof lock.lockedAt === 'number' && Number.isFinite(lock.lockedAt)
+                      ? lock.lockedAt
+                      : Date.now(),
+                });
+              }
+            }
           }
         } catch {
           // Ignore malformed event
@@ -419,6 +447,30 @@ export function subscribeToLiveDriverStream(handlers: LiveDriverStreamHandlers):
               updatedAt:
                 typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
                   ? parsed.updatedAt
+                  : Date.now(),
+            });
+          }
+        } catch {
+          // Ignore malformed event
+        }
+      });
+
+      source.addEventListener('ride_locked', (ev) => {
+        if (closed) return;
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data) as Partial<LiveRideLockedEvent>;
+          if (
+            parsed &&
+            typeof parsed.rideId === 'string' &&
+            typeof parsed.lockedByDriverId === 'string'
+          ) {
+            handlers.onRideLocked?.({
+              rideId: parsed.rideId,
+              lockedByDriverId: parsed.lockedByDriverId,
+              status: 'locked',
+              lockedAt:
+                typeof parsed.lockedAt === 'number' && Number.isFinite(parsed.lockedAt)
+                  ? parsed.lockedAt
                   : Date.now(),
             });
           }

@@ -488,21 +488,16 @@ export function speakApproachingDriver(
 }
 
 export function speakDriverNearbyAtPickup(
-  driverName: string,
-  pickupName: string,
-  distanceMeters?: number,
+  _driverName: string,
+  _pickupName: string,
+  _distanceMeters?: number,
   enabled = true
 ): void {
-  const safeDriver = driverName.trim() || 'Your B-Express driver';
-  const safePickup = pickupName.trim() || 'your pickup point';
-  const distClause =
-    typeof distanceMeters === 'number' && Number.isFinite(distanceMeters) && distanceMeters > 10
-      ? ` (${Math.round(distanceMeters)} meters away)`
-      : '';
-  speakNavigationText(
-    `Your ride has arrived! ${safeDriver} has reached your location at ${safePickup}${distClause}. Please come out and board.`,
-    { enabled, chime: 'arrive', force: true }
-  );
+  speakNavigationText('Your driver has arrived.', {
+    enabled,
+    chime: 'arrive',
+    force: true,
+  });
 }
 
 export function speakPickupStarted(

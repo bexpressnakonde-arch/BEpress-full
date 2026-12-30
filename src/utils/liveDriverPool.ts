@@ -6,6 +6,7 @@ import type { DriverDispatchStatus, DriverPublic, VehicleType } from '../types';
 import {
   type LiveDriverStatusUpdateEvent,
   type LiveDriverStreamRecord,
+  type LiveRideLockedEvent,
   fetchLiveDriverSnapshot,
   subscribeToLiveDriverStream,
 } from './driverLocationStream';
@@ -194,16 +195,21 @@ const EMPTY_SNAPSHOT: LiveDriverPoolSnapshot = {
 // ============================================================================
 
 type PoolListener = (snapshot: LiveDriverPoolSnapshot) => void;
+type RideLockListener = (event: LiveRideLockedEvent) => void;
+
+const LOCKED_RIDE_CACHE_TTL_MS = 15 * 60 * 1000;
 
 class ContinuousLiveDriverPoolEngine {
   private activeUserUid: string | null = null;
   private rawPublicDrivers: DriverPublic[] = [];
   private liveRecords: Record<string, LiveDriverStreamRecord> = {};
   private liveStatusOverrides: Record<string, LiveDriverStatusUpdateEvent> = {};
+  private lockedRides = new Map<string, LiveRideLockedEvent>();
   private sseConnected = false;
   private hydrated = false;
   private snapshot: LiveDriverPoolSnapshot = EMPTY_SNAPSHOT;
   private listeners = new Set<PoolListener>();
+  private rideLockListeners = new Set<RideLockListener>();
 
   private unsubPublicDrivers: (() => void) | null = null;
   private unsubDbLiveLocations: (() => void) | null = null;
@@ -221,6 +227,49 @@ class ContinuousLiveDriverPoolEngine {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  public subscribeRideLocks(listener: RideLockListener): () => void {
+    this.rideLockListeners.add(listener);
+    this.pruneStaleLockedRides();
+    for (const event of this.lockedRides.values()) {
+      try {
+        listener(event);
+      } catch {
+        // Ignore single listener failure
+      }
+    }
+    return () => {
+      this.rideLockListeners.delete(listener);
+    };
+  }
+
+  public isRideLockedByOther(rideId: string, currentDriverUid: string): boolean {
+    if (!rideId) return false;
+    this.pruneStaleLockedRides();
+    const lock = this.lockedRides.get(rideId);
+    if (!lock) return false;
+    return lock.lockedByDriverId !== currentDriverUid;
+  }
+
+  private pruneStaleLockedRides(nowMs = Date.now()) {
+    for (const [rideId, lock] of this.lockedRides.entries()) {
+      if (nowMs - lock.lockedAt > LOCKED_RIDE_CACHE_TTL_MS) {
+        this.lockedRides.delete(rideId);
+      }
+    }
+  }
+
+  private handleRideLocked(event: LiveRideLockedEvent) {
+    this.pruneStaleLockedRides();
+    this.lockedRides.set(event.rideId, event);
+    for (const listener of this.rideLockListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Never allow one UI listener error to disrupt stream broadcast
+      }
+    }
   }
 
   private emit() {
@@ -312,6 +361,9 @@ class ContinuousLiveDriverPoolEngine {
             };
           }
           this.emit();
+        },
+        onRideLocked: (event) => {
+          this.handleRideLocked(event);
         },
         onDriverOffline: (uid) => {
           let changed = false;
@@ -470,6 +522,16 @@ export function getLiveDriverPoolSnapshot(): LiveDriverPoolSnapshot {
 
 export async function refreshLiveDriverCoordinates(): Promise<LiveDriverPoolSnapshot> {
   return driverPoolEngine.refreshLiveCoordinatesNow();
+}
+
+export function subscribeToRideLockEvents(
+  listener: (event: LiveRideLockedEvent) => void
+): () => void {
+  return driverPoolEngine.subscribeRideLocks(listener);
+}
+
+export function isRideLockedByOtherDriver(rideId: string, currentDriverUid: string): boolean {
+  return driverPoolEngine.isRideLockedByOther(rideId, currentDriverUid);
 }
 
 /**

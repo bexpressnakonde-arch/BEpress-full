@@ -248,7 +248,7 @@ export function DriverAcceptanceControlPanel({
               {insidePickupZone ? (
                 <>
                   <strong>Inside Pickup Zone</strong> — Passenger phone rung with{' '}
-                  <span className="font-extrabold">&ldquo;Your ride has arrived!&rdquo;</span> Confirm
+                  <span className="font-extrabold">&ldquo;Your driver has arrived.&rdquo;</span> Confirm
                   passenger pickup below to unlock drop-off navigation.
                 </>
               ) : (
