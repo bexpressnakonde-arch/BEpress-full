@@ -13,7 +13,7 @@ try {
 
 // Tier 1 client-side Google Maps Platform quota defense
 (window as unknown as { gm_authFailure?: () => void }).gm_authFailure = () => {
-  window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+  globalthis.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
 };
 const origConsoleError = console.error;
 console.error = (...args: unknown[]) => {
