@@ -191,24 +191,8 @@ export async function claimRideAtomically(params: {
           reason: 'Ride already assigned to another driver.',
         };
       }
-      if (
-        typeof current.currentOfferDriverId === 'string' &&
-        current.currentOfferDriverId.trim() !== '' &&
-        current.currentOfferDriverId !== plan.driverUid
-      ) {
-        return {
-          ok: false as const,
-          code: 'OFFER_REVOKED' as const,
-          reason: 'This ride offer expired and was reassigned.',
-        };
-      }
-      if (driverData.isBusy === true || driverData.dispatchStatus === 'in_transit') {
-        return {
-          ok: false as const,
-          code: 'ALREADY_CLAIMED' as const,
-          reason: 'You already have an active locked ride in progress.',
-        };
-      }
+      // Any active subscribed online driver receiving an unlocked waiting request can atomically claim & lock it.
+      // (Firestore transaction guarantees only the first driver succeeds; all others immediately see dispatchLocked=true.)
 
       // Atomic commit: lock the ride to this driver's session with status='active' AND transition driver status to 'in_transit'
       const rawHeading =
@@ -879,8 +863,7 @@ export async function fetchActiveRideForReconnection(
   const q = query(
     collection(db, 'rides'),
     where(role === 'driver' ? 'driverId' : 'customerId', '==', userId),
-    where('status', 'in', statuses),
-    limit(10)
+    limit(50)
   );
 
   try {
@@ -899,7 +882,11 @@ export async function fetchActiveRideForReconnection(
         id: docSnap.id,
         ...(docSnap.data() as Omit<RideRecord, 'id'>),
       };
-      if (!isRidePermanentlyCancelled(ride.id) && !isTerminalRideStatus(ride.status)) {
+      if (
+        !isRidePermanentlyCancelled(ride.id) &&
+        !isTerminalRideStatus(ride.status) &&
+        statuses.includes(ride.status)
+      ) {
         candidates.push(ride);
       }
     });

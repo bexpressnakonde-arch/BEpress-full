@@ -331,9 +331,7 @@ class FirestoreLiveDriverPoolEngine {
     try {
       const q = query(
         collection(db, 'drivers_public'),
-        where('status', '==', 'active'),
         where('isOnline', '==', true),
-        where('subscriptionStatus', '==', 'active'),
         limit(150)
       );
       const snap = await getDocs(q);
@@ -393,9 +391,7 @@ class FirestoreLiveDriverPoolEngine {
     // 1) Real-time Firestore listener for ALL online active subscribed drivers across Motorbikes, Taxis, and Ride Trucks
     const q = query(
       collection(db, 'drivers_public'),
-      where('status', '==', 'active'),
       where('isOnline', '==', true),
-      where('subscriptionStatus', '==', 'active'),
       limit(150)
     );
     this.unsubPublicDrivers = onSnapshot(

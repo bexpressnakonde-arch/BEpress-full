@@ -76,7 +76,6 @@ import {
   startWhatsAppStylePhoneGps,
 } from '../utils/phoneLocation';
 import {
-  allocateNearestDriverByTravelTime,
   selectBestDriverWithEscalation,
   type ProximityAllocationResult,
 } from '../utils/proximityAllocation';
@@ -875,11 +874,6 @@ export function CustomerView({
     setGpsStatus('active');
   }, [ownRemoteCustomerRecord]);
 
-  const [proximityAllocation, setProximityAllocation] = useState<ProximityAllocationResult | null>(
-    null
-  );
-  const [proximityLoading, setProximityLoading] = useState(false);
-
   const proximityTarget = useMemo<LatLngLiteral | null>(() => {
     if (pickup) {
       return { lat: pickup.lat, lng: pickup.lng };
@@ -894,73 +888,31 @@ export function CustomerView({
     return meta.vehicleType;
   }, [rideCategory, appConfig.motorcyclesEnabled, trucksEnabled]);
 
-  // Rounded fleet signature prevents spamming the Routes Matrix API on sub-30m GPS jitter
-  const proximityFleetSignature = useMemo(() => {
-    if (!proximityTarget) return '';
-    const tKey = `${proximityTarget.lat.toFixed(4)},${proximityTarget.lng.toFixed(4)}|${proximityRequestedVehicleType}`;
-    const dKey = freeStationaryDrivers
-      .map((d) => `${d.uid}:${d.lat.toFixed(3)},${d.lng.toFixed(3)}:${d.vehicleType || 'car'}`)
-      .sort()
-      .join(';');
-    return `${tKey}|${dKey}`;
-  }, [proximityTarget, proximityRequestedVehicleType, freeStationaryDrivers]);
-
-  const proximityInputsRef = useRef({
-    target: proximityTarget,
-    drivers: freeStationaryDrivers,
-    reqType: proximityRequestedVehicleType,
-  });
-  proximityInputsRef.current = {
-    target: proximityTarget,
-    drivers: freeStationaryDrivers,
-    reqType: proximityRequestedVehicleType,
-  };
-
-  // Async Proximity Allocation: computes distance matrix to all active online vehicles and returns nearest by travel time
-  useEffect(() => {
-    const { target, drivers, reqType } = proximityInputsRef.current;
-    if (!proximityFleetSignature || !target || drivers.length === 0) {
-      setProximityAllocation(null);
-      setProximityLoading(false);
-      return;
+  // Pure client-side real-time driver matching powered directly by the Firestore onSnapshot
+  // available driver pool (`drivers_public` + `live_locations`) with zero backend calls.
+  const proximityAllocation = useMemo<ProximityAllocationResult | null>(() => {
+    if (!proximityTarget || freeStationaryDrivers.length === 0) {
+      return null;
     }
-
-    const controller = new AbortController();
-    let active = true;
-    setProximityLoading(true);
-
-    const debounceTimer = window.setTimeout(() => {
-      const latest = proximityInputsRef.current;
-      if (!latest.target || latest.drivers.length === 0) {
-        if (active) setProximityLoading(false);
-        return;
-      }
-      allocateNearestDriverByTravelTime(latest.target, latest.drivers, {
-        requestedVehicleType: latest.reqType,
-        selfUid: user?.uid,
-        allowSelfFallback: false,
-        escalateToAnyOnlineDriver: false,
-        maxDrivers: 10,
-        signal: controller.signal,
-      })
-        .then((result) => {
-          if (!active) return;
-          setProximityAllocation(result);
-        })
-        .catch((err) => {
-          if (err instanceof DOMException && err.name === 'AbortError') return;
-        })
-        .finally(() => {
-          if (active) setProximityLoading(false);
-        });
-    }, 280);
-
-    return () => {
-      active = false;
-      window.clearTimeout(debounceTimer);
-      controller.abort();
+    const selection = selectBestDriverWithEscalation(proximityTarget, freeStationaryDrivers, {
+      requestedVehicleType: proximityRequestedVehicleType,
+      selfUid: user?.uid,
+      allowSelfFallback: false,
+      escalateToAnyOnlineDriver: false,
+      maxDrivers: 10,
+    });
+    if (!selection.match) {
+      return null;
+    }
+    return {
+      nearestDriver: selection.match,
+      rankedDrivers: selection.rankedMatches,
+      escalationTier: selection.tier,
+      escalated: selection.escalated,
+      source: 'estimated',
+      computedAt: Date.now(),
     };
-  }, [proximityFleetSignature, user?.uid]);
+  }, [proximityTarget, freeStationaryDrivers, proximityRequestedVehicleType, user?.uid]);
 
   const handleApplyPromoCode = async () => {
     const cleanCode = sanitizePromoCode(promoInput);
@@ -1246,18 +1198,7 @@ export function CustomerView({
     const q = query(
       collection(db, 'rides'),
       where('customerId', '==', user.uid),
-      where('status', 'in', [
-        'pending',
-        'searching',
-        'offered',
-        'active',
-        'assigned',
-        'accepted',
-        'arriving',
-        'picked_up',
-        'in_progress',
-      ]),
-      limit(10)
+      limit(50)
     );
 
     const unsub = onSnapshot(
@@ -3375,14 +3316,6 @@ export function CustomerView({
                       );
                     }
 
-                    if (proximityLoading && freeStationaryDrivers.length > 0) {
-                      return (
-                        <div className="bg-blue-50/80 border border-blue-200 rounded-xl px-3 py-2 text-[11px] font-semibold text-blue-800">
-                          Calculating exact arrival minutes for {freeStationaryDrivers.length} online vehicle
-                          {freeStationaryDrivers.length === 1 ? '' : 's'}...
-                        </div>
-                      );
-                    }
                     return null;
                   })()}
 

@@ -305,8 +305,7 @@ export async function terminateCustomerStaleBookings(
       query(
         collection(db, 'rides'),
         where('customerId', '==', cleanUid),
-        where('status', 'in', [...ACTIVE_RIDE_STATUS_LIST]),
-        limit(25)
+        limit(50)
       )
     );
 

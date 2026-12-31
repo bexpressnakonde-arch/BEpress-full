@@ -9,7 +9,6 @@ import {
   MapPin,
   Navigation,
   Phone,
-  Play,
   UserCheck,
   Volume2,
   XCircle,
@@ -335,101 +334,88 @@ export function DriverAcceptanceControlPanel({
           </div>
         </div>
 
-        {/* Primary Driver Action Bar: Blue "Pick Up Client" & Green "Start Navigation" */}
+        {/* Primary Driver Action Bar */}
         <div className="space-y-2.5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            {/* Blue Button: Pick Up Client (updates Firestore arrival alert field to ring/notify client) */}
-            <button
-              type="button"
-              disabled={actionBusy || isDropoffPhase}
-              onClick={onPickUp}
-              className={`min-h-[50px] px-4 py-3 rounded-xl font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors disabled:opacity-65 ${
-                isDropoffPhase
-                  ? 'bg-blue-100 text-blue-900 border border-blue-300'
-                  : 'bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white'
-              }`}
-            >
-              <BellRing className="w-4 h-4 shrink-0" />
-              <span>
-                {isDropoffPhase
-                  ? 'Client Picked Up'
-                  : actionBusy
-                    ? 'Alerting Client...'
-                    : 'Pick Up Client'}
-              </span>
-            </button>
-
-            {/* Green Button: Start Navigation (starts live route navigation to pickup or destination) */}
-            <button
-              type="button"
-              disabled={actionBusy}
-              onClick={isPickupConfirmedAwaitingNav ? onStartTrip : onNavigate}
-              className="min-h-[50px] px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors disabled:opacity-65"
-            >
-              <Navigation className="w-4 h-4 shrink-0" />
-              <span>Start Navigation</span>
-            </button>
-          </div>
-
-          {/* Always-Visible Active Ride Status Controls: End Ride / Arrived & Cancel Ride */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              disabled={actionBusy}
-              onClick={onCompleteTrip}
-              className="min-h-[48px] px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 active:bg-amber-500 text-slate-950 font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors disabled:opacity-65"
-            >
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span>{actionBusy ? 'Ending Ride...' : 'End Ride / Arrived'}</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={actionBusy}
-              onClick={onCancelRide}
-              className="min-h-[48px] px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 active:bg-red-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors disabled:opacity-65"
-            >
-              <XCircle className="w-4 h-4 shrink-0" />
-              <span>{actionBusy ? 'Cancelling...' : 'Cancel Ride'}</span>
-            </button>
-          </div>
-
-          {/* Secondary Trip Progression & Utility Row */}
-          <div className="flex flex-wrap items-center gap-2">
-            {!isDropoffPhase ? (
-              <>
-                <button
-                  type="button"
-                  disabled={actionBusy}
-                  onClick={onStartTrip}
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 shadow-sm transition-colors disabled:opacity-60"
-                >
-                  <Play className="w-3.5 h-3.5 shrink-0 fill-white" />
-                  <span>{actionBusy ? 'Starting...' : 'Passenger Boarded · Start Trip'}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={actionBusy}
-                  onClick={onConfirmPickup}
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60"
-                >
-                  <UserCheck className="w-3.5 h-3.5 shrink-0" />
-                  <span>Confirm Boarded</span>
-                </button>
-              </>
-            ) : !isNavigatingDropoff ? (
+          {isNavigatingDropoff ? (
+            /* Active Navigation Hold: Two Clear Buttons — Arrived at Your Destination & Cancel Navigation */
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button
                 type="button"
                 disabled={actionBusy}
-                onClick={onStartTrip}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 shadow-sm transition-colors disabled:opacity-60"
+                onClick={onCompleteTrip}
+                className="min-h-[52px] px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors disabled:opacity-65"
               >
-                <Play className="w-3.5 h-3.5 shrink-0 fill-white" />
-                <span>{actionBusy ? 'Starting...' : 'Start Trip to Drop-off'}</span>
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{actionBusy ? 'Completing...' : 'Arrived at Your Destination'}</span>
               </button>
-            ) : null}
 
-            {externalDirectionsUrl && (
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={onCancelRide}
+                className="min-h-[52px] px-4 py-3 rounded-xl bg-red-600 hover:bg-red-700 active:bg-red-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors disabled:opacity-65"
+              >
+                <XCircle className="w-4 h-4 shrink-0" />
+                <span>{actionBusy ? 'Cancelling...' : 'Cancel Navigation'}</span>
+              </button>
+            </div>
+          ) : (
+            /* Pre-Navigation Sequential Controls: 1) Pick Up Customer -> 2) Start Navigation (locked until pickup) */
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={actionBusy || isPickupConfirmedAwaitingNav}
+                  onClick={onConfirmPickup}
+                  className={`min-h-[52px] px-4 py-3 rounded-xl font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors ${
+                    isPickupConfirmedAwaitingNav
+                      ? 'bg-emerald-100 text-emerald-900 border-2 border-emerald-400 cursor-default'
+                      : 'bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white disabled:opacity-65'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>
+                    {isPickupConfirmedAwaitingNav
+                      ? 'Customer Picked Up'
+                      : actionBusy
+                        ? 'Confirming Pickup...'
+                        : 'Pick Up Customer'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={actionBusy || !isPickupConfirmedAwaitingNav}
+                  onClick={onStartTrip}
+                  className={`min-h-[52px] px-4 py-3 rounded-xl font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors ${
+                    isPickupConfirmedAwaitingNav
+                      ? 'bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white disabled:opacity-65'
+                      : 'bg-slate-200 text-slate-400 border border-slate-300 cursor-not-allowed'
+                  }`}
+                >
+                  {isPickupConfirmedAwaitingNav ? (
+                    <Navigation className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Lock className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>Start Navigation</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={onCancelRide}
+                className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-extrabold text-xs flex items-center justify-center gap-1.5 transition-colors disabled:opacity-65"
+              >
+                <XCircle className="w-4 h-4 shrink-0" />
+                <span>{actionBusy ? 'Cancelling...' : 'Cancel Ride'}</span>
+              </button>
+            </>
+          )}
+
+          {externalDirectionsUrl && (
+            <div className="flex flex-wrap items-center gap-2">
               <a
                 href={externalDirectionsUrl}
                 target="_blank"
@@ -439,8 +425,8 @@ export function DriverAcceptanceControlPanel({
                 <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                 <span>Google Maps Route</span>
               </a>
-            )}
-          </div>
+            </div>
+          )}
         </div>
 
         {/* Integrated Legacy Turn-by-Turn Navigation System from Repository (NavigationDirectionsCard) */}

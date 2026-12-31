@@ -114,7 +114,7 @@ export function subscribeToGpsPermissionChanges(
 /**
  * Starts continuous live GPS tracking using `navigator.geolocation.watchPosition`.
  * Whenever the device moves, captures `{ latitude, longitude, timestamp }` (plus speed/heading/accuracy)
- * and streams it directly to our backend (`/api/live-location`) -> Firestore (`/live_locations/{uid}`).
+ * and writes it directly from the client into Firestore (`/live_locations/{uid}`).
  */
 export function startContinuousGpsTracking(
   options: ContinuousGpsTrackerOptions

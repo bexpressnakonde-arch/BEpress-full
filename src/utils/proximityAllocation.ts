@@ -199,9 +199,9 @@ export function estimateVehicleTravelMetric(
 }
 
 /**
- * Calculates a real-time travel-time Distance Matrix from all active vehicles to a target location
- * via the server-side Google Maps Routes API proxy (`/api/routes-matrix`), with safe AbortSignal
- * cancellation and deterministic road-adjusted travel-time fallback.
+ * Pure client-side travel-time & geodetic distance calculator for all live available vehicles
+ * streamed from Firestore real-time listeners (`drivers_public` + `live_locations`).
+ * Runs entirely in the browser with zero backend API or Cloud Function calls.
  */
 export async function computeDistanceMatrixForVehicles(
   target: LatLngLiteral,
@@ -214,7 +214,7 @@ export async function computeDistanceMatrixForVehicles(
   results: VehicleMatrixResult[];
   source: 'routes_matrix' | 'estimated';
 }> {
-  if (!isValidGeoCoord(target)) {
+  if (options?.signal?.aborted || !isValidGeoCoord(target)) {
     return { results: [], source: 'estimated' };
   }
 
@@ -223,7 +223,6 @@ export async function computeDistanceMatrixForVehicles(
     return { results: [], source: 'estimated' };
   }
 
-  // Pre-filter to the closest 25 vehicles geographically using exact WGS-84 geodetic distance
   const shortlisted = [...validVehicles]
     .sort(
       (a, b) =>
@@ -232,97 +231,11 @@ export async function computeDistanceMatrixForVehicles(
     )
     .slice(0, 25);
 
-  const fallbackMap = new Map<string, VehicleMatrixResult>();
-  for (const v of shortlisted) {
-    fallbackMap.set(v.id, estimateVehicleTravelMetric(target, v));
-  }
+  const results = shortlisted
+    .map((v) => estimateVehicleTravelMetric(target, v))
+    .sort((a, b) => a.distanceMeters - b.distanceMeters || a.durationSeconds - b.durationSeconds);
 
-  try {
-    const resp = await fetch('/api/routes-matrix', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        target: { lat: target.lat, lng: target.lng },
-        vehicles: shortlisted.map((v) => ({
-          id: v.id,
-          lat: v.lat,
-          lng: v.lng,
-          vehicleType: v.vehicleType || 'car',
-        })),
-        travelMode: options?.travelMode ?? 'DRIVE',
-      }),
-      signal: options?.signal,
-    });
-
-    if (!resp.ok) {
-      const sortedFallback = [...fallbackMap.values()].sort(
-        (a, b) => a.distanceMeters - b.distanceMeters || a.durationSeconds - b.durationSeconds
-      );
-      return { results: sortedFallback, source: 'estimated' };
-    }
-
-    const data = (await resp.json()) as {
-      ok?: boolean;
-      source?: string;
-      quotaExceeded?: boolean;
-      results?: Array<{
-        vehicleId: string;
-        durationSeconds: number;
-        distanceMeters: number;
-      }>;
-    };
-
-    if (data?.quotaExceeded && typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-    }
-
-    if (!data?.ok || !Array.isArray(data.results) || data.results.length === 0) {
-      const sortedFallback = [...fallbackMap.values()].sort(
-        (a, b) => a.distanceMeters - b.distanceMeters || a.durationSeconds - b.durationSeconds
-      );
-      return { results: sortedFallback, source: 'estimated' };
-    }
-
-    const matrixById = new Map<string, VehicleMatrixResult>();
-    for (const row of data.results) {
-      if (
-        typeof row?.vehicleId === 'string' &&
-        Number.isFinite(row.durationSeconds) &&
-        Number.isFinite(row.distanceMeters)
-      ) {
-        const durationSeconds = Math.max(15, Math.round(row.durationSeconds));
-        const distanceMeters = Math.max(0, Math.round(row.distanceMeters));
-        matrixById.set(row.vehicleId, {
-          vehicleId: row.vehicleId,
-          durationSeconds,
-          etaMinutes: Math.max(1, Math.round(durationSeconds / 60)),
-          distanceMeters,
-          distanceKm: Math.round((distanceMeters / 1000) * 100) / 100,
-          source: 'routes_matrix',
-        });
-      }
-    }
-
-    const merged: VehicleMatrixResult[] = shortlisted.map(
-      (v) => matrixById.get(v.id) ?? fallbackMap.get(v.id)!
-    );
-    merged.sort(
-      (a, b) => a.distanceMeters - b.distanceMeters || a.durationSeconds - b.durationSeconds
-    );
-
-    return {
-      results: merged,
-      source: matrixById.size > 0 ? 'routes_matrix' : 'estimated',
-    };
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw err;
-    }
-    const sortedFallback = [...fallbackMap.values()].sort(
-      (a, b) => a.distanceMeters - b.distanceMeters || a.durationSeconds - b.durationSeconds
-    );
-    return { results: sortedFallback, source: 'estimated' };
-  }
+  return { results, source: 'estimated' };
 }
 
 function rankDriverPoolSynchronously(

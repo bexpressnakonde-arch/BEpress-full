@@ -948,7 +948,7 @@ service cloud.firestore {
       );
       allow list: if isSignedIn() && (
         isAdmin() ||
-        (resource.data.status == 'active' && resource.data.isOnline == true && resource.data.subscriptionStatus == 'active')
+        resource.data.isOnline == true
       );
       allow create: if isVerifiedUser() && isValidId(driverId) &&
         isValidDriverPublic(incoming()) &&
@@ -1143,15 +1143,15 @@ service cloud.firestore {
         resource.data.customerId == request.auth.uid ||
         resource.data.driverId == request.auth.uid ||
         resource.data.currentOfferDriverId == request.auth.uid ||
-        (resource.data.status == 'pending' && resource.data.driverId == '' && resource.data.currentOfferDriverId == '' && isActiveDriver()) ||
+        (resource.data.status in ['pending', 'searching', 'offered'] && isActiveDriver()) ||
         isAdmin()
       );
       allow list: if isSignedIn() && (
         isAdmin() ||
         resource.data.customerId == request.auth.uid ||
         resource.data.driverId == request.auth.uid ||
-        (resource.data.status in ['pending', 'offered'] && resource.data.currentOfferDriverId == request.auth.uid) ||
-        (resource.data.status == 'pending' && resource.data.driverId == '' && resource.data.currentOfferDriverId == '' && isActiveDriver())
+        resource.data.currentOfferDriverId == request.auth.uid ||
+        (resource.data.status in ['pending', 'searching', 'offered'] && isActiveDriver())
       );
       allow create: if isVerifiedUser() && isValidId(rideId) &&
         isValidRide(incoming()) &&
@@ -1209,18 +1209,17 @@ service cloud.firestore {
             (existing().customerId == request.auth.uid &&
               (existing().status in ['pending', 'searching', 'offered'] || isRidePickupStatus(existing().status)) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['pickupLat', 'pickupLng', 'updatedAt'])) ||
-            // Action: Offered or eligible active Driver marks booking notification delivered once (prevents notification loops)
-            (existing().status in ['pending', 'offered'] &&
+            // Action: Active Driver marks booking notification delivered once (prevents notification loops)
+            (existing().status in ['pending', 'searching', 'offered'] &&
+              existing().driverId == '' &&
               (!('dispatchLocked' in existing()) || existing().dispatchLocked == false) &&
-              (existing().currentOfferDriverId == request.auth.uid ||
-                (existing().status == 'pending' && existing().driverId == '' && existing().currentOfferDriverId == '' && isActiveDriver())) &&
+              (existing().currentOfferDriverId == request.auth.uid || isActiveDriver()) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['notificationSent', 'notifiedDriverIds', 'updatedAt']) &&
               incoming().notificationSent == true) ||
             // Action: Atomic Single-Driver Claim (prevents race conditions & locks dispatch state immutably)
             (existing().status in ['pending', 'searching', 'offered'] &&
               existing().driverId == '' &&
               (!('dispatchLocked' in existing()) || existing().dispatchLocked == false) &&
-              (existing().currentOfferDriverId == '' || existing().currentOfferDriverId == request.auth.uid) &&
               exists(/databases/$(database)/documents/drivers/$(request.auth.uid)) &&
               get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.status == 'active' &&
               get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.subscriptionStatus == 'active' &&

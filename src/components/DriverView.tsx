@@ -129,6 +129,7 @@ import {
   isActiveTrackingStatus,
   isDropoffPhaseStatus,
   isPickupPhaseStatus,
+  isPreAcceptanceStatus,
   loadRideRecoverySnapshot,
   purgeQueuedTransitionsForRide,
   saveRideRecoverySnapshot,
@@ -508,8 +509,7 @@ export function DriverView({
     const q = query(
       collection(db, 'rides'),
       where('driverId', '==', user.uid),
-      where('status', 'in', ['active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
-      limit(5)
+      limit(50)
     );
     const unsub = onSnapshot(
       q,
@@ -754,16 +754,13 @@ export function DriverView({
     const targetedPendingQuery = query(
       collection(db, 'rides'),
       where('currentOfferDriverId', '==', user.uid),
-      where('status', 'in', ['pending', 'offered']),
-      limit(10)
+      limit(20)
     );
 
     const openPendingQuery = query(
       collection(db, 'rides'),
       where('status', '==', 'pending'),
-      where('driverId', '==', ''),
-      where('currentOfferDriverId', '==', ''),
-      limit(10)
+      limit(30)
     );
 
     const targetedOffersMap = new Map<string, RideRecord>();
@@ -792,6 +789,7 @@ export function DriverView({
       const validOffers: RideRecord[] = [];
       combined.forEach((offer) => {
         if (
+          !isPreAcceptanceStatus(offer.status) ||
           offer.customerId === user.uid ||
           offer.dispatchLocked === true ||
           (typeof offer.driverId === 'string' && offer.driverId.trim() !== '') ||
@@ -801,15 +799,16 @@ export function DriverView({
         ) {
           return;
         }
-        if (
+        const isTargetedToMe = offer.currentOfferDriverId === user.uid;
+        const isTargetedToOtherActive =
+          typeof offer.currentOfferDriverId === 'string' &&
+          offer.currentOfferDriverId.trim() !== '' &&
+          offer.currentOfferDriverId !== user.uid &&
           typeof offer.offerExpiresAt === 'number' &&
-          offer.offerExpiresAt > 0 &&
-          offer.offerExpiresAt <= now
-        ) {
-          markDriverHandledOffer(offer.id);
+          offer.offerExpiresAt > now;
+        if (isTargetedToOtherActive) {
           return;
         }
-        const isTargetedToMe = offer.currentOfferDriverId === user.uid;
         if (!isTargetedToMe) {
           const reqVehicle = offer.requestedVehicleType;
           if (reqVehicle && reqVehicle !== 'any' && reqVehicle !== myVehicleType) {
@@ -838,8 +837,7 @@ export function DriverView({
       setIncomingOffer(freshOffer);
 
       const alreadyNotifiedRemote =
-        (freshOffer.currentOfferDriverId === user.uid && Boolean(freshOffer.notificationSent)) ||
-        (Array.isArray(freshOffer.notifiedDriverIds) && freshOffer.notifiedDriverIds.includes(user.uid));
+        Array.isArray(freshOffer.notifiedDriverIds) && freshOffer.notifiedDriverIds.includes(user.uid);
 
       if (!hasDriverNotifiedOffer(freshOffer.id) && !alreadyNotifiedRemote) {
         markDriverNotifiedOffer(freshOffer.id);
@@ -2678,8 +2676,8 @@ export function DriverView({
     }
   };
 
-  // Step 1 after Pickup Lock: Driver explicitly confirms passenger pickup -> transitions to 'picked_up'
-  // Dual-view drop-off road route loads immediately, while turn-by-turn navigation awaits driver's 'Start Navigation'
+  // Step 1 after Accepting: Driver clicks "Pick Up Customer" -> confirms pickup ('picked_up'),
+  // rings/alerts customer, and unlocks the "Start Navigation" button.
   const handleConfirmPassengerPickup = async () => {
     const rideId = activeRide?.id;
     if (!user?.uid || !rideId || !activeRide || tripActionBusy) return;
@@ -2697,21 +2695,37 @@ export function DriverView({
         liveDriverCoords,
         { lat: driver?.lat, lng: driver?.lng }
       );
+      const nowMs = Date.now();
       tripTraveledMetersRef.current = 0;
-      lastTripGpsRef.current = { rideId, coord: startCoord, ts: Date.now() };
+      lastTripGpsRef.current = { rideId, coord: startCoord, ts: nowMs };
 
       await commitRideTransitionResilient(rideId, {
         status: 'picked_up',
-        pickedUpAt: Date.now(),
+        pickedUpAt: nowMs,
+        passengerArrivalAlert: true,
+        passengerArrivalAlertAt: nowMs,
+        pickupEtaMins: 0,
         pickupRouteMode: 'pending_choice',
       });
+
+      const pickedUpRide: RideRecord = {
+        ...activeRide,
+        status: 'picked_up',
+        pickedUpAt: nowMs,
+        passengerArrivalAlert: true,
+        passengerArrivalAlertAt: nowMs,
+        pickupEtaMins: 0,
+        pickupRouteMode: 'pending_choice',
+      };
+      setLiveActiveDriverRide(pickedUpRide);
+      setRecoveredActiveRide(pickedUpRide);
+      saveRideRecoverySnapshot('driver', user.uid, pickedUpRide);
 
       setActiveTripRouteMetrics(null);
       setLiveTrackingLocked(true);
       setTripNotice(
-        `Passenger pickup confirmed! Drop-off route loaded on both maps. Tap "Start Navigation" when ready to head to ${activeRide?.dropoffName || 'destination'}.`
+        `Customer picked up! Tap "Start Navigation" now to navigate to ${activeRide?.dropoffName || 'destination'}.`
       );
-      driverMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `rides/${rideId}`);
     } finally {
@@ -2719,9 +2733,8 @@ export function DriverView({
     }
   };
 
-  // Step 2 (Driver-Initiated Start Trip): transitions cleanly to 'in_progress' drop-off navigation.
-  // If tapped while still in pickup phase ('assigned'/'accepted'/'arriving'), confirms 'picked_up' first
-  // so Firestore security rules' ordered state transition is strictly satisfied.
+  // Step 2 (Strictly unlocked ONLY after "Pick Up Customer"):
+  // Transitions ride to 'in_progress', closes the pickup screen, and starts live navigation to the destination.
   const handleStartDestinationNavigation = async () => {
     const rideId = activeRide?.id;
     if (!user?.uid || !rideId || !activeRide || tripActionBusy) return;
@@ -2731,6 +2744,11 @@ export function DriverView({
       driverMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
+    // Enforce strict sequential order: Start Navigation can only fire after Pick Up Customer
+    if (activeRide.status !== 'picked_up') {
+      setTripNotice('Please tap "Pick Up Customer" first before starting navigation.');
+      return;
+    }
     setTripActionBusy(true);
     try {
       unlockVoiceNavigationAudio();
@@ -2738,31 +2756,24 @@ export function DriverView({
       // Non-fatal
     }
     try {
-      if (isPickupPhaseStatus(activeRide.status)) {
-        const startCoord = resolveSafeCoordOrFallback(
-          NAKONDE_CENTER,
-          latestPhoneFixRef.current,
-          liveDriverCoords,
-          { lat: driver?.lat, lng: driver?.lng }
-        );
-        tripTraveledMetersRef.current = 0;
-        lastTripGpsRef.current = { rideId, coord: startCoord, ts: Date.now() };
-        await commitRideTransitionResilient(rideId, {
-          status: 'picked_up',
-          pickedUpAt: Date.now(),
-          pickupRouteMode: 'pending_choice',
-        });
-      }
-
       await commitRideTransitionResilient(rideId, {
         status: 'in_progress',
         pickupRouteMode: 'navigation_route',
       });
 
+      const navigatingRide: RideRecord = {
+        ...activeRide,
+        status: 'in_progress',
+        pickupRouteMode: 'navigation_route',
+      };
+      setLiveActiveDriverRide(navigatingRide);
+      setRecoveredActiveRide(navigatingRide);
+      saveRideRecoverySnapshot('driver', user.uid, navigatingRide);
+
       setLiveTrackingLocked(true);
       setNavAutoStartSignal((n) => n + 1);
       setTripNotice(
-        `Trip started! Navigating via map roads to ${activeRide?.dropoffName || 'destination'}.`
+        `Navigation started! Heading to ${activeRide?.dropoffName || 'destination'}.`
       );
 
       try {
@@ -3737,35 +3748,217 @@ export function DriverView({
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {isAwaitingNavStart && (
+              {activeRide.status === 'in_progress' ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={tripActionBusy}
+                    onClick={() => void handleCompleteActiveTrip()}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
+                  >
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>{tripActionBusy ? 'Completing...' : 'Arrived at Your Destination'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={tripActionBusy}
+                    onClick={() => void handleCancelActiveTrip()}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
+                  >
+                    <XCircle className="w-4 h-4 shrink-0" />
+                    <span>{tripActionBusy ? 'Cancelling...' : 'Cancel Navigation'}</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={tripActionBusy || isAwaitingNavStart}
+                    onClick={() => void handleConfirmPassengerPickup()}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-blue-500 hover:bg-blue-400 text-white font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
+                  >
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>{isAwaitingNavStart ? 'Customer Picked Up' : 'Pick Up Customer'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={tripActionBusy || !isAwaitingNavStart}
+                    onClick={() => void handleStartDestinationNavigation()}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    <Navigation className="w-4 h-4 shrink-0" />
+                    <span>{tripActionBusy ? 'Starting...' : 'Start Navigation'}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Automatic Compact Post-Accept Screen ("Small Screen"): Customer Face + 2 Sequential Buttons */}
+      {activeRide && (isPickupPhaseStatus(activeRide.status) || activeRide.status === 'picked_up') && (() => {
+        const customerPickedUp = activeRide.status === 'picked_up';
+        const pickupCoord = extractRidePointCoord(activeRide, 'pickup');
+        const pickupMetrics = computeSafeDriveMetrics(
+          currentDriverCoords,
+          pickupCoord,
+          activeTripRouteMetrics,
+          driver?.vehicleType || 'car',
+          { allowZeroPickupEta: true, pickupZoneMeters: PICKUP_ZONE_RADIUS_METERS }
+        );
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Customer Pickup Confirmation"
+            className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+          >
+            <div className="w-full max-w-sm bg-white rounded-3xl shadow-2xl border-2 border-blue-600 overflow-hidden">
+              {/* Top Header */}
+              <div
+                className={`px-5 py-3.5 text-white flex items-center justify-between gap-2 ${
+                  customerPickedUp ? 'bg-emerald-700' : 'bg-blue-700'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-white/85">
+                    {customerPickedUp
+                      ? 'Step 2 of 2 · Ready to Navigate'
+                      : 'Ride Accepted · Step 1 of 2'}
+                  </div>
+                  <div className="text-sm font-extrabold truncate">
+                    {customerPickedUp ? 'Customer Picked Up' : 'Pick Up Your Customer'}
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-white/20 font-mono text-xs font-extrabold shrink-0">
+                  K{Math.round(activeRide.priceZmw ?? 0)}
+                </span>
+              </div>
+
+              {/* Customer Face Portrait & Trip Summary */}
+              <div className="p-5 space-y-4">
+                <div className="flex flex-col items-center text-center space-y-2.5">
+                  <div className="relative">
+                    <img
+                      src={activeRide.customerPhoto || DEFAULT_DRIVER_PHOTO}
+                      alt={activeRide.customerName || 'Customer'}
+                      referrerPolicy="no-referrer"
+                      className={`w-24 h-24 rounded-2xl object-cover border-4 shadow-md ${
+                        customerPickedUp ? 'border-emerald-500' : 'border-blue-500'
+                      }`}
+                    />
+                    {customerPickedUp && (
+                      <span className="absolute -bottom-2 -right-2 w-7 h-7 rounded-full bg-emerald-600 text-white flex items-center justify-center border-2 border-white shadow">
+                        <CheckCircle2 className="w-4 h-4" />
+                      </span>
+                    )}
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-extrabold text-blue-950 leading-tight">
+                      {activeRide.customerName || 'Nakonde Customer'}
+                    </h3>
+                    <p className="text-xs font-semibold text-slate-500 mt-0.5">
+                      {customerPickedUp
+                        ? 'Customer is on board — tap Start Navigation'
+                        : `~${pickupMetrics.etaLabel} · ${safeFormatNumber(pickupMetrics.distanceKm, 1, '0.1')} km to pickup`}
+                    </p>
+                  </div>
+                  {activeRide.customerPhone && (
+                    <a
+                      href={`tel:${activeRide.customerPhone.replace(/\s+/g, '')}`}
+                      className="px-3.5 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-900 text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <RealIcon name="phone" alt="Call Customer" className="w-3.5 h-3.5" />
+                      <span>Call {activeRide.customerPhone}</span>
+                    </a>
+                  )}
+                </div>
+
+                {/* Pickup & Destination Compact Box */}
+                <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3 space-y-2 text-xs">
+                  <div className="flex items-start gap-2">
+                    <MapPin className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold uppercase text-slate-400">Pickup</div>
+                      <div className="font-bold text-slate-900 truncate">
+                        {activeRide.pickupName || 'Customer Location'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-start gap-2 border-t border-slate-200 pt-2">
+                    <Navigation className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold uppercase text-slate-400">Destination</div>
+                      <div className="font-bold text-slate-900 truncate">
+                        {activeRide.dropoffName || 'Destination'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Two Sequential Action Buttons */}
+                <div className="space-y-2.5 pt-1">
+                  {/* Button 1: Pick Up Customer (First command after accepting) */}
+                  <button
+                    type="button"
+                    disabled={tripActionBusy || customerPickedUp}
+                    onClick={() => void handleConfirmPassengerPickup()}
+                    className={`w-full min-h-[52px] px-4 py-3 rounded-2xl font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors ${
+                      customerPickedUp
+                        ? 'bg-emerald-100 text-emerald-900 border-2 border-emerald-400 cursor-default'
+                        : 'bg-blue-700 hover:bg-blue-800 active:bg-blue-900 text-white disabled:opacity-60'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-5 h-5 shrink-0" />
+                    <span>
+                      {customerPickedUp
+                        ? 'Customer Picked Up'
+                        : tripActionBusy
+                          ? 'Confirming Pickup...'
+                          : 'Pick Up Customer'}
+                    </span>
+                  </button>
+
+                  {/* Button 2: Start Navigation (Locked until Pick Up Customer is clicked) */}
+                  <button
+                    type="button"
+                    disabled={tripActionBusy || !customerPickedUp}
+                    onClick={() => void handleStartDestinationNavigation()}
+                    className={`w-full min-h-[52px] px-4 py-3 rounded-2xl font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors ${
+                      customerPickedUp
+                        ? 'bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white disabled:opacity-60'
+                        : 'bg-slate-200 text-slate-400 border border-slate-300 cursor-not-allowed'
+                    }`}
+                  >
+                    {customerPickedUp ? (
+                      <Navigation className="w-5 h-5 shrink-0" />
+                    ) : (
+                      <Lock className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>
+                      {tripActionBusy && customerPickedUp
+                        ? 'Starting Navigation...'
+                        : 'Start Navigation'}
+                    </span>
+                  </button>
+                  {!customerPickedUp && (
+                    <p className="text-[11px] text-center font-semibold text-slate-500">
+                      Tap &ldquo;Pick Up Customer&rdquo; first to unlock Start Navigation.
+                    </p>
+                  )}
+                </div>
+
+                {/* Secondary Cancel Option */}
                 <button
                   type="button"
                   disabled={tripActionBusy}
-                  onClick={() => void handleStartDestinationNavigation()}
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
+                  onClick={() => void handleCancelActiveTrip()}
+                  className="w-full py-2 rounded-xl text-xs font-extrabold text-red-600 hover:bg-red-50 transition-colors disabled:opacity-50"
                 >
-                  <Navigation className="w-4 h-4 shrink-0" />
-                  <span>{tripActionBusy ? 'Starting...' : 'Start Navigation'}</span>
+                  {tripActionBusy ? 'Cancelling...' : 'Cancel Ride'}
                 </button>
-              )}
-              <button
-                type="button"
-                disabled={tripActionBusy}
-                onClick={() => void handleCompleteActiveTrip()}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
-              >
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>{tripActionBusy ? 'Ending...' : 'End Ride / Arrived'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={tripActionBusy}
-                onClick={() => void handleCancelActiveTrip()}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
-              >
-                <XCircle className="w-4 h-4 shrink-0" />
-                <span>{tripActionBusy ? 'Cancelling...' : 'Cancel Ride'}</span>
-              </button>
+              </div>
             </div>
           </div>
         );

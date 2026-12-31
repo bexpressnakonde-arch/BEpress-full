@@ -284,15 +284,12 @@ function AppContent() {
     const targetedQuery = query(
       collection(db, 'rides'),
       where('currentOfferDriverId', '==', user.uid),
-      where('status', 'in', ['pending', 'offered']),
-      limit(5)
+      limit(20)
     );
     const openPendingQuery = query(
       collection(db, 'rides'),
       where('status', '==', 'pending'),
-      where('driverId', '==', ''),
-      where('currentOfferDriverId', '==', ''),
-      limit(5)
+      limit(30)
     );
 
     const targetedMap = new Map<string, RideRecord>();
@@ -307,6 +304,7 @@ function AppContent() {
       const valid: RideRecord[] = [];
       combined.forEach((offer) => {
         if (
+          !isPreAcceptanceStatus(offer.status) ||
           offer.customerId === user.uid ||
           offer.dispatchLocked === true ||
           (typeof offer.driverId === 'string' && offer.driverId.trim() !== '') ||
@@ -316,15 +314,17 @@ function AppContent() {
         ) {
           return;
         }
-        if (
+        const isTargetedToMe = offer.currentOfferDriverId === user.uid;
+        const isTargetedToOtherActive =
+          typeof offer.currentOfferDriverId === 'string' &&
+          offer.currentOfferDriverId.trim() !== '' &&
+          offer.currentOfferDriverId !== user.uid &&
           typeof offer.offerExpiresAt === 'number' &&
-          offer.offerExpiresAt > 0 &&
-          offer.offerExpiresAt <= now
-        ) {
-          markDriverHandledOffer(offer.id);
+          offer.offerExpiresAt > now;
+        if (isTargetedToOtherActive) {
           return;
         }
-        if (offer.currentOfferDriverId !== user.uid) {
+        if (!isTargetedToMe) {
           const reqVehicle = offer.requestedVehicleType;
           if (reqVehicle && reqVehicle !== 'any' && reqVehicle !== myVehicleType) {
             return;
@@ -350,8 +350,7 @@ function AppContent() {
       setBgDriverOffer(offer);
 
       const alreadyNotifiedRemote =
-        (offer.currentOfferDriverId === user.uid && Boolean(offer.notificationSent)) ||
-        (Array.isArray(offer.notifiedDriverIds) && offer.notifiedDriverIds.includes(user.uid));
+        Array.isArray(offer.notifiedDriverIds) && offer.notifiedDriverIds.includes(user.uid);
 
       if (!hasDriverNotifiedOffer(offer.id) && !alreadyNotifiedRemote) {
         markDriverNotifiedOffer(offer.id);
@@ -468,8 +467,7 @@ function AppContent() {
     const q = query(
       collection(db, 'rides'),
       where('customerId', '==', user.uid),
-      where('status', 'in', ['pending', 'searching', 'offered']),
-      limit(5)
+      limit(50)
     );
     const unsub = onSnapshot(
       q,
@@ -477,7 +475,12 @@ function AppContent() {
         const list: RideRecord[] = [];
         snap.forEach((docSnap) => {
           const r = { id: docSnap.id, ...(docSnap.data() as Omit<RideRecord, 'id'>) };
-          if (!r.dispatchLocked && !r.driverId && !isRidePermanentlyCancelled(r.id)) {
+          if (
+            isPreAcceptanceStatus(r.status) &&
+            !r.dispatchLocked &&
+            !r.driverId &&
+            !isRidePermanentlyCancelled(r.id)
+          ) {
             list.push(r);
           }
         });
@@ -493,9 +496,13 @@ function AppContent() {
     if (!user?.uid || !bgPassengerPendingRide) return;
     if (bgPassengerPendingRide.dispatchLocked || bgPassengerPendingRide.driverId) return;
 
+    const hasTargetedDriver =
+      typeof bgPassengerPendingRide.currentOfferDriverId === 'string' &&
+      bgPassengerPendingRide.currentOfferDriverId.trim() !== '';
+
     if (
-      bgPassengerPendingRide.status === 'pending' ||
-      bgPassengerPendingRide.status === 'searching'
+      bgPassengerPendingRide.status === 'searching' ||
+      (bgPassengerPendingRide.status === 'pending' && !hasTargetedDriver)
     ) {
       if (availableDrivers.length === 0) return;
       void dispatchSearchingRideAtomically({
@@ -507,7 +514,9 @@ function AppContent() {
     }
 
     if (
-      bgPassengerPendingRide.status === 'offered' &&
+      (bgPassengerPendingRide.status === 'pending' ||
+        bgPassengerPendingRide.status === 'offered') &&
+      hasTargetedDriver &&
       typeof bgPassengerPendingRide.offerExpiresAt === 'number' &&
       bgPassengerPendingRide.offerExpiresAt > 0
     ) {
@@ -620,8 +629,7 @@ function AppContent() {
     const q = query(
       collection(db, 'rides'),
       where('driverId', '==', user.uid),
-      where('status', 'in', ['active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
-      limit(5)
+      limit(50)
     );
     const unsub = onSnapshot(
       q,
@@ -637,7 +645,7 @@ function AppContent() {
         const activeList: RideRecord[] = [];
         snap.forEach((docSnap) => {
           const r = { id: docSnap.id, ...(docSnap.data() as Omit<RideRecord, 'id'>) };
-          if (!isRidePermanentlyCancelled(r.id)) {
+          if (isActiveTrackingStatus(r.status) && !isRidePermanentlyCancelled(r.id)) {
             activeList.push(r);
           }
         });
@@ -657,8 +665,7 @@ function AppContent() {
     const q = query(
       collection(db, 'rides'),
       where('customerId', '==', user.uid),
-      where('status', 'in', ['active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
-      limit(5)
+      limit(50)
     );
     const unsub = onSnapshot(
       q,
@@ -674,7 +681,7 @@ function AppContent() {
         const activeList: RideRecord[] = [];
         snap.forEach((docSnap) => {
           const r = { id: docSnap.id, ...(docSnap.data() as Omit<RideRecord, 'id'>) };
-          if (!isRidePermanentlyCancelled(r.id)) {
+          if (isActiveTrackingStatus(r.status) && !isRidePermanentlyCancelled(r.id)) {
             activeList.push(r);
           }
         });
