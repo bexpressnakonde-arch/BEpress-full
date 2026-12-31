@@ -50,6 +50,7 @@ const ACTIVE_RIDE_STATUSES = new Set<string>([
   'pending',
   'searching',
   'offered',
+  'active',
   'assigned',
   'accepted',
   'arriving',
@@ -275,6 +276,7 @@ const ACTIVE_RIDE_STATUS_LIST = [
   'pending',
   'searching',
   'offered',
+  'active',
   'assigned',
   'accepted',
   'arriving',
@@ -684,7 +686,7 @@ export type SafeRideAcceptancePlan =
       customerName: string;
       pickupName: string;
       rideUpdatePayload: {
-        status: 'accepted';
+        status: 'active';
         driverId: string;
         driverName: string;
         driverPhone: string;
@@ -760,7 +762,7 @@ export function buildSafeRideAcceptancePlan(params: {
     customerName: params?.offer?.customerName?.trim() || 'Nakonde Passenger',
     pickupName: params?.offer?.pickupName?.trim() || 'Customer Pickup',
     rideUpdatePayload: {
-      status: 'accepted',
+      status: 'active',
       driverId: driverUid,
       driverName: params?.driver?.name?.trim() || params?.userDisplayName?.trim() || 'B-Express Driver',
       driverPhone: params?.driver?.phone?.trim() || '',

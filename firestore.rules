@@ -79,6 +79,26 @@ service cloud.firestore {
         lng >= -180 && lng <= 180;
     }
 
+    function isOptNum(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isOptBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isRidePickupStatus(s) {
+      return s in ['active', 'assigned', 'accepted', 'arriving'];
+    }
+
+    function isRideActiveStatus(s) {
+      return s in ['active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress'];
+    }
+
     // --- Validation Blueprints ---
 
     function isValidCustomer(data) {
@@ -284,7 +304,7 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    function isValidRide(data) {
+    function isValidRideKeys(data) {
       return data.keys().hasAll([
           'customerId', 'customerName', 'customerPhone', 'customerPhoto', 'requestedVehicleType',
           'driverId', 'driverName', 'driverPhone', 'driverMomo', 'driverVehicleType', 'driverCar', 'driverPlate', 'driverPhoto',
@@ -299,6 +319,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'customerId', 'customerName', 'customerPhone', 'customerPhoto', 'requestedVehicleType', 'rideCategory',
           'driverId', 'driverName', 'driverPhone', 'driverMomo', 'driverVehicleType', 'driverCar', 'driverPlate', 'driverPhoto',
+          'driverLat', 'driverLng', 'driverHeading', 'driverSpeedKmh', 'driverLocationUpdatedAt',
           'pickupName', 'pickupLat', 'pickupLng',
           'dropoffName', 'dropoffLat', 'dropoffLng',
           'distanceKm', 'durationMins', 'priceZmw',
@@ -307,16 +328,20 @@ service cloud.firestore {
           'promoCode', 'promoOwnerUid', 'promoDiscountZmw', 'promoCommissionZmw', 'firstTimePromoApplied',
           'status', 'dispatchLocked', 'assignedAt', 'pickedUpAt', 'completedAt', 'endedLat', 'endedLng', 'endedLocationName', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
           'notificationSent', 'notifiedDriverIds',
+          'passengerArrivalAlert', 'passengerArrivalAlertAt',
           'pickupEtaMins', 'pickupDistanceKm', 'pickupRouteMode',
           'paymentMethod', 'paidMarkedByDriver', 'rating', 'ratingComment',
           'createdAt', 'updatedAt'
-        ]) &&
-        isValidId(data.customerId) &&
+        ]);
+    }
+
+    function isValidRideParties(data) {
+      return isValidId(data.customerId) &&
         data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100 &&
         data.customerPhone is string && data.customerPhone.size() <= 32 &&
         data.customerPhoto is string && data.customerPhoto.size() <= 500 &&
         data.requestedVehicleType in ['any', 'car', 'motorcycle', 'truck'] &&
-        (!('rideCategory' in data.keys()) || data.rideCategory in ['car_economy', 'car_comfort', 'car_executive', 'moto_budget', 'moto_express', 'truck_pickup', 'truck_canter', 'truck_heavy']) &&
+        (!('rideCategory' in data) || data.rideCategory in ['car_economy', 'car_comfort', 'car_executive', 'moto_budget', 'moto_express', 'truck_pickup', 'truck_canter', 'truck_heavy']) &&
         data.driverId is string && data.driverId.size() <= 128 &&
         data.driverName is string && data.driverName.size() <= 100 &&
         data.driverPhone is string && data.driverPhone.size() <= 32 &&
@@ -325,53 +350,73 @@ service cloud.firestore {
         data.driverCar is string && data.driverCar.size() <= 80 &&
         data.driverPlate is string && data.driverPlate.size() <= 24 &&
         data.driverPhoto is string && data.driverPhoto.size() <= 200000 &&
-        data.pickupName is string && data.pickupName.size() >= 1 && data.pickupName.size() <= 160 &&
+        ((!('driverLat' in data) && !('driverLng' in data)) ||
+          ('driverLat' in data && 'driverLng' in data && isValidGeoCoord(data.driverLat, data.driverLng))) &&
+        isOptNum(data, 'driverHeading', 0, 360) &&
+        isOptNum(data, 'driverSpeedKmh', 0, 200) &&
+        (!('driverLocationUpdatedAt' in data) || (data.driverLocationUpdatedAt is number && data.driverLocationUpdatedAt >= 0));
+    }
+
+    function isValidRidePricing(data) {
+      return data.pickupName is string && data.pickupName.size() >= 1 && data.pickupName.size() <= 160 &&
         isValidGeoCoord(data.pickupLat, data.pickupLng) &&
         data.dropoffName is string && data.dropoffName.size() >= 1 && data.dropoffName.size() <= 160 &&
         isValidGeoCoord(data.dropoffLat, data.dropoffLng) &&
         data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 500 &&
         data.durationMins is number && data.durationMins >= 0 && data.durationMins <= 720 &&
         data.priceZmw is number && data.priceZmw >= 0 && data.priceZmw <= 10000 &&
-        (!('actualDistanceKm' in data.keys()) || (data.actualDistanceKm is number && data.actualDistanceKm >= 0 && data.actualDistanceKm <= 500)) &&
-        (!('actualDurationMins' in data.keys()) || (data.actualDurationMins is number && data.actualDurationMins >= 0 && data.actualDurationMins <= 720)) &&
-        (!('finalFareZmw' in data.keys()) || (data.finalFareZmw is number && data.finalFareZmw >= 0 && data.finalFareZmw <= 10000)) &&
-        (!('fareBaseZmw' in data.keys()) || (data.fareBaseZmw is number && data.fareBaseZmw >= 0 && data.fareBaseZmw <= 5000)) &&
-        (!('fareDistanceZmw' in data.keys()) || (data.fareDistanceZmw is number && data.fareDistanceZmw >= 0 && data.fareDistanceZmw <= 10000)) &&
-        (!('fareTimeZmw' in data.keys()) || (data.fareTimeZmw is number && data.fareTimeZmw >= 0 && data.fareTimeZmw <= 5000)) &&
-        (!('peakHourApplied' in data.keys()) || data.peakHourApplied is bool) &&
-        (!('peakSurchargeZmw' in data.keys()) || (data.peakSurchargeZmw is number && data.peakSurchargeZmw >= 0 && data.peakSurchargeZmw <= 2000)) &&
+        isOptNum(data, 'actualDistanceKm', 0, 500) &&
+        isOptNum(data, 'actualDurationMins', 0, 720) &&
+        isOptNum(data, 'finalFareZmw', 0, 10000) &&
+        isOptNum(data, 'fareBaseZmw', 0, 5000) &&
+        isOptNum(data, 'fareDistanceZmw', 0, 10000) &&
+        isOptNum(data, 'fareTimeZmw', 0, 5000) &&
+        isOptBool(data, 'peakHourApplied') &&
+        isOptNum(data, 'peakSurchargeZmw', 0, 2000) &&
         data.promoCode is string && data.promoCode.size() <= 24 &&
         data.promoOwnerUid is string && data.promoOwnerUid.size() <= 128 &&
         data.promoDiscountZmw is number && data.promoDiscountZmw >= 0 && data.promoDiscountZmw <= 2000 &&
         data.promoCommissionZmw is number && data.promoCommissionZmw >= 0 && data.promoCommissionZmw <= 500 &&
-        (!('firstTimePromoApplied' in data.keys()) || data.firstTimePromoApplied is bool) &&
-        data.status in ['pending', 'searching', 'offered', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress', 'completed', 'cancelled'] &&
-        (!('dispatchLocked' in data.keys()) || data.dispatchLocked is bool) &&
-        (!('assignedAt' in data.keys()) || (data.assignedAt is number && data.assignedAt >= 0)) &&
+        isOptBool(data, 'firstTimePromoApplied');
+    }
+
+    function isValidRideState(data) {
+      return data.status in ['pending', 'searching', 'offered', 'active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress', 'completed', 'cancelled'] &&
+        isOptBool(data, 'dispatchLocked') &&
+        (!('assignedAt' in data) || (data.assignedAt is number && data.assignedAt >= 0)) &&
         data.pickedUpAt is number && data.pickedUpAt >= 0 &&
-        (!('completedAt' in data.keys()) || (data.completedAt is number && data.completedAt >= 0)) &&
-        ((!('endedLat' in data.keys()) && !('endedLng' in data.keys())) ||
-          ('endedLat' in data.keys() && 'endedLng' in data.keys() && isValidGeoCoord(data.endedLat, data.endedLng))) &&
-        (!('endedLocationName' in data.keys()) || (data.endedLocationName is string && data.endedLocationName.size() <= 160)) &&
+        (!('completedAt' in data) || (data.completedAt is number && data.completedAt >= 0)) &&
+        ((!('endedLat' in data) && !('endedLng' in data)) ||
+          ('endedLat' in data && 'endedLng' in data && isValidGeoCoord(data.endedLat, data.endedLng))) &&
+        isOptStr(data, 'endedLocationName', 160) &&
         data.currentOfferDriverId is string && data.currentOfferDriverId.size() <= 128 &&
         data.offerExpiresAt is number && data.offerExpiresAt >= 0 &&
         data.offeredDriverIds is list && data.offeredDriverIds.size() <= 20 &&
         (data.offeredDriverIds.size() == 0 || data.offeredDriverIds[0] is string) &&
-        (!('notificationSent' in data.keys()) || data.notificationSent is bool) &&
-        (!('notifiedDriverIds' in data.keys()) || (
+        isOptBool(data, 'notificationSent') &&
+        (!('notifiedDriverIds' in data) || (
           data.notifiedDriverIds is list &&
           data.notifiedDriverIds.size() <= 20 &&
           (data.notifiedDriverIds.size() == 0 || data.notifiedDriverIds[0] is string)
         )) &&
-        (!('pickupEtaMins' in data.keys()) || (data.pickupEtaMins is number && data.pickupEtaMins >= 0 && data.pickupEtaMins <= 720)) &&
-        (!('pickupDistanceKm' in data.keys()) || (data.pickupDistanceKm is number && data.pickupDistanceKm >= 0 && data.pickupDistanceKm <= 500)) &&
-        (!('pickupRouteMode' in data.keys()) || data.pickupRouteMode in ['pending_choice', 'go_pick_customer', 'navigation_route']) &&
+        isOptBool(data, 'passengerArrivalAlert') &&
+        (!('passengerArrivalAlertAt' in data) || (data.passengerArrivalAlertAt is number && data.passengerArrivalAlertAt >= 0)) &&
+        isOptNum(data, 'pickupEtaMins', 0, 720) &&
+        isOptNum(data, 'pickupDistanceKm', 0, 500) &&
+        (!('pickupRouteMode' in data) || data.pickupRouteMode in ['pending_choice', 'go_pick_customer', 'navigation_route']) &&
         data.paymentMethod in ['pending', 'cash', 'momo'] &&
         data.paidMarkedByDriver is bool &&
         data.rating is number && data.rating >= 0 && data.rating <= 5 &&
         data.ratingComment is string && data.ratingComment.size() <= 300 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidRide(data) {
+      return isValidRideKeys(data) &&
+        isValidRideParties(data) &&
+        isValidRidePricing(data) &&
+        isValidRideState(data);
     }
 
     function isValidSubscription(data) {
@@ -1125,7 +1170,7 @@ service cloud.firestore {
             (existing().customerId == request.auth.uid &&
               existing().status in ['pending', 'searching', 'offered'] &&
               existing().driverId == '' &&
-              (!('dispatchLocked' in existing().keys()) || existing().dispatchLocked == false) &&
+              (!('dispatchLocked' in existing()) || existing().dispatchLocked == false) &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
                 'notificationSent', 'updatedAt'
@@ -1138,20 +1183,31 @@ service cloud.firestore {
                 'dispatchLocked', 'notificationSent', 'updatedAt'
               ]) &&
               incoming().status == 'cancelled') ||
+            // Action: Customer marks an active assigned ride as completed / arrived
+            (existing().customerId == request.auth.uid &&
+              existing().driverId != '' &&
+              isRideActiveStatus(existing().status) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'dispatchLocked', 'completedAt',
+                'endedLat', 'endedLng', 'endedLocationName',
+                'updatedAt'
+              ]) &&
+              incoming().status == 'completed' &&
+              incoming().dispatchLocked == false) ||
             // Action: Customer streams live GPS pickup movement while waiting for driver pickup
             (existing().customerId == request.auth.uid &&
-              existing().status in ['pending', 'searching', 'offered', 'assigned', 'accepted', 'arriving'] &&
+              (existing().status in ['pending', 'searching', 'offered'] || isRidePickupStatus(existing().status)) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['pickupLat', 'pickupLng', 'updatedAt'])) ||
             // Action: Offered Driver marks booking notification delivered once (prevents notification loops)
             (existing().status in ['pending', 'offered'] &&
-              (!('dispatchLocked' in existing().keys()) || existing().dispatchLocked == false) &&
+              (!('dispatchLocked' in existing()) || existing().dispatchLocked == false) &&
               existing().currentOfferDriverId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly(['notificationSent', 'notifiedDriverIds', 'updatedAt']) &&
               incoming().notificationSent == true) ||
             // Action: Atomic Single-Driver Claim (prevents race conditions & locks dispatch state immutably)
             (existing().status in ['pending', 'searching', 'offered'] &&
               existing().driverId == '' &&
-              (!('dispatchLocked' in existing().keys()) || existing().dispatchLocked == false) &&
+              (!('dispatchLocked' in existing()) || existing().dispatchLocked == false) &&
               (existing().currentOfferDriverId == '' || existing().currentOfferDriverId == request.auth.uid) &&
               exists(/databases/$(database)/documents/drivers/$(request.auth.uid)) &&
               get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.status == 'active' &&
@@ -1160,48 +1216,45 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'dispatchLocked', 'assignedAt', 'driverId', 'driverName', 'driverPhone', 'driverMomo',
                 'driverVehicleType', 'driverCar', 'driverPlate', 'driverPhoto',
+                'driverLat', 'driverLng', 'driverHeading', 'driverSpeedKmh', 'driverLocationUpdatedAt',
                 'currentOfferDriverId', 'offerExpiresAt', 'notificationSent',
+                'passengerArrivalAlert', 'passengerArrivalAlertAt',
                 'pickupEtaMins', 'pickupDistanceKm', 'pickupRouteMode', 'updatedAt'
               ]) &&
-              incoming().status in ['assigned', 'accepted', 'arriving'] &&
+              isRidePickupStatus(incoming().status) &&
               incoming().dispatchLocked == true &&
               incoming().driverId == request.auth.uid &&
               incoming().currentOfferDriverId == '') ||
             // Action: Offered Driver denies/rejects ride (only while unlocked & offered to them)
             (existing().status in ['pending', 'offered'] &&
               existing().driverId == '' &&
-              (!('dispatchLocked' in existing().keys()) || existing().dispatchLocked == false) &&
+              (!('dispatchLocked' in existing()) || existing().dispatchLocked == false) &&
               existing().currentOfferDriverId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'currentOfferDriverId', 'offeredDriverIds', 'notificationSent', 'updatedAt'
               ]) &&
               incoming().status in ['searching', 'cancelled']) ||
-            // Action: Assigned Driver advances trip status strictly in order:
-            //   1) Pickup Lock (assigned/accepted/arriving) -> Confirm Pickup (picked_up)
-            //   2) Driver-Initiated Drop-off Navigation (picked_up -> in_progress)
-            //   3) Driver-Only End-of-Trip Execution at Destination (picked_up/in_progress -> completed)
-            //   or Driver cancels at any point prior to completion (cancelled)
+            // Action: Assigned Driver streams live GPS to ride doc, alerts pickup, advances trip status,
+            // completes the ride from any active state, or cancels prior to completion
             (existing().driverId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'dispatchLocked', 'pickedUpAt', 'completedAt',
+                'driverLat', 'driverLng', 'driverHeading', 'driverSpeedKmh', 'driverLocationUpdatedAt',
                 'endedLat', 'endedLng', 'endedLocationName',
                 'distanceKm', 'durationMins', 'priceZmw',
                 'actualDistanceKm', 'actualDurationMins', 'finalFareZmw',
                 'fareBaseZmw', 'fareDistanceZmw', 'fareTimeZmw',
                 'promoDiscountZmw', 'peakSurchargeZmw',
+                'passengerArrivalAlert', 'passengerArrivalAlertAt',
                 'pickupEtaMins', 'pickupDistanceKm', 'pickupRouteMode',
                 'currentOfferDriverId', 'notificationSent',
                 'paymentMethod', 'paidMarkedByDriver', 'updatedAt'
               ]) &&
               (
-                (incoming().status in ['assigned', 'accepted', 'arriving'] &&
-                  existing().status in ['assigned', 'accepted', 'arriving']) ||
-                (incoming().status == 'picked_up' &&
-                  existing().status in ['assigned', 'accepted', 'arriving', 'picked_up']) ||
-                (incoming().status == 'in_progress' &&
-                  existing().status in ['picked_up', 'in_progress']) ||
-                (incoming().status == 'completed' &&
-                  existing().status in ['picked_up', 'in_progress']) ||
+                (isRidePickupStatus(incoming().status) && isRidePickupStatus(existing().status)) ||
+                (incoming().status == 'picked_up' && (isRidePickupStatus(existing().status) || existing().status == 'picked_up')) ||
+                (incoming().status == 'in_progress' && existing().status in ['picked_up', 'in_progress']) ||
+                (incoming().status == 'completed' && isRideActiveStatus(existing().status)) ||
                 incoming().status == 'cancelled'
               ))
           )) ||

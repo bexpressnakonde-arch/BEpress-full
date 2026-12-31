@@ -257,6 +257,7 @@ export type RideStatus =
   | 'pending'
   | 'searching'
   | 'offered'
+  | 'active'
   | 'assigned'
   | 'accepted'
   | 'arriving'
@@ -281,6 +282,11 @@ export interface RideRecord {
   driverCar: string;
   driverPlate: string;
   driverPhoto: string;
+  driverLat?: number;
+  driverLng?: number;
+  driverHeading?: number;
+  driverSpeedKmh?: number;
+  driverLocationUpdatedAt?: number;
   pickupName: string;
   pickupLat: number;
   pickupLng: number;
@@ -316,6 +322,8 @@ export interface RideRecord {
   offeredDriverIds: string[];
   notificationSent?: boolean;
   notifiedDriverIds?: string[];
+  passengerArrivalAlert?: boolean;
+  passengerArrivalAlertAt?: number;
   pickupEtaMins?: number;
   pickupDistanceKm?: number;
   pickupRouteMode?: 'pending_choice' | 'go_pick_customer' | 'navigation_route';

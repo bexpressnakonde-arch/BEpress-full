@@ -277,6 +277,12 @@ export function DriverView({
   const autoExpireTriggeredRef = useRef(false);
   const prevGpsRef = useRef<{ lat: number; lng: number; timeMs: number } | null>(null);
   const lastWrittenHeadingRef = useRef<number>(0);
+  const lastRideDocGpsSyncRef = useRef<{ rideId: string; lat: number; lng: number; ts: number }>({
+    rideId: '',
+    lat: 0,
+    lng: 0,
+    ts: 0,
+  });
   const driverRotationDegRef = useRef<number | null>(null);
   const localDriverGpsTimestampRef = useRef<number>(0);
   const latestPhoneFixRef = useRef<PhoneLocationFix | null>(null);
@@ -495,7 +501,7 @@ export function DriverView({
     const q = query(
       collection(db, 'rides'),
       where('driverId', '==', user.uid),
-      where('status', 'in', ['assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
+      where('status', 'in', ['active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
       limit(5)
     );
     const unsub = onSnapshot(
@@ -644,13 +650,28 @@ export function DriverView({
     const finalizeDriverRemoteCancel = (cancelledId: string) => {
       markRidePermanentlyCancelled(cancelledId);
       clearActiveRideBrowserStorage();
+      setLiveTrackingLocked(false);
       emitDriverAudioEvent({ type: 'stop_all' });
       stopVoiceNavigation();
-      setTripNotice('Passenger cancelled the ride. Status reverted to Available — navigation cleared.');
+      setTripNotice('Ride cancelled. Navigation halted and status reverted to Available.');
       if (user) {
         void syncDriverAvailabilityDirectly(user.uid, 'available');
       }
       onReturnHome?.();
+    };
+
+    const finalizeDriverRemoteComplete = (completedRide: RideRecord) => {
+      clearActiveRideBrowserStorage();
+      setLiveTrackingLocked(false);
+      emitDriverAudioEvent({ type: 'stop_all' });
+      stopVoiceNavigation();
+      if (!completedRide.paidMarkedByDriver) {
+        setPaymentPendingRide(completedRide);
+      }
+      setTripNotice('Ride marked completed / arrived! Navigation halted and status reverted to Available.');
+      if (user) {
+        void syncDriverAvailabilityDirectly(user.uid, 'available');
+      }
     };
 
     if (prevId && !activeRide) {
@@ -663,12 +684,9 @@ export function DriverView({
       if (prevTrip && prevTrip.status === 'cancelled') {
         finalizeDriverRemoteCancel(prevId);
       } else if (prevTrip && prevTrip.status === 'completed') {
-        clearActiveRideBrowserStorage();
-        if (!prevTrip.paidMarkedByDriver) {
-          setPaymentPendingRide(prevTrip);
-        }
+        finalizeDriverRemoteComplete(prevTrip);
       } else if (!isRidePermanentlyCancelled(prevId)) {
-        // Authoritative check in case the ride fell outside driverTrips or was cancelled/deleted remotely
+        // Authoritative check in case the ride fell outside driverTrips or was cancelled/completed remotely
         void getDoc(doc(db, 'rides', prevId))
           .then((snap) => {
             if (!snap.exists()) {
@@ -677,10 +695,7 @@ export function DriverView({
             }
             const latest = { id: snap.id, ...snap.data() } as RideRecord;
             if (latest.status === 'completed') {
-              clearActiveRideBrowserStorage();
-              if (!latest.paidMarkedByDriver) {
-                setPaymentPendingRide(latest);
-              }
+              finalizeDriverRemoteComplete(latest);
             } else if (latest.status === 'cancelled' || latest.driverId !== user?.uid) {
               finalizeDriverRemoteCancel(prevId);
             }
@@ -982,6 +997,88 @@ export function DriverView({
     });
   }, [user, activeRide, activeTripRouteMetrics, liveDriverCoords, driver]);
 
+  // Continuously write the driver's live GPS coordinates directly to the active ride document in Firestore
+  // so the passenger's real-time ride listener receives live vehicle movement directly from rides/{rideId}.
+  useEffect(() => {
+    const rideId = activeRide?.id;
+    const uid = user?.uid;
+    if (
+      !uid ||
+      !rideId ||
+      activeRide?.driverId !== uid ||
+      !isActiveTrackingStatus(activeRide?.status)
+    ) {
+      return;
+    }
+
+    const pushDriverGpsToRideDoc = (force = false) => {
+      const driverCoord = resolveFirstSafeCoord(
+        latestPhoneFixRef.current,
+        liveDriverCoords,
+        { lat: driver?.lat, lng: driver?.lng }
+      );
+      if (!driverCoord) return;
+
+      const now = Date.now();
+      const prev = lastRideDocGpsSyncRef.current;
+      const sameRide = prev.rideId === rideId;
+      const elapsedMs = now - prev.ts;
+      const movedMeters = sameRide
+        ? haversineKm({ lat: prev.lat, lng: prev.lng }, driverCoord) * 1000
+        : Infinity;
+
+      // Write immediately for a new ride, on >= 4m movement (throttled >= 1.5s), or every 4.5s heartbeat
+      if (!force && sameRide) {
+        if (elapsedMs < 1500) return;
+        if (movedMeters < 4 && elapsedMs < 4500) return;
+      }
+
+      lastRideDocGpsSyncRef.current = {
+        rideId,
+        lat: driverCoord.lat,
+        lng: driverCoord.lng,
+        ts: now,
+      };
+
+      const rawHeading = driverHeading ?? driver?.heading ?? 0;
+      const safeHeading = Number.isFinite(rawHeading) ? ((rawHeading % 360) + 360) % 360 : 0;
+      const rawSpeed = driverSpeedKmh || driver?.speedKmh || 0;
+      const safeSpeed = Number.isFinite(rawSpeed)
+        ? Math.min(200, Math.max(0, Number(rawSpeed.toFixed(1))))
+        : 0;
+
+      void updateDoc(doc(db, 'rides', rideId), {
+        driverLat: driverCoord.lat,
+        driverLng: driverCoord.lng,
+        driverHeading: safeHeading,
+        driverSpeedKmh: safeSpeed,
+        driverLocationUpdatedAt: now,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {
+        // Non-fatal continuous GPS write
+      });
+    };
+
+    pushDriverGpsToRideDoc(lastRideDocGpsSyncRef.current.rideId !== rideId);
+    const heartbeat = window.setInterval(() => {
+      pushDriverGpsToRideDoc(false);
+    }, 4500);
+
+    return () => window.clearInterval(heartbeat);
+  }, [
+    user?.uid,
+    activeRide?.id,
+    activeRide?.driverId,
+    activeRide?.status,
+    liveDriverCoords,
+    driverHeading,
+    driverSpeedKmh,
+    driver?.lat,
+    driver?.lng,
+    driver?.heading,
+    driver?.speedKmh,
+  ]);
+
   // Accumulate actual GPS distance traveled from pickup confirmation ('picked_up' & 'in_progress') for final fare calculation
   useEffect(() => {
     const rideId = activeRide?.id;
@@ -1033,7 +1130,9 @@ export function DriverView({
       !uid ||
       !rideId ||
       activeRide?.driverId !== uid ||
-      (activeRide?.status !== 'assigned' && activeRide?.status !== 'accepted')
+      (activeRide?.status !== 'active' &&
+        activeRide?.status !== 'assigned' &&
+        activeRide?.status !== 'accepted')
     ) {
       return;
     }
@@ -1050,6 +1149,8 @@ export function DriverView({
 
     void commitRideTransitionResilient(rideId, {
       status: 'arriving',
+      passengerArrivalAlert: true,
+      passengerArrivalAlertAt: Date.now(),
       pickupRouteMode: 'go_pick_customer',
       pickupEtaMins: 0,
       pickupDistanceKm: Number((distMeters / 1000).toFixed(2)),
@@ -2304,7 +2405,7 @@ export function DriverView({
         const acceptedRide: RideRecord = {
           ...offer,
           id: claim.rideId,
-          status: 'assigned',
+          status: 'active',
           dispatchLocked: true,
           assignedAt: Date.now(),
           driverId: user.uid,
@@ -2318,6 +2419,8 @@ export function DriverView({
           currentOfferDriverId: '',
           offerExpiresAt: 0,
           notificationSent: true,
+          passengerArrivalAlert: false,
+          passengerArrivalAlertAt: 0,
           pickupEtaMins: claim.etaMins,
           pickupDistanceKm: claim.distanceKm,
           pickupRouteMode: 'go_pick_customer',
@@ -2453,17 +2556,33 @@ export function DriverView({
         { allowZeroPickupEta: true, pickupZoneMeters: PICKUP_ZONE_RADIUS_METERS }
       );
 
+      const alertTimestamp = Date.now();
       await commitRideTransitionResilient(rideId, {
         status: 'arriving',
+        passengerArrivalAlert: true,
+        passengerArrivalAlertAt: alertTimestamp,
         pickupRouteMode: 'go_pick_customer',
         pickupEtaMins: 0,
         pickupDistanceKm: metrics.distanceKm,
       });
 
+      const alertedRide: RideRecord = {
+        ...activeRide,
+        status: 'arriving',
+        passengerArrivalAlert: true,
+        passengerArrivalAlertAt: alertTimestamp,
+        pickupRouteMode: 'go_pick_customer',
+        pickupEtaMins: 0,
+        pickupDistanceKm: metrics.distanceKm,
+      };
+      setLiveActiveDriverRide(alertedRide);
+      setRecoveredActiveRide(alertedRide);
+      saveRideRecoverySnapshot('driver', user.uid, alertedRide);
+
       setLiveTrackingLocked(true);
       setNavAutoStartSignal((n) => n + 1);
       setTripNotice(
-        `Driver nearby alert (0 mins ETA) sent to ${activeRide?.customerName || 'passenger'} at ${activeRide?.pickupName || 'pickup'}.`
+        `Arrival alert sent! ${activeRide?.customerName || 'Client'}'s phone is ringing for pickup at ${activeRide?.pickupName || 'pickup'}.`
       );
       driverMapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } catch (err) {
@@ -2582,8 +2701,14 @@ export function DriverView({
     const rideId = activeRide?.id;
     const driverUidValue = user?.uid;
     if (!driverUidValue || !rideId || !activeRide || tripActionBusy) return;
-    if (!isDropoffPhaseStatus(activeRide.status)) return;
+    if (!isActiveTrackingStatus(activeRide.status)) return;
     setTripActionBusy(true);
+    try {
+      stopVoiceNavigation();
+      emitDriverAudioEvent({ type: 'stop_all' });
+    } catch {
+      // Non-fatal audio stop
+    }
     try {
       const completedAtMs = Date.now();
       const endPos = resolveSafeCoordOrFallback(
@@ -2618,13 +2743,16 @@ export function DriverView({
         finalized,
       });
 
-      // Complete State Reset: clear HUD, recovery snapshots, and return driver to ready-for-dispatch
+      // Complete State Reset: clear HUD, halt navigation, clear recovery snapshots, and return driver to ready-for-dispatch
+      prevActiveRideIdRef.current = null;
       tripTraveledMetersRef.current = 0;
       lastTripGpsRef.current = null;
       clearActiveRideBrowserStorage();
       clearRideRecoverySnapshot('driver', driverUidValue);
+      setLiveActiveDriverRide(null);
       setRecoveredActiveRide(null);
       setActiveTripRouteMetrics(null);
+      setLiveTrackingLocked(false);
       setPaymentPendingRide({
         ...activeRide,
         status: 'completed',
@@ -2641,7 +2769,7 @@ export function DriverView({
         fareTimeZmw: finalized.timeChargeZmw,
       });
       setTripNotice(
-        `Trip completed at ${endedName}! Final fare: K${finalized.finalFareZmw} (${finalized.actualDistanceKm} km · ${finalized.actualDurationMins} min). Ready for dispatch.`
+        `Ride completed at ${endedName}! Final fare: K${finalized.finalFareZmw} (${finalized.actualDistanceKm} km · ${finalized.actualDurationMins} min). Ready for dispatch.`
       );
 
       try {
@@ -3522,38 +3650,36 @@ export function DriverView({
                 </div>
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {!isDropoffPhase ? (
-                <button
-                  type="button"
-                  disabled={tripActionBusy}
-                  onClick={() => void handleConfirmPassengerPickup()}
-                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
-                >
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>{tripActionBusy ? 'Confirming...' : 'Confirm Pickup'}</span>
-                </button>
-              ) : isAwaitingNavStart ? (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isAwaitingNavStart && (
                 <button
                   type="button"
                   disabled={tripActionBusy}
                   onClick={() => void handleStartDestinationNavigation()}
-                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
                 >
                   <Navigation className="w-4 h-4 shrink-0" />
                   <span>{tripActionBusy ? 'Starting...' : 'Start Navigation'}</span>
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={tripActionBusy}
-                  onClick={() => void handleCompleteActiveTrip()}
-                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
-                >
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>{tripActionBusy ? 'Finalizing...' : 'End Trip'}</span>
-                </button>
               )}
+              <button
+                type="button"
+                disabled={tripActionBusy}
+                onClick={() => void handleCompleteActiveTrip()}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
+              >
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{tripActionBusy ? 'Ending...' : 'End Ride / Arrived'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={tripActionBusy}
+                onClick={() => void handleCancelActiveTrip()}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60"
+              >
+                <XCircle className="w-4 h-4 shrink-0" />
+                <span>{tripActionBusy ? 'Cancelling...' : 'Cancel Ride'}</span>
+              </button>
             </div>
           </div>
         );

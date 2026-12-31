@@ -553,7 +553,7 @@ function AppContent() {
     const q = query(
       collection(db, 'rides'),
       where('driverId', '==', user.uid),
-      where('status', 'in', ['assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
+      where('status', 'in', ['active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
       limit(5)
     );
     const unsub = onSnapshot(
@@ -590,7 +590,7 @@ function AppContent() {
     const q = query(
       collection(db, 'rides'),
       where('customerId', '==', user.uid),
-      where('status', 'in', ['assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
+      where('status', 'in', ['active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']),
       limit(5)
     );
     const unsub = onSnapshot(
@@ -686,15 +686,23 @@ function AppContent() {
     }
     const driverStream = liveDriverPool.liveBackendLocations[bgPassengerRide.driverId];
     const driverMatch = onlineDrivers.find((d) => d.uid === bgPassengerRide.driverId);
+    const rideDocDriverCoord =
+      typeof bgPassengerRide.driverLat === 'number' &&
+      typeof bgPassengerRide.driverLng === 'number' &&
+      Number.isFinite(bgPassengerRide.driverLat) &&
+      Number.isFinite(bgPassengerRide.driverLng)
+        ? { lat: bgPassengerRide.driverLat, lng: bgPassengerRide.driverLng }
+        : null;
     const driverCoord =
-      driverStream &&
+      rideDocDriverCoord ??
+      (driverStream &&
       driverStream.role === 'driver' &&
       Number.isFinite(driverStream.lat) &&
       Number.isFinite(driverStream.lng)
         ? { lat: driverStream.lat, lng: driverStream.lng }
         : driverMatch && Number.isFinite(driverMatch.lat) && Number.isFinite(driverMatch.lng)
           ? { lat: driverMatch.lat, lng: driverMatch.lng }
-          : null;
+          : null);
 
     const customerStream = user?.uid ? liveDriverPool.liveBackendLocations[user.uid] : undefined;
     const customerLiveCoord =
@@ -722,7 +730,13 @@ function AppContent() {
         ? Math.min(distToPin, distToLiveCustomer)
         : distToLiveCustomer ?? distToPin;
 
+    const driverTriggeredAlert = Boolean(
+      bgPassengerRide.passengerArrivalAlert ||
+        (typeof bgPassengerRide.passengerArrivalAlertAt === 'number' &&
+          bgPassengerRide.passengerArrivalAlertAt > 0)
+    );
     const enteredPickupZone =
+      driverTriggeredAlert ||
       bgPassengerRide.status === 'arriving' ||
       bgPassengerRide.pickupEtaMins === 0 ||
       (distMeters !== null && distMeters <= PICKUP_ZONE_RADIUS_METERS);
@@ -736,6 +750,11 @@ function AppContent() {
         pickupName: bgPassengerRide.pickupName,
         distanceMeters: distMeters,
         driverPhoto: bgPassengerRide.driverPhoto,
+        alertKey:
+          typeof bgPassengerRide.passengerArrivalAlertAt === 'number' &&
+          bgPassengerRide.passengerArrivalAlertAt > 0
+            ? bgPassengerRide.passengerArrivalAlertAt
+            : undefined,
         onNotificationOpen: () => navigateToPage('customer'),
       });
     }

@@ -568,12 +568,12 @@ export function AdminView({
   }, []);
 
   const totalActiveRidesCount = useMemo(() => {
-    const liveStatuses = new Set(['searching', 'offered', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']);
+    const liveStatuses = new Set(['searching', 'offered', 'active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']);
     return rides.filter((r) => liveStatuses.has(r.status)).length;
   }, [rides]);
 
   const activeCarRequestsForMap = useMemo(() => {
-    const liveStatuses = new Set(['searching', 'offered', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']);
+    const liveStatuses = new Set(['searching', 'offered', 'active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']);
     return rides
       .filter(
         (r) =>
@@ -3923,7 +3923,7 @@ export function AdminView({
                               >
                                 {isGreenNav
                                   ? 'EN ROUTE · GREEN'
-                                  : ride.status === 'accepted' || ride.status === 'arriving'
+                                  : ride.status === 'active' || ride.status === 'assigned' || ride.status === 'accepted' || ride.status === 'arriving'
                                     ? 'PICKUP · BLUE'
                                     : ride.status.replace('_', ' ')}
                               </span>

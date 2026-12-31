@@ -51,7 +51,12 @@ export function isPreAcceptanceStatus(status?: string | null): boolean {
 }
 
 export function isPickupPhaseStatus(status?: string | null): boolean {
-  return status === 'assigned' || status === 'accepted' || status === 'arriving';
+  return (
+    status === 'active' ||
+    status === 'assigned' ||
+    status === 'accepted' ||
+    status === 'arriving'
+  );
 }
 
 export function isDropoffPhaseStatus(status?: string | null): boolean {
@@ -60,6 +65,7 @@ export function isDropoffPhaseStatus(status?: string | null): boolean {
 
 export function isActiveTrackingStatus(status?: string | null): boolean {
   return (
+    status === 'active' ||
     status === 'assigned' ||
     status === 'accepted' ||
     status === 'arriving' ||
@@ -204,13 +210,28 @@ export async function claimRideAtomically(params: {
         };
       }
 
-      // Atomic commit: lock the ride to this driver's session AND transition driver status to 'in_transit'
+      // Atomic commit: lock the ride to this driver's session with status='active' AND transition driver status to 'in_transit'
+      const rawHeading =
+        typeof driverData.heading === 'number' && Number.isFinite(driverData.heading)
+          ? ((driverData.heading % 360) + 360) % 360
+          : 0;
+      const rawSpeed =
+        typeof driverData.speedKmh === 'number' && Number.isFinite(driverData.speedKmh)
+          ? Math.min(200, Math.max(0, Number(driverData.speedKmh.toFixed(1))))
+          : 0;
       tx.update(rideRef, {
         ...plan.rideUpdatePayload,
-        status: 'assigned',
+        status: 'active',
         dispatchLocked: true,
         assignedAt: nowMs,
         offerExpiresAt: 0,
+        driverLat: plan.driverCoord.lat,
+        driverLng: plan.driverCoord.lng,
+        driverHeading: rawHeading,
+        driverSpeedKmh: rawSpeed,
+        driverLocationUpdatedAt: nowMs,
+        passengerArrivalAlert: false,
+        passengerArrivalAlertAt: 0,
       });
       tx.update(driverRef, {
         isBusy: true,
@@ -849,8 +870,8 @@ export async function fetchActiveRideForReconnection(
 
   const statuses: RideStatus[] =
     role === 'driver'
-      ? ['assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']
-      : ['pending', 'searching', 'offered', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress'];
+      ? ['active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress']
+      : ['pending', 'searching', 'offered', 'active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress'];
 
   const q = query(
     collection(db, 'rides'),

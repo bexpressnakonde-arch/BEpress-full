@@ -364,6 +364,8 @@ export async function createClientRideBooking(
     offeredDriverIds: matchedDriver ? [matchedDriver.uid] : [],
     notificationSent: false,
     notifiedDriverIds: [],
+    passengerArrivalAlert: false,
+    passengerArrivalAlertAt: 0,
     pickupEtaMins: Math.min(180, Math.max(0, matchedPickupEtaMins)),
     pickupDistanceKm: Math.min(500, Math.max(0, matchedPickupDistanceKm)),
     pickupRouteMode: 'pending_choice' as const,

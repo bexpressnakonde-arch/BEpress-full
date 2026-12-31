@@ -451,19 +451,25 @@ export interface PassengerProximityAlertParams {
   pickupName?: string | null;
   distanceMeters?: number | null;
   driverPhoto?: string | null;
+  alertKey?: string | number | null;
   onNotificationOpen?: () => void;
 }
 
 /**
- * Fires a high-priority once-per-ride proximity alert (OS Service Worker push notification,
- * phone vibration, background ringtone WAV, and voiceover) when the driver enters the pickup zone.
+ * Fires a high-priority proximity/arrival alert (OS Service Worker push notification,
+ * phone vibration, background ringtone WAV, and voiceover) when the driver enters the pickup zone
+ * or taps "Pick Up Client" to alert the passenger at pickup.
  */
 export function triggerPassengerDriverNearbyAlert(params: PassengerProximityAlertParams): boolean {
   const safeRideId = String(params?.rideId || '').trim();
-  if (!safeRideId || hasDeliveredPassengerProximityAlert(safeRideId)) {
+  const safeAlertKey =
+    params?.alertKey !== undefined && params?.alertKey !== null && String(params.alertKey).trim() !== ''
+      ? `${safeRideId}_alert_${String(params.alertKey).trim()}`
+      : safeRideId;
+  if (!safeRideId || hasDeliveredPassengerProximityAlert(safeAlertKey)) {
     return false;
   }
-  recordDeliveredPassengerProximityAlert(safeRideId);
+  recordDeliveredPassengerProximityAlert(safeAlertKey);
 
   const safeDriver = String(params.driverName || 'Your B-Express driver').trim() || 'Your B-Express driver';
   const safeCar = String(params.driverCar || '').trim();
@@ -480,6 +486,7 @@ export function triggerPassengerDriverNearbyAlert(params: PassengerProximityAler
   const title = `Your driver has arrived · ${safeDriver}`;
   const body = `Your driver has arrived. ${safeDriver}${vehicleSummary ? ` (${vehicleSummary})` : ''} has reached your pickup point at ${safePickup}${distText}.`;
   const tag = `bexpress-nearby-${safeRideId}`;
+  const isManualAlert = safeAlertKey !== safeRideId;
 
   // 1. Local client-side trigger: device ringtone + vibration + exact voiceover "Your driver has arrived."
   startPassengerArrivalRingtone(4);
@@ -495,7 +502,7 @@ export function triggerPassengerDriverNearbyAlert(params: PassengerProximityAler
           badge: './pwa-192x192.png',
           tag,
           requireInteraction: true,
-          renotify: false,
+          renotify: isManualAlert,
         } as NotificationOptions);
         notif.onclick = () => {
           try {
@@ -548,7 +555,7 @@ export function triggerPassengerDriverNearbyAlert(params: PassengerProximityAler
               badge: './pwa-192x192.png',
               tag,
               requireInteraction: true,
-              renotify: false,
+              renotify: isManualAlert,
               vibrate: [500, 150, 500, 150, 650],
               data: {
                 rideId: safeRideId,
