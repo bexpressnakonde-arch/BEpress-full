@@ -60,10 +60,7 @@ import { NakondeMap, type MapPickedPlace } from './NakondeMap';
 import { NakondeSearchBox, type SelectedLocation } from './NakondeSearchBox';
 import { NavigationDirectionsCard } from './NavigationDirectionsCard';
 import { GpsPermissionPrompt } from './GpsPermissionPrompt';
-import {
-  notifyRideCancelledApi,
-  requestMatchingDriverViaApi,
-} from '../utils/rideDispatchApi';
+import { createClientRideBooking } from '../utils/clientRideBooking';
 import {
   type PhoneLocationFix,
   type PhoneLocationPermissionState,
@@ -110,7 +107,6 @@ import {
   recordActiveRideSession,
   safeFormatNumber,
   subscribeToRideCancellationEvents,
-  terminateCustomerStaleBookings,
   terminateRidePermanently,
 } from '../utils/rideSessionManager';
 import {
@@ -123,7 +119,6 @@ import {
   triggerPassengerRideAcceptedAlert,
 } from '../utils/passengerAlertChannel';
 import {
-  DRIVER_ACCEPTANCE_TIMEOUT_MS,
   clearRideRecoverySnapshot,
   dispatchSearchingRideAtomically,
   fetchActiveRideForReconnection,
@@ -1724,9 +1719,7 @@ export function CustomerView({
     setArrivalCongratulation(null);
 
     try {
-      // 1. Permanently terminate ANY lingering stale bookings & wipe all cached/pending session state
-      //    before creating a brand-new ride so a prior cancelled ride can never loop back.
-      purgeQueuedTransitionsForRide();
+      // 1. Reset local refs & recovery state so a prior cancelled ride can never loop back
       clearRideRecoverySnapshot('customer', user.uid);
       clearActiveRideBrowserStorage();
       prevActiveRideIdRef.current = null;
@@ -1735,13 +1728,9 @@ export function CustomerView({
       searchingDispatchInFlightRef.current = null;
       syncedPickupRideKeyRef.current = '';
       setCompletedRideToRate(null);
-      await terminateCustomerStaleBookings(user.uid);
-      clearActiveRideBrowserStorage();
 
-      // 2. Extract the customer's live GPS coordinates and call the server-side radial search endpoint
-      //    (`POST /api/rides/request`) to compute exact WGS-84 geodetic distances across online, unbooked
-      //    drivers matching the requested vehicle type (car, motorbike, or truck) and dispatch exclusively
-      //    to the nearest available driver.
+      // 2. Read the latest live available drivers from our Firestore real-time listeners
+      //    (`drivers_public` + `live_locations`) without calling any backend Cloud Function.
       const reqVehicle: VehicleType = estimatedMetrics.vehicleType;
       const liveFix = latestPhoneFixRef.current;
       const customerLiveGps: LatLngLiteral | null =
@@ -1750,30 +1739,13 @@ export function CustomerView({
           : gpsStatus === 'active' && userLocation && isValidGeoCoord(userLocation)
             ? userLocation
             : null;
-      const [apiMatchResult, refreshedPool] = await Promise.all([
-        requestMatchingDriverViaApi({
-          user,
-          pickup,
-          customerLiveGps,
-          vehicleType: reqVehicle,
-        }),
-        refreshLiveDriverCoordinates(),
-      ]);
-
+      const latestPool = liveDriverPool.hydrated
+        ? liveDriverPool
+        : await refreshLiveDriverCoordinates();
       const latestAvailableDrivers =
-        refreshedPool.availableDrivers.length > 0
-          ? refreshedPool.availableDrivers
+        latestPool.availableDrivers.length > 0
+          ? latestPool.availableDrivers
           : freeStationaryDrivers;
-
-      // Local geodetic fallback strictly matching the exact requested vehicle type (never cross-category)
-      const searchOrigin = customerLiveGps ?? pickup;
-      const localSelection = selectBestDriverWithEscalation(searchOrigin, latestAvailableDrivers, {
-        requestedVehicleType: reqVehicle,
-        selfUid: user.uid,
-        allowSelfFallback: false,
-        escalateToAnyOnlineDriver: false,
-        maxDrivers: 15,
-      });
 
       // Persist any newly typed phone number automatically so it stays locked for future rides
       const effectivePhone = (
@@ -1788,49 +1760,21 @@ export function CustomerView({
         void persistCustomerPhoneNumber(effectivePhone);
       }
 
-      const apiMatchedDriver = apiMatchResult?.matchedDriver ?? null;
       const allocated = proximityAllocation?.nearestDriver;
-      const allocatedDriver = allocated?.driver;
-      const useAllocated =
-        Boolean(
-          !apiMatchedDriver &&
-            allocatedDriver &&
-            allocatedDriver.uid !== user.uid &&
-            (allocatedDriver.vehicleType || 'car') === reqVehicle &&
-            allocatedDriver.dispatchStatus !== 'in_transit' &&
-            allocatedDriver.isBusy !== true &&
-            localSelection.rankedMatches.some((m) => m.driver.uid === allocatedDriver.uid)
-        );
-      const firstDriver = apiMatchedDriver
-        ? apiMatchedDriver
-        : useAllocated
-          ? allocatedDriver!
-          : localSelection.match?.driver ?? null;
-      const wasEscalated = !apiMatchedDriver && !useAllocated && localSelection.escalated;
+      const preferredRouteMatch =
+        allocated &&
+        allocated.driver &&
+        allocated.driver.uid !== user.uid &&
+        (allocated.driver.vehicleType || 'car') === reqVehicle &&
+        allocated.driver.dispatchStatus !== 'in_transit' &&
+        allocated.driver.isBusy !== true
+          ? {
+              driverUid: allocated.driver.uid,
+              distanceKm: allocated.distanceKm,
+              etaMinutes: allocated.etaMinutes,
+            }
+          : null;
 
-      // Compute exact arrival minutes and pickup distance for the matched online unbooked driver
-      let matchedPickupDistanceKm = 0;
-      let matchedPickupEtaMins = 0;
-      if (apiMatchedDriver) {
-        matchedPickupDistanceKm = Math.max(0.1, Number(apiMatchedDriver.distanceKm.toFixed(2)));
-        matchedPickupEtaMins = Math.max(1, Math.round(apiMatchedDriver.etaMinutes));
-      } else if (useAllocated && allocated) {
-        matchedPickupDistanceKm = Math.max(0.1, Number(allocated.distanceKm.toFixed(2)));
-        matchedPickupEtaMins = Math.max(1, Math.round(allocated.etaMinutes));
-      } else if (localSelection.match && firstDriver) {
-        const roadKm = Math.max(0.1, localSelection.match.distanceKm * 1.25);
-        const speedKmh =
-          firstDriver.vehicleType === 'motorcycle'
-            ? 34
-            : firstDriver.vehicleType === 'truck'
-              ? 24
-              : 28;
-        matchedPickupDistanceKm = Number(roadKm.toFixed(2));
-        matchedPickupEtaMins = Math.max(1, Math.round((roadKm / speedKmh) * 60));
-      }
-
-      // 3. Create brand-new Firestore ride document strictly compliant with firestore.rules isValidRide()
-      const newRideRef = doc(collection(db, 'rides'));
       const promoActive = Boolean(
         appConfig.promoCodesEnabled && appliedPromo && appliedPromo.status === 'active'
       );
@@ -1838,73 +1782,42 @@ export function CustomerView({
         ? Math.min(500, Math.max(0, Number(appliedPromo?.commissionPerRideZmw ?? 0)))
         : 0;
 
-      const payload = {
-        customerId: user.uid,
-        customerName: (user.displayName || 'Nakonde Rider').trim().slice(0, 100) || 'Nakonde Rider',
+      // 3. Match the nearest available driver locally & create the ride directly in Firestore
+      const bookingResult = await createClientRideBooking({
+        customerUid: user.uid,
+        customerName: user.displayName || 'Nakonde Rider',
         customerPhone: effectivePhone,
-        customerPhoto: (user.photoURL || '').slice(0, 500),
-        requestedVehicleType: reqVehicle,
+        customerPhoto: user.photoURL || '',
+        pickup: { name: pickup.name, lat: pickup.lat, lng: pickup.lng },
+        dropoff: { name: dropoff.name, lat: dropoff.lat, lng: dropoff.lng },
+        customerLiveGps,
+        vehicleType: reqVehicle,
         rideCategory: estimatedMetrics.category,
-        driverId: '',
-        driverName: '',
-        driverPhone: '',
-        driverMomo: '',
-        driverVehicleType: firstDriver?.vehicleType || reqVehicle,
-        driverCar: '',
-        driverPlate: '',
-        driverPhoto: '',
-        pickupName: pickup.name.trim().slice(0, 160) || 'Pickup Location',
-        pickupLat: pickup.lat,
-        pickupLng: pickup.lng,
-        dropoffName: dropoff.name.trim().slice(0, 160) || 'Destination',
-        dropoffLat: dropoff.lat,
-        dropoffLng: dropoff.lng,
-        distanceKm: Math.min(500, Math.max(0, Number(safeFormatNumber(estimatedMetrics.distanceKm, 2, '0.4')))),
-        durationMins: Math.min(720, Math.max(1, Math.round(estimatedMetrics.durationMins))),
-        priceZmw: Math.min(10000, Math.max(0, Math.round(estimatedMetrics.priceZmw))),
+        distanceKm: estimatedMetrics.distanceKm,
+        durationMins: estimatedMetrics.durationMins,
+        priceZmw: estimatedMetrics.priceZmw,
         peakHourApplied: Boolean(estimatedMetrics.peakHourApplied),
-        peakSurchargeZmw: Math.min(2000, Math.max(0, Math.round(estimatedMetrics.peakSurchargeZmw))),
-        promoCode: promoActive && appliedPromo?.code ? appliedPromo.code.slice(0, 24) : '',
-        promoOwnerUid: promoActive && appliedPromo?.ownerUid ? appliedPromo.ownerUid.slice(0, 128) : '',
-        promoDiscountZmw: Math.min(2000, Math.max(0, Math.round(estimatedMetrics.discountZmw))),
+        peakSurchargeZmw: estimatedMetrics.peakSurchargeZmw,
+        promoCode: promoActive && appliedPromo?.code ? appliedPromo.code : '',
+        promoOwnerUid: promoActive && appliedPromo?.ownerUid ? appliedPromo.ownerUid : '',
+        promoDiscountZmw: estimatedMetrics.discountZmw,
         promoCommissionZmw: promoCommission,
         firstTimePromoApplied: Boolean(promoActive && isFirstTimePromoRider),
-        status: firstDriver ? ('offered' as const) : ('searching' as const),
-        dispatchLocked: false,
-        assignedAt: 0,
-        pickedUpAt: 0,
-        currentOfferDriverId: firstDriver ? firstDriver.uid : '',
-        offerExpiresAt: firstDriver ? Date.now() + DRIVER_ACCEPTANCE_TIMEOUT_MS : 0,
-        offeredDriverIds: firstDriver ? [firstDriver.uid] : [],
-        notificationSent: false,
-        notifiedDriverIds: [],
-        pickupEtaMins: Math.min(180, Math.max(0, matchedPickupEtaMins)),
-        pickupDistanceKm: Math.min(500, Math.max(0, matchedPickupDistanceKm)),
-        pickupRouteMode: 'pending_choice' as const,
-        paymentMethod: 'pending' as const,
-        paidMarkedByDriver: false,
-        rating: 0,
-        ratingComment: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
+        availableDrivers: latestAvailableDrivers,
+        preferredRouteMatch,
+      });
 
-      await setDoc(newRideRef, payload);
-      const optimisticNewRide: RideRecord = {
-        ...payload,
-        id: newRideRef.id,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      prevActiveRideIdRef.current = newRideRef.id;
-      recordActiveRideSession(newRideRef.id, 'customer');
-      saveRideRecoverySnapshot('customer', user.uid, optimisticNewRide);
-      setActiveRide(optimisticNewRide);
+      const firstDriver = bookingResult.matchedDriver;
+      prevActiveRideIdRef.current = bookingResult.ride.id;
+      setActiveRide(bookingResult.ride);
 
-      const etaLabel = matchedPickupEtaMins > 0 ? ` · ~${matchedPickupEtaMins} min to reach you` : '';
+      const etaLabel =
+        bookingResult.matchedPickupEtaMins > 0
+          ? ` · ~${bookingResult.matchedPickupEtaMins} min to reach you`
+          : '';
       setBoundaryNotice(
         firstDriver
-          ? wasEscalated
+          ? bookingResult.escalated
             ? `Extended to nearest available ${formatVehicleTypeLabel(reqVehicle)}: ${firstDriver.displayName} (${firstDriver.carPlate})${etaLabel}`
             : `Ride request sent to ${firstDriver.displayName} (${firstDriver.carPlate})${etaLabel}`
           : `Booking created — waiting for an online available ${formatVehicleTypeLabel(reqVehicle)} driver...`
@@ -1922,8 +1835,8 @@ export function CustomerView({
   };
 
   // Passenger Permanent Cancellation at ANY Point Prior to Completion:
-  // Completely terminates the active booking session, purges all cached/pending state so new bookings
-  // never loop the cancelled ride, clears all HUDs/snapshots, and redirects home.
+  // Completely terminates the active booking session directly in Firestore, purges all cached/pending
+  // state so new bookings never loop the cancelled ride, clears all HUDs/snapshots, and redirects home.
   const handleCancelActiveRide = useCallback(async () => {
     if (!activeRide || cancelBusy) return;
     setCancelBusy(true);
@@ -1959,11 +1872,9 @@ export function CustomerView({
         ride: rideToCancel,
         actor: 'customer',
       });
-      await notifyRideCancelledApi(user, rideToCancel.id, rideToCancel.driverId);
       setBoundaryNotice('Ride permanently cancelled. Returning to Home.');
     } catch (err) {
       console.warn('Customer cancel sync warning:', err);
-      void notifyRideCancelledApi(user, rideToCancel.id, rideToCancel.driverId);
       setBoundaryNotice('Ride cancelled. Returning to Home.');
     } finally {
       clearActiveRideBrowserStorage();

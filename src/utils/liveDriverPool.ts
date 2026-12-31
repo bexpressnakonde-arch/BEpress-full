@@ -1,25 +1,35 @@
 import { useEffect, useState } from 'react';
-import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  where,
+} from 'firebase/firestore';
 import { isSubscriptionCurrentlyActive } from '../data/nakondePlaces';
 import { db } from '../firebase';
-import type { DriverDispatchStatus, DriverPublic, VehicleType } from '../types';
-import {
-  type LiveDriverStatusUpdateEvent,
-  type LiveDriverStreamRecord,
-  type LiveRideLockedEvent,
-  fetchLiveDriverSnapshot,
-  subscribeToLiveDriverStream,
+import type {
+  DriverDispatchStatus,
+  DriverPublic,
+  LiveLocationRecord,
+  VehicleType,
+} from '../types';
+import type {
+  LiveDriverStreamRecord,
+  LiveRideLockedEvent,
 } from './driverLocationStream';
 import { subscribeToDatabaseLiveLocations } from './liveGpsTracker';
 import { isValidGeoCoord } from './phoneLocation';
 
 /**
- * Maximum age (5 minutes) for overlaying an SSE / live_locations GPS heartbeat onto drivers_public.
- * Stationary online drivers refresh heartbeats every ~15s, so 5 minutes prevents false staleness
- * while still ensuring offline vehicles fall back cleanly.
+ * Maximum age (5 minutes) for overlaying a `/live_locations` GPS heartbeat onto `drivers_public`.
+ * Stationary online drivers refresh heartbeats every ~15-25s, so 5 minutes prevents false staleness
+ * while ensuring offline vehicles fall back cleanly.
  */
 const LIVE_COORD_MAX_AGE_MS = 5 * 60 * 1000;
-const REST_POLL_INTERVAL_MS = 15_000;
+const RIDE_LOCKED_EVENT_NAME = 'bexpress:ride-locked';
 
 export interface VehicleCategoryCounts {
   motorcycle: number;
@@ -47,26 +57,14 @@ function normalizeDriverVehicleType(value?: string | null): VehicleType {
   return 'car';
 }
 
-function mergeDriverWithLiveStream(
+function mergeDriverWithLiveLocation(
   driver: DriverPublic,
   live: LiveDriverStreamRecord | undefined,
-  liveStatusOverride: LiveDriverStatusUpdateEvent | undefined,
   nowMs: number
 ): DriverPublic {
   const safeVehicleType = normalizeDriverVehicleType(driver.vehicleType);
-  const dbDispatchStatus: DriverDispatchStatus =
-    driver.dispatchStatus === 'in_transit' || driver.isBusy === true ? 'in_transit' : 'available';
-  const liveOverrideFresh =
-    liveStatusOverride && nowMs - liveStatusOverride.updatedAt <= LIVE_COORD_MAX_AGE_MS
-      ? liveStatusOverride
-      : undefined;
   const resolvedDispatchStatus: DriverDispatchStatus =
-    liveOverrideFresh?.dispatchStatus ??
-    (live &&
-    nowMs - live.updatedAt <= LIVE_COORD_MAX_AGE_MS &&
-    (live.dispatchStatus === 'in_transit' || live.dispatchStatus === 'available')
-      ? live.dispatchStatus
-      : dbDispatchStatus);
+    driver.dispatchStatus === 'in_transit' || driver.isBusy === true ? 'in_transit' : 'available';
   const resolvedIsBusy = resolvedDispatchStatus === 'in_transit';
 
   if (
@@ -113,9 +111,9 @@ function mergeDriverWithLiveStream(
 
 function computeSnapshot(
   rawPublicDrivers: DriverPublic[],
-  liveRecords: Record<string, LiveDriverStreamRecord>,
-  liveStatusOverrides: Record<string, LiveDriverStatusUpdateEvent>,
-  sseConnected: boolean,
+  driverLiveRecords: Record<string, LiveDriverStreamRecord>,
+  ownLiveRecord: LiveDriverStreamRecord | null,
+  firestoreConnected: boolean,
   hydrated: boolean
 ): LiveDriverPoolSnapshot {
   const nowMs = Date.now();
@@ -137,12 +135,7 @@ function computeSnapshot(
     if (!isSubscriptionCurrentlyActive(raw.subscriptionStatus, raw.subscriptionEndDate, nowMs)) {
       continue;
     }
-    const merged = mergeDriverWithLiveStream(
-      raw,
-      liveRecords[raw.uid],
-      liveStatusOverrides[raw.uid],
-      nowMs
-    );
+    const merged = mergeDriverWithLiveLocation(raw, driverLiveRecords[raw.uid], nowMs);
     if (!isValidGeoCoord({ lat: merged.lat, lng: merged.lng })) continue;
 
     allOnlineDrivers.push(merged);
@@ -160,12 +153,16 @@ function computeSnapshot(
     }
   }
 
+  const combinedLiveLocations: Record<string, LiveDriverStreamRecord> = ownLiveRecord
+    ? { ...driverLiveRecords, [ownLiveRecord.uid]: ownLiveRecord }
+    : driverLiveRecords;
+
   return {
     allOnlineDrivers,
     availableDrivers,
-    liveBackendLocations: liveRecords,
+    liveBackendLocations: combinedLiveLocations,
     countsByVehicle,
-    sseConnected,
+    sseConnected: firestoreConnected,
     hydrated,
     lastUpdatedAt: nowMs,
   };
@@ -191,7 +188,7 @@ const EMPTY_SNAPSHOT: LiveDriverPoolSnapshot = {
 };
 
 // ============================================================================
-// SINGLETON CONTINUOUS DRIVER POLLING ENGINE (INDEPENDENT OF UI STATE LOCKS)
+// PURE CLIENT-SIDE FIRESTORE REAL-TIME DRIVER AVAILABILITY ENGINE
 // ============================================================================
 
 type PoolListener = (snapshot: LiveDriverPoolSnapshot) => void;
@@ -199,13 +196,13 @@ type RideLockListener = (event: LiveRideLockedEvent) => void;
 
 const LOCKED_RIDE_CACHE_TTL_MS = 15 * 60 * 1000;
 
-class ContinuousLiveDriverPoolEngine {
+class FirestoreLiveDriverPoolEngine {
   private activeUserUid: string | null = null;
   private rawPublicDrivers: DriverPublic[] = [];
-  private liveRecords: Record<string, LiveDriverStreamRecord> = {};
-  private liveStatusOverrides: Record<string, LiveDriverStatusUpdateEvent> = {};
+  private driverLiveRecords: Record<string, LiveDriverStreamRecord> = {};
+  private ownLiveRecord: LiveDriverStreamRecord | null = null;
   private lockedRides = new Map<string, LiveRideLockedEvent>();
-  private sseConnected = false;
+  private firestoreConnected = false;
   private hydrated = false;
   private snapshot: LiveDriverPoolSnapshot = EMPTY_SNAPSHOT;
   private listeners = new Set<PoolListener>();
@@ -213,9 +210,8 @@ class ContinuousLiveDriverPoolEngine {
 
   private unsubPublicDrivers: (() => void) | null = null;
   private unsubDbLiveLocations: (() => void) | null = null;
-  private unsubSse: (() => void) | null = null;
-  private pollTimer: number | null = null;
-  private visibilityCleanup: (() => void) | null = null;
+  private unsubOwnLiveLocation: (() => void) | null = null;
+  private unsubLocalLockEvent: (() => void) | null = null;
 
   public getSnapshot(): LiveDriverPoolSnapshot {
     return this.snapshot;
@@ -230,6 +226,7 @@ class ContinuousLiveDriverPoolEngine {
   }
 
   public subscribeRideLocks(listener: RideLockListener): () => void {
+    this.ensureLocalLockEventListener();
     this.rideLockListeners.add(listener);
     this.pruneStaleLockedRides();
     for (const event of this.lockedRides.values()) {
@@ -252,6 +249,40 @@ class ContinuousLiveDriverPoolEngine {
     return lock.lockedByDriverId !== currentDriverUid;
   }
 
+  public notifyLocalRideLocked(rideId: string, lockedByDriverId: string): void {
+    const cleanRideId = rideId.trim();
+    const cleanDriverId = lockedByDriverId.trim();
+    if (!cleanRideId || !cleanDriverId) return;
+    const event: LiveRideLockedEvent = {
+      rideId: cleanRideId,
+      lockedByDriverId: cleanDriverId,
+      status: 'locked',
+      lockedAt: Date.now(),
+    };
+    this.handleRideLocked(event);
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent(RIDE_LOCKED_EVENT_NAME, { detail: event }));
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
+  private ensureLocalLockEventListener() {
+    if (typeof window === 'undefined' || this.unsubLocalLockEvent) return;
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent<LiveRideLockedEvent>)?.detail;
+      if (detail?.rideId && detail?.lockedByDriverId) {
+        this.handleRideLocked(detail);
+      }
+    };
+    window.addEventListener(RIDE_LOCKED_EVENT_NAME, handler);
+    this.unsubLocalLockEvent = () => {
+      window.removeEventListener(RIDE_LOCKED_EVENT_NAME, handler);
+    };
+  }
+
   private pruneStaleLockedRides(nowMs = Date.now()) {
     for (const [rideId, lock] of this.lockedRides.entries()) {
       if (nowMs - lock.lockedAt > LOCKED_RIDE_CACHE_TTL_MS) {
@@ -267,7 +298,7 @@ class ContinuousLiveDriverPoolEngine {
       try {
         listener(event);
       } catch {
-        // Never allow one UI listener error to disrupt stream broadcast
+        // Never allow one UI listener error to disrupt broadcast
       }
     }
   }
@@ -275,172 +306,65 @@ class ContinuousLiveDriverPoolEngine {
   private emit() {
     this.snapshot = computeSnapshot(
       this.rawPublicDrivers,
-      this.liveRecords,
-      this.liveStatusOverrides,
-      this.sseConnected,
+      this.driverLiveRecords,
+      this.ownLiveRecord,
+      this.firestoreConnected,
       this.hydrated
     );
     for (const listener of this.listeners) {
       try {
         listener(this.snapshot);
       } catch {
-        // Never allow one UI consumer error to disrupt continuous driver polling
+        // Never allow one UI consumer error to disrupt real-time Firestore driver pool
       }
     }
   }
 
-  private ensureSseAndPollingStarted() {
-    if (typeof window === 'undefined') return;
-
-    if (!this.unsubSse) {
-      this.unsubSse = subscribeToLiveDriverStream({
-        onConnectionState: (connected) => {
-          if (this.sseConnected !== connected) {
-            this.sseConnected = connected;
-            this.emit();
-          }
-        },
-        onSnapshot: (vehicles) => {
-          let changed = false;
-          const next = { ...this.liveRecords };
-          for (const v of vehicles) {
-            if (!v?.uid || !Number.isFinite(v.lat) || !Number.isFinite(v.lng)) continue;
-            const prev = next[v.uid];
-            if (!prev || v.updatedAt >= prev.updatedAt) {
-              next[v.uid] = v;
-              changed = true;
-            }
-          }
-          if (changed) {
-            this.liveRecords = next;
-            this.emit();
-          }
-        },
-        onLocationUpdate: (vehicle) => {
-          if (!vehicle?.uid || !Number.isFinite(vehicle.lat) || !Number.isFinite(vehicle.lng)) {
-            return;
-          }
-          const prev = this.liveRecords[vehicle.uid];
-          // Always update timestamp/orientation/coordinates so stationary heartbeats never stale out
-          const movedSignificantly =
-            !prev ||
-            Math.abs(prev.lat - vehicle.lat) >= 0.00004 ||
-            Math.abs(prev.lng - vehicle.lng) >= 0.00004 ||
-            Math.abs((prev.rotationDeg ?? 0) - (vehicle.rotationDeg ?? 0)) >= 6 ||
-            prev.isMoving !== vehicle.isMoving ||
-            prev.dispatchStatus !== vehicle.dispatchStatus ||
-            prev.isBusy !== vehicle.isBusy ||
-            vehicle.updatedAt - prev.updatedAt >= 5000;
-
-          if (!movedSignificantly) {
-            // Still keep updatedAt warm silently in-place without redundant React fan-out
-            if (prev) {
-              this.liveRecords[vehicle.uid] = { ...prev, updatedAt: vehicle.updatedAt };
-            }
-            return;
-          }
-
-          this.liveRecords = { ...this.liveRecords, [vehicle.uid]: vehicle };
-          this.emit();
-        },
-        onDriverStatusUpdate: (update) => {
-          this.liveStatusOverrides = {
-            ...this.liveStatusOverrides,
-            [update.uid]: update,
-          };
-          const existing = this.liveRecords[update.uid];
-          if (existing) {
-            this.liveRecords = {
-              ...this.liveRecords,
-              [update.uid]: {
-                ...existing,
-                dispatchStatus: update.dispatchStatus,
-                isBusy: update.isBusy,
-                updatedAt: Math.max(existing.updatedAt, update.updatedAt),
-              },
-            };
-          }
-          this.emit();
-        },
-        onRideLocked: (event) => {
-          this.handleRideLocked(event);
-        },
-        onDriverOffline: (uid) => {
-          let changed = false;
-          if (uid in this.liveRecords) {
-            const next = { ...this.liveRecords };
-            delete next[uid];
-            this.liveRecords = next;
-            changed = true;
-          }
-          if (uid in this.liveStatusOverrides) {
-            const nextStatus = { ...this.liveStatusOverrides };
-            delete nextStatus[uid];
-            this.liveStatusOverrides = nextStatus;
-            changed = true;
-          }
-          if (changed) this.emit();
-        },
-      });
-    }
-
-    if (this.pollTimer === null) {
-      // Immediate REST pull + continuous periodic safety poll independent of UI transitions/HUDs
-      void this.refreshLiveCoordinatesNow();
-      this.pollTimer = window.setInterval(() => {
-        void this.refreshLiveCoordinatesNow();
-      }, REST_POLL_INTERVAL_MS);
-    }
-
-    if (!this.visibilityCleanup) {
-      const onReconnectOrVisible = () => {
-        if (document.visibilityState !== 'hidden') {
-          void this.refreshLiveCoordinatesNow();
-        }
-      };
-      window.addEventListener('online', onReconnectOrVisible);
-      document.addEventListener('visibilitychange', onReconnectOrVisible);
-      this.visibilityCleanup = () => {
-        window.removeEventListener('online', onReconnectOrVisible);
-        document.removeEventListener('visibilitychange', onReconnectOrVisible);
-      };
-    }
-  }
-
+  /**
+   * Returns the latest Firestore real-time driver pool snapshot immediately when hydrated,
+   * or performs a one-time bounded Firestore query if called before initial hydration completes.
+   */
   public async refreshLiveCoordinatesNow(): Promise<LiveDriverPoolSnapshot> {
+    if (this.hydrated || !this.activeUserUid) {
+      return this.snapshot;
+    }
     try {
-      const vehicles = await fetchLiveDriverSnapshot();
-      if (vehicles.length > 0) {
-        let changed = false;
-        const next = { ...this.liveRecords };
-        for (const v of vehicles) {
-          if (!v?.uid || !Number.isFinite(v.lat) || !Number.isFinite(v.lng)) continue;
-          const prev = next[v.uid];
-          if (!prev || v.updatedAt >= prev.updatedAt) {
-            next[v.uid] = v;
-            changed = true;
-          }
-        }
-        if (changed) {
-          this.liveRecords = next;
-          this.emit();
-        }
-      }
+      const q = query(
+        collection(db, 'drivers_public'),
+        where('status', '==', 'active'),
+        where('isOnline', '==', true),
+        where('subscriptionStatus', '==', 'active'),
+        limit(150)
+      );
+      const snap = await getDocs(q);
+      const list: DriverPublic[] = [];
+      snap.forEach((docSnap) => {
+        const data = docSnap.data() as DriverPublic;
+        list.push({
+          ...data,
+          uid: data.uid || docSnap.id,
+          vehicleType: normalizeDriverVehicleType(data.vehicleType),
+        });
+      });
+      this.rawPublicDrivers = list;
+      this.firestoreConnected = true;
+      this.hydrated = true;
+      this.emit();
     } catch {
-      // Non-fatal: Firestore & SSE streams continue running
+      // Non-fatal: real-time onSnapshot listeners continue running
     }
     return this.snapshot;
   }
 
   public ensureAuthenticatedUser(userUid: string | null | undefined) {
     const normalizedUid = typeof userUid === 'string' && userUid.trim() ? userUid.trim() : null;
-    this.ensureSseAndPollingStarted();
+    this.ensureLocalLockEventListener();
 
     if (normalizedUid === this.activeUserUid) {
       return;
     }
 
-    // Tear down prior user's Firestore listeners cleanly
+    // Tear down prior user's Firestore real-time listeners cleanly
     if (this.unsubPublicDrivers) {
       this.unsubPublicDrivers();
       this.unsubPublicDrivers = null;
@@ -449,17 +373,24 @@ class ContinuousLiveDriverPoolEngine {
       this.unsubDbLiveLocations();
       this.unsubDbLiveLocations = null;
     }
+    if (this.unsubOwnLiveLocation) {
+      this.unsubOwnLiveLocation();
+      this.unsubOwnLiveLocation = null;
+    }
 
     this.activeUserUid = normalizedUid;
 
     if (!normalizedUid) {
       this.rawPublicDrivers = [];
+      this.driverLiveRecords = {};
+      this.ownLiveRecord = null;
+      this.firestoreConnected = false;
       this.hydrated = false;
       this.emit();
       return;
     }
 
-    // 1) Continuous Firestore listener for ALL online active subscribed drivers across Motorbikes, Taxis, and Ride Trucks
+    // 1) Real-time Firestore listener for ALL online active subscribed drivers across Motorbikes, Taxis, and Ride Trucks
     const q = query(
       collection(db, 'drivers_public'),
       where('status', '==', 'active'),
@@ -480,37 +411,85 @@ class ContinuousLiveDriverPoolEngine {
           });
         });
         this.rawPublicDrivers = list;
+        this.firestoreConnected = true;
         this.hydrated = true;
         this.emit();
       },
       (err) => {
-        console.warn('Continuous driver pool listener warning:', err);
+        console.warn('Firestore real-time driver pool listener warning:', err);
+        this.firestoreConnected = false;
+        this.emit();
       }
     );
 
-    // 2) Continuous Firestore `/live_locations` listener for persisted live driver GPS coordinates
+    // 2) Real-time Firestore `/live_locations` listener for live driver GPS coordinates
     this.unsubDbLiveLocations = subscribeToDatabaseLiveLocations({
       mode: 'drivers_only',
       onUpdate: (dbMap) => {
-        let changed = false;
-        const merged = { ...this.liveRecords };
-        for (const [uid, rec] of Object.entries(dbMap)) {
-          const existing = merged[uid];
-          if (!existing || rec.updatedAt >= existing.updatedAt) {
-            merged[uid] = rec;
-            changed = true;
-          }
-        }
-        if (changed) {
-          this.liveRecords = merged;
-          this.emit();
-        }
+        this.driverLiveRecords = dbMap;
+        this.firestoreConnected = true;
+        this.emit();
       },
     });
+
+    // 3) Real-time Firestore listener for the signed-in user's own `/live_locations/{uid}` doc (multi-device GPS mirror)
+    this.unsubOwnLiveLocation = onSnapshot(
+      doc(db, 'live_locations', normalizedUid),
+      (docSnap) => {
+        if (!docSnap.exists()) {
+          if (this.ownLiveRecord !== null) {
+            this.ownLiveRecord = null;
+            this.emit();
+          }
+          return;
+        }
+        const data = docSnap.data() as Partial<LiveLocationRecord>;
+        const lat = Number(data.latitude);
+        const lng = Number(data.longitude);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+        const ts =
+          typeof data.timestamp === 'number' && Number.isFinite(data.timestamp)
+            ? data.timestamp
+            : Date.now();
+        const role =
+          data.role === 'customer' || data.role === 'admin' ? data.role : 'driver';
+        const heading = typeof data.heading === 'number' ? data.heading : 0;
+        this.ownLiveRecord = {
+          uid: data.uid || docSnap.id,
+          role,
+          displayName: data.displayName || (role === 'driver' ? 'Online Driver' : 'Live User'),
+          lat,
+          lng,
+          latitude: lat,
+          longitude: lng,
+          timestamp: ts,
+          heading,
+          rotationDeg: typeof data.rotationDeg === 'number' ? data.rotationDeg : heading,
+          speedKmh: typeof data.speedKmh === 'number' ? data.speedKmh : 0,
+          accuracyMeters:
+            typeof data.accuracyMeters === 'number' && data.accuracyMeters > 0
+              ? data.accuracyMeters
+              : null,
+          isMoving: Boolean(data.isMoving),
+          vehicleType:
+            data.vehicleType === 'motorcycle' ||
+            data.vehicleType === 'truck' ||
+            data.vehicleType === 'none'
+              ? data.vehicleType
+              : 'car',
+          source: data.source || 'watchPosition',
+          updatedAt: ts,
+        };
+        this.emit();
+      },
+      () => {
+        // Non-fatal
+      }
+    );
   }
 }
 
-const driverPoolEngine = new ContinuousLiveDriverPoolEngine();
+const driverPoolEngine = new FirestoreLiveDriverPoolEngine();
 
 export function syncLiveDriverPoolAuth(userUid: string | null | undefined): void {
   driverPoolEngine.ensureAuthenticatedUser(userUid);
@@ -524,6 +503,10 @@ export async function refreshLiveDriverCoordinates(): Promise<LiveDriverPoolSnap
   return driverPoolEngine.refreshLiveCoordinatesNow();
 }
 
+export function broadcastLocalRideLocked(rideId: string, lockedByDriverId: string): void {
+  driverPoolEngine.notifyLocalRideLocked(rideId, lockedByDriverId);
+}
+
 export function subscribeToRideLockEvents(
   listener: (event: LiveRideLockedEvent) => void
 ): () => void {
@@ -535,7 +518,7 @@ export function isRideLockedByOtherDriver(rideId: string, currentDriverUid: stri
 }
 
 /**
- * React hook subscribing to the continuous, UI-independent real-time driver availability pool
+ * React hook subscribing to the continuous real-time Firestore driver availability pool
  * across Motorbikes, Taxis (Cars), and Ride Trucks.
  */
 export function useLiveDriverPool(userUid: string | null | undefined): LiveDriverPoolSnapshot {

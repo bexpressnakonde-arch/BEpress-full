@@ -98,7 +98,6 @@ import {
 import {
   type LiveDriverStreamRecord,
   purgeLivePresenceAsAdmin,
-  subscribeToLiveDriverStream,
 } from '../utils/driverLocationStream';
 import {
   startContinuousGpsTracking,
@@ -1362,47 +1361,14 @@ export function AdminView({
     Record<string, LiveDriverStreamRecord>
   >({});
 
-  useEffect(() => {
-    if (!isAuthorized) return;
-    return subscribeToLiveDriverStream({
-      onSnapshot: (list) => {
-        const next: Record<string, LiveDriverStreamRecord> = {};
-        for (const item of list) {
-          next[item.uid] = item;
-        }
-        setLiveBackendLocations(next);
-      },
-      onLocationUpdate: (record) => {
-        setLiveBackendLocations((prev) => ({ ...prev, [record.uid]: record }));
-      },
-      onDriverOffline: (uid) => {
-        setLiveBackendLocations((prev) => {
-          if (!prev[uid]) return prev;
-          const next = { ...prev };
-          delete next[uid];
-          return next;
-        });
-      },
-    });
-  }, [isAuthorized]);
-
-  // Also subscribe directly to persisted Firestore `/live_locations` (all roles for Admin)
-  // so Admin maps show real-time database-backed coordinates across refreshes & restarts
+  // Subscribe directly to Firestore `/live_locations` (all roles for Admin)
+  // so Admin maps show real-time database-backed coordinates with zero backend SSE relays
   useEffect(() => {
     if (!isAuthorized) return;
     return subscribeToDatabaseLiveLocations({
       mode: 'all_admin',
       onUpdate: (dbMap) => {
-        setLiveBackendLocations((prev) => {
-          const merged = { ...prev };
-          for (const [uid, rec] of Object.entries(dbMap)) {
-            const existing = merged[uid];
-            if (!existing || rec.updatedAt >= existing.updatedAt) {
-              merged[uid] = rec;
-            }
-          }
-          return merged;
-        });
+        setLiveBackendLocations(dbMap);
       },
     });
   }, [isAuthorized]);

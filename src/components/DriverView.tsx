@@ -72,10 +72,9 @@ import { SubscriptionCalendar } from './SubscriptionCalendar';
 import { GpsPermissionPrompt } from './GpsPermissionPrompt';
 import { submitMissingLocationRequest } from '../utils/locationRequests';
 import {
-  notifyRideAcceptedApi,
-  notifyRideCancelledApi,
-  notifyRideCompletedApi,
-} from '../utils/rideDispatchApi';
+  completeRideDirectlyInFirestore,
+  syncDriverAvailabilityDirectly,
+} from '../utils/clientRideBooking';
 import {
   type PhoneLocationFix,
   type PhoneLocationPermissionState,
@@ -98,6 +97,7 @@ import {
 } from '../utils/driverLocationStream';
 import { subscribeToGpsPermissionChanges } from '../utils/liveGpsTracker';
 import {
+  broadcastLocalRideLocked,
   isRideLockedByOtherDriver,
   subscribeToRideLockEvents,
   useLiveDriverPool,
@@ -648,16 +648,7 @@ export function DriverView({
       stopVoiceNavigation();
       setTripNotice('Passenger cancelled the ride. Status reverted to Available — navigation cleared.');
       if (user) {
-        const releasePayload = {
-          isBusy: false,
-          dispatchStatus: 'available' as const,
-          updatedAt: serverTimestamp(),
-        };
-        void Promise.allSettled([
-          updateDoc(doc(db, 'drivers', user.uid), releasePayload),
-          updateDoc(doc(db, 'drivers_public', user.uid), releasePayload),
-          notifyRideCancelledApi(user, cancelledId, user.uid),
-        ]);
+        void syncDriverAvailabilityDirectly(user.uid, 'available');
       }
       onReturnHome?.();
     };
@@ -2336,8 +2327,8 @@ export function DriverView({
         saveRideRecoverySnapshot('driver', user.uid, acceptedRide);
       }
 
-      // Trigger API status transition -> 'in_transit' & sync live navigation map
-      void notifyRideAcceptedApi(user, claim.rideId);
+      // Broadcast local ride lock immediately (Firestore transaction already committed dispatchLocked + in_transit)
+      broadcastLocalRideLocked(claim.rideId, claim.driverUid);
       setActiveTab('dispatch');
       setNavAutoStartSignal((n) => n + 1);
       setLiveTrackingLocked(true);
@@ -2389,11 +2380,9 @@ export function DriverView({
         actor: 'driver',
         driverUid: driverUidValue,
       });
-      await notifyRideCancelledApi(user, rideId, driverUidValue);
       setTripNotice('Ride request denied and cancelled. Status remains Available.');
     } catch (err) {
       console.warn('Deny offer update warning:', err);
-      void notifyRideCancelledApi(user, rideId, driverUidValue);
       setTripNotice('Ride request dismissed. Status remains Available.');
     } finally {
       setTripActionBusy(false);
@@ -2619,36 +2608,15 @@ export function DriverView({
         completedAtMs,
       });
 
-      await commitRideTransitionResilient(rideId, {
-        status: 'completed',
-        dispatchLocked: false,
-        completedAt: completedAtMs,
-        endedLat: endPos.lat,
-        endedLng: endPos.lng,
-        endedLocationName: endedName,
-        distanceKm: finalized.actualDistanceKm,
-        durationMins: finalized.actualDurationMins,
-        priceZmw: finalized.finalFareZmw,
-        actualDistanceKm: finalized.actualDistanceKm,
-        actualDurationMins: finalized.actualDurationMins,
-        finalFareZmw: finalized.finalFareZmw,
-        fareBaseZmw: finalized.baseFareZmw,
-        fareDistanceZmw: finalized.distanceChargeZmw,
-        fareTimeZmw: finalized.timeChargeZmw,
-        promoDiscountZmw: finalized.promoDiscountZmw,
-        peakSurchargeZmw: finalized.peakSurchargeZmw,
+      // Atomically mark trip completed & revert driver availability to 'available' directly in Firestore
+      await completeRideDirectlyInFirestore({
+        rideId,
+        driverUid: driverUidValue,
+        completedAtMs,
+        endPos,
+        endedName,
+        finalized,
       });
-
-      const releasePayload = {
-        isBusy: false,
-        dispatchStatus: 'available' as const,
-        updatedAt: serverTimestamp(),
-      };
-      await Promise.allSettled([
-        updateDoc(doc(db, 'drivers', driverUidValue), releasePayload),
-        updateDoc(doc(db, 'drivers_public', driverUidValue), releasePayload),
-        notifyRideCompletedApi(user, rideId),
-      ]);
 
       // Complete State Reset: clear HUD, recovery snapshots, and return driver to ready-for-dispatch
       tripTraveledMetersRef.current = 0;
@@ -2727,11 +2695,9 @@ export function DriverView({
         actor: 'driver',
         driverUid: driverUidValue,
       });
-      await notifyRideCancelledApi(user, rideId, driverUidValue);
       setTripNotice('Ride cancelled. Status automatically reverted to Available — navigation cleared.');
     } catch (err) {
       console.warn('Driver cancel sync warning:', err);
-      void notifyRideCancelledApi(user, rideId, driverUidValue);
       setTripNotice('Ride cancelled. Status reverted to Available — navigation cleared.');
     } finally {
       clearActiveRideBrowserStorage();
