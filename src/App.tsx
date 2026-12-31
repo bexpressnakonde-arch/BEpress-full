@@ -270,89 +270,156 @@ function AppContent() {
     }
   }, [page, signedInUserIsOnlineDriver]);
 
-  // Background one-shot ride offer listener when an online driver is on another tab or app is minimized
-  // Strictly suppressed while driver already has an active locked ride (preventing double assignment/interference)
+  // Background one-shot real-time listener for incoming 'pending' ride documents when an online
+  // driver is on another tab or app is minimized. Strictly suppressed while driver has an active locked ride.
   useEffect(() => {
     if (!user || !signedInUserIsOnlineDriver || page === 'driver' || bgDriverActiveRide) {
       setBgDriverOffer(null);
       return;
     }
-    const q = query(
+
+    const driverRecord = onlineDrivers.find((d) => d.uid === user.uid);
+    const myVehicleType = driverRecord?.vehicleType || 'car';
+
+    const targetedQuery = query(
       collection(db, 'rides'),
       where('currentOfferDriverId', '==', user.uid),
-      where('status', '==', 'offered'),
+      where('status', 'in', ['pending', 'offered']),
       limit(5)
     );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const now = Date.now();
-        const valid: RideRecord[] = [];
-        snap.forEach((docSnap) => {
-          const offer = { id: docSnap.id, ...(docSnap.data() as Omit<RideRecord, 'id'>) };
-          if (
-            offer.dispatchLocked === true ||
-            (typeof offer.driverId === 'string' && offer.driverId.trim() !== '') ||
-            isRideLockedByOtherDriver(offer.id, user.uid) ||
-            isRidePermanentlyCancelled(offer.id) ||
-            hasDriverHandledOffer(offer.id)
-          ) {
-            return;
-          }
-          if (typeof offer.offerExpiresAt === 'number' && offer.offerExpiresAt > 0 && offer.offerExpiresAt <= now) {
-            markDriverHandledOffer(offer.id);
-            return;
-          }
-          valid.push(offer);
-        });
-        if (valid.length === 0) {
-          setBgDriverOffer(null);
-          emitDriverAudioEvent({ type: 'silence_offer' });
+    const openPendingQuery = query(
+      collection(db, 'rides'),
+      where('status', '==', 'pending'),
+      where('driverId', '==', ''),
+      where('currentOfferDriverId', '==', ''),
+      limit(5)
+    );
+
+    const targetedMap = new Map<string, RideRecord>();
+    const openMap = new Map<string, RideRecord>();
+
+    const reconcile = () => {
+      const now = Date.now();
+      const combined = new Map<string, RideRecord>();
+      openMap.forEach((r, id) => combined.set(id, r));
+      targetedMap.forEach((r, id) => combined.set(id, r));
+
+      const valid: RideRecord[] = [];
+      combined.forEach((offer) => {
+        if (
+          offer.customerId === user.uid ||
+          offer.dispatchLocked === true ||
+          (typeof offer.driverId === 'string' && offer.driverId.trim() !== '') ||
+          isRideLockedByOtherDriver(offer.id, user.uid) ||
+          isRidePermanentlyCancelled(offer.id) ||
+          hasDriverHandledOffer(offer.id)
+        ) {
           return;
         }
-        const offer = valid[0];
-        setBgDriverOffer(offer);
-
-        const alreadyNotifiedRemote =
-          Boolean(offer.notificationSent) ||
-          (Array.isArray(offer.notifiedDriverIds) && offer.notifiedDriverIds.includes(user.uid));
-
-        if (!hasDriverNotifiedOffer(offer.id) && !alreadyNotifiedRemote) {
-          markDriverNotifiedOffer(offer.id);
-          emitDriverAudioEvent({
-            type: 'incoming_offer',
-            rideId: offer.id,
-            customerName: offer.customerName,
-            priceZmw: offer.priceZmw,
-            pickupName: offer.pickupName,
-            dropoffName: offer.dropoffName,
-            customerPhoto: offer.customerPhoto,
-            onNotificationOpen: () => {
-              setFocusedDriverRideId(offer.id);
-              navigateToPage('driver');
-            },
-          });
-
-          // Persist acknowledgment immediately to Firestore so switching to DriverView or DB updates NEVER re-trigger
-          const prevNotified = Array.isArray(offer.notifiedDriverIds)
-            ? offer.notifiedDriverIds
-            : [];
-          const nextNotified = prevNotified.includes(user.uid)
-            ? prevNotified
-            : [...prevNotified, user.uid].slice(-20);
-          void updateDoc(doc(db, 'rides', offer.id), {
-            notificationSent: true,
-            notifiedDriverIds: nextNotified,
-            updatedAt: serverTimestamp(),
-          }).catch(() => {
-            // Local lock already guards against replay
-          });
+        if (
+          typeof offer.offerExpiresAt === 'number' &&
+          offer.offerExpiresAt > 0 &&
+          offer.offerExpiresAt <= now
+        ) {
+          markDriverHandledOffer(offer.id);
+          return;
         }
+        if (offer.currentOfferDriverId !== user.uid) {
+          const reqVehicle = offer.requestedVehicleType;
+          if (reqVehicle && reqVehicle !== 'any' && reqVehicle !== myVehicleType) {
+            return;
+          }
+        }
+        valid.push(offer);
+      });
+
+      if (valid.length === 0) {
+        setBgDriverOffer(null);
+        emitDriverAudioEvent({ type: 'silence_offer' });
+        return;
+      }
+
+      valid.sort((a, b) => {
+        const aTargeted = a.currentOfferDriverId === user.uid ? 1 : 0;
+        const bTargeted = b.currentOfferDriverId === user.uid ? 1 : 0;
+        if (aTargeted !== bTargeted) return bTargeted - aTargeted;
+        return (b.offerExpiresAt || 0) - (a.offerExpiresAt || 0);
+      });
+
+      const offer = valid[0];
+      setBgDriverOffer(offer);
+
+      const alreadyNotifiedRemote =
+        (offer.currentOfferDriverId === user.uid && Boolean(offer.notificationSent)) ||
+        (Array.isArray(offer.notifiedDriverIds) && offer.notifiedDriverIds.includes(user.uid));
+
+      if (!hasDriverNotifiedOffer(offer.id) && !alreadyNotifiedRemote) {
+        markDriverNotifiedOffer(offer.id);
+        emitDriverAudioEvent({
+          type: 'incoming_offer',
+          rideId: offer.id,
+          customerName: offer.customerName,
+          priceZmw: offer.priceZmw,
+          pickupName: offer.pickupName,
+          dropoffName: offer.dropoffName,
+          customerPhoto: offer.customerPhoto,
+          onNotificationOpen: () => {
+            setFocusedDriverRideId(offer.id);
+            navigateToPage('driver');
+          },
+        });
+
+        // Persist acknowledgment immediately to Firestore so switching to DriverView or DB updates NEVER re-trigger
+        const prevNotified = Array.isArray(offer.notifiedDriverIds)
+          ? offer.notifiedDriverIds
+          : [];
+        const nextNotified = prevNotified.includes(user.uid)
+          ? prevNotified
+          : [...prevNotified, user.uid].slice(-20);
+        void updateDoc(doc(db, 'rides', offer.id), {
+          notificationSent: true,
+          notifiedDriverIds: nextNotified,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {
+          // Local lock already guards against replay
+        });
+      }
+    };
+
+    const unsubTargeted = onSnapshot(
+      targetedQuery,
+      (snap) => {
+        targetedMap.clear();
+        snap.forEach((docSnap) => {
+          targetedMap.set(docSnap.id, {
+            id: docSnap.id,
+            ...(docSnap.data() as Omit<RideRecord, 'id'>),
+          });
+        });
+        reconcile();
       },
       () => {}
     );
-    return unsub;
-  }, [user, signedInUserIsOnlineDriver, page, bgDriverActiveRide, navigateToPage]);
+    const unsubOpen = onSnapshot(
+      openPendingQuery,
+      (snap) => {
+        openMap.clear();
+        snap.forEach((docSnap) => {
+          openMap.set(docSnap.id, {
+            id: docSnap.id,
+            ...(docSnap.data() as Omit<RideRecord, 'id'>),
+          });
+        });
+        reconcile();
+      },
+      () => {}
+    );
+
+    return () => {
+      unsubTargeted();
+      unsubOpen();
+    };
+  }, [user, signedInUserIsOnlineDriver, onlineDrivers, page, bgDriverActiveRide, navigateToPage]);
 
   // Immediately drop & silence background driver offers when another driver atomically locks the ride via SSE
   useEffect(() => {

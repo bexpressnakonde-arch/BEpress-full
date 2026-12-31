@@ -300,7 +300,7 @@ export async function reDispatchTimedOutOfferAtomically(params: {
       if (
         current.dispatchLocked === true ||
         (typeof current.driverId === 'string' && current.driverId.trim() !== '') ||
-        current.status !== 'offered'
+        (current.status !== 'pending' && current.status !== 'offered')
       ) {
         return 'skipped';
       }
@@ -354,7 +354,7 @@ export async function reDispatchTimedOutOfferAtomically(params: {
       if (nextDriver) {
         const nextOfferedList = Array.from(new Set([...Array.from(alreadyOffered), nextDriver.uid])).slice(-20);
         tx.update(rideRef, {
-          status: 'offered',
+          status: 'pending',
           currentOfferDriverId: nextDriver.uid,
           offerExpiresAt: now + DRIVER_ACCEPTANCE_TIMEOUT_MS,
           offeredDriverIds: nextOfferedList,
@@ -365,7 +365,7 @@ export async function reDispatchTimedOutOfferAtomically(params: {
       }
 
       tx.update(rideRef, {
-        status: 'searching',
+        status: 'pending',
         currentOfferDriverId: '',
         offerExpiresAt: 0,
         offeredDriverIds: Array.from(alreadyOffered).slice(-20),
@@ -406,11 +406,14 @@ export async function dispatchSearchingRideAtomically(params: {
       if (!snap.exists()) return { outcome: 'skipped' as const };
       const current = snap.data() as Partial<RideRecord>;
 
+      const hasTargetedOffer =
+        typeof current.currentOfferDriverId === 'string' &&
+        current.currentOfferDriverId.trim() !== '';
       if (
         current.customerId !== customerId ||
         current.dispatchLocked === true ||
         (typeof current.driverId === 'string' && current.driverId.trim() !== '') ||
-        (current.status !== 'searching' && current.status !== 'pending')
+        (current.status !== 'searching' && !(current.status === 'pending' && !hasTargetedOffer))
       ) {
         return { outcome: 'skipped' as const };
       }
@@ -451,7 +454,7 @@ export async function dispatchSearchingRideAtomically(params: {
       const now = Date.now();
       const nextOfferedList = Array.from(new Set([...Array.from(alreadyOffered), nextDriver.uid])).slice(-20);
       tx.update(rideRef, {
-        status: 'offered',
+        status: 'pending',
         currentOfferDriverId: nextDriver.uid,
         offerExpiresAt: now + DRIVER_ACCEPTANCE_TIMEOUT_MS,
         offeredDriverIds: nextOfferedList,

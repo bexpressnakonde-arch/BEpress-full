@@ -331,6 +331,7 @@ export interface RideRecord {
   paidMarkedByDriver: boolean;
   rating: number;
   ratingComment: string;
+  expireAt?: unknown;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

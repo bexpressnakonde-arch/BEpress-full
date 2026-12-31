@@ -1347,11 +1347,16 @@ export function CustomerView({
                 closePassengerProximityNotification(prevDoc.id);
                 setPassengerTrackingActive(false);
                 setDriverNearbyBannerActive(false);
+                setDriverAcceptedFlashRideId(null);
                 setVoiceNavActive(false);
                 setRouteMetrics(null);
-                setBoundaryNotice('Ride cancelled. Active navigation cleared — returning home.');
+                setDropoff(null);
+                setArrivalCongratulation(null);
+                setCompletedRideToRate(null);
+                setMapClickTarget('dropoff');
+                setBoundaryNotice('Ride cancelled. Ready for a new booking.');
                 setActiveRide(null);
-                onReturnHome?.();
+                customerScrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
               }
             })
             .catch(() => {
@@ -1363,7 +1368,7 @@ export function CustomerView({
     );
 
     return unsub;
-  }, [user?.uid, onReturnHome]);
+  }, [user?.uid]);
 
   // Live assigned driver coordinates read directly from the Firestore ride document
   // (written continuously by the driver's GPS tracker) with real-time fleet fallback
@@ -1697,10 +1702,17 @@ export function CustomerView({
     gpsAccuracyMeters,
   ]);
 
-  // Driver Acceptance Timeout (30s): atomically revoke unaccepted offer & silently re-dispatch
+  // Driver Acceptance Timeout (30s): atomically revoke unaccepted pending offer & silently re-dispatch
   // to the next nearest available driver WITHOUT alerting the passenger.
   useEffect(() => {
-    if (!user?.uid || !activeRide || activeRide.status !== 'offered') return;
+    if (
+      !user?.uid ||
+      !activeRide ||
+      (activeRide.status !== 'pending' && activeRide.status !== 'offered') ||
+      !activeRide.currentOfferDriverId
+    ) {
+      return;
+    }
     if (activeRide.dispatchLocked || activeRide.driverId) return;
     if (!activeRide.offerExpiresAt || nowMs < activeRide.offerExpiresAt) return;
     const failoverKey = `${activeRide.id}:${activeRide.offerExpiresAt}`;
@@ -1720,15 +1732,17 @@ export function CustomerView({
       });
   }, [user?.uid, activeRide, nowMs, freeStationaryDrivers]);
 
-  // Auto-dispatch to the closest available online driver (with automatic radius & system-wide escalation)
-  // immediately whenever a ride is in 'searching'/'pending'
+  // Auto-dispatch to the closest available online driver whenever a ride is unassigned ('searching' or 'pending' with no target driver)
   useEffect(() => {
+    const isUnassignedPending =
+      activeRide?.status === 'searching' ||
+      (activeRide?.status === 'pending' && !activeRide.currentOfferDriverId);
     if (
       !user?.uid ||
       !activeRide ||
       activeRide.dispatchLocked ||
       activeRide.driverId ||
-      (activeRide.status !== 'searching' && activeRide.status !== 'pending')
+      !isUnassignedPending
     ) {
       return;
     }
@@ -1882,9 +1896,9 @@ export function CustomerView({
     }
   };
 
-  // Passenger Permanent Cancellation at ANY Point Prior to Completion:
-  // Completely terminates the active booking session directly in Firestore, purges all cached/pending
-  // state so new bookings never loop the cancelled ride, clears all HUDs/snapshots, and redirects home.
+  // Passenger Permanent Cancellation (while pending or active):
+  // Directly updates the ride document status to 'cancelled' in Firestore, clears all active/cached
+  // booking state, and immediately resets the customer UI back to the initial booking screen.
   const handleCancelActiveRide = useCallback(async () => {
     if (!activeRide || cancelBusy) return;
     setCancelBusy(true);
@@ -1899,9 +1913,12 @@ export function CustomerView({
     setVoiceNavActive(false);
     setRouteMetrics(null);
     setCompletedRideToRate(null);
+    setArrivalCongratulation(null);
+    setDropoff(null);
+    setMapClickTarget('dropoff');
 
     const rideToCancel = activeRide;
-    // Immediately tombstone, purge queued transitions & recovery snapshots, reset in-flight refs, & broadcast cancel
+    // Immediately tombstone, purge queued transitions & recovery snapshots, reset in-flight refs, & clear active ride
     markRidePermanentlyCancelled(rideToCancel.id);
     purgeQueuedTransitionsForRide(rideToCancel.id);
     prevActiveRideIdRef.current = null;
@@ -1914,25 +1931,25 @@ export function CustomerView({
       clearRideRecoverySnapshot('customer', user.uid);
     }
     setActiveRide(null);
+    customerScrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
 
     try {
       await terminateRidePermanently({
         ride: rideToCancel,
         actor: 'customer',
       });
-      setBoundaryNotice('Ride permanently cancelled. Returning to Home.');
+      setBoundaryNotice('Ride cancelled. You can place a new booking anytime.');
     } catch (err) {
       console.warn('Customer cancel sync warning:', err);
-      setBoundaryNotice('Ride cancelled. Returning to Home.');
+      setBoundaryNotice('Ride cancelled. Ready for a new booking.');
     } finally {
       clearActiveRideBrowserStorage();
       if (user?.uid) {
         clearRideRecoverySnapshot('customer', user.uid);
       }
       setCancelBusy(false);
-      onReturnHome?.();
     }
-  }, [activeRide, cancelBusy, user, onReturnHome]);
+  }, [activeRide, cancelBusy, user]);
 
   // Passenger End Ride / Arrived: directly marks the active ride 'completed' in Firestore,
   // immediately halts navigation on both screens via real-time listeners, and opens the receipt/rating card.
@@ -2207,16 +2224,16 @@ export function CustomerView({
                       <Loader2 className="w-5 h-5 text-blue-700 animate-spin shrink-0" />
                       <div className="min-w-0">
                         <div className="text-xs font-extrabold text-blue-950">
-                          {activeRide.status === 'offered'
-                            ? 'Requesting · Waiting for nearest driver to accept...'
-                            : 'Requesting · Searching for the nearest online driver...'}
+                          {activeRide.currentOfferDriverId
+                            ? 'Pending · Waiting for nearest driver to accept...'
+                            : 'Pending · Searching for the nearest online driver...'}
                         </div>
                         <div className="text-[11px] text-slate-600 truncate">
                           {activeRide.pickupName} → {activeRide.dropoffName}
                         </div>
                       </div>
                     </div>
-                    {activeRide.status === 'offered' && activeRide.offerExpiresAt > nowMs && (
+                    {activeRide.currentOfferDriverId && activeRide.offerExpiresAt > nowMs && (
                       <span className="px-2.5 py-1 rounded-lg bg-blue-700 text-white font-mono text-xs font-extrabold inline-flex items-center gap-1 shrink-0">
                         <Clock className="w-3.5 h-3.5" />
                         {Math.max(1, Math.ceil((activeRide.offerExpiresAt - nowMs) / 1000))}s
@@ -2409,13 +2426,7 @@ export function CustomerView({
                       className="w-full sm:w-auto min-h-[48px] px-4 rounded-xl bg-red-600 hover:bg-red-700 active:bg-red-800 text-white text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-1.5 shadow-sm transition-colors touch-manipulation cursor-pointer disabled:opacity-60"
                     >
                       <XCircle className="w-4 h-4 shrink-0" />
-                      <span>
-                        {cancelBusy
-                          ? 'Cancelling...'
-                          : isRideWaitingForDriver
-                            ? 'Cancel Ride Request'
-                            : 'Cancel Ride'}
-                      </span>
+                      <span>{cancelBusy ? 'Cancelling...' : 'Cancel Ride'}</span>
                     </button>
                   </div>
                 </div>

@@ -1,4 +1,5 @@
 import {
+  Timestamp,
   collection,
   doc,
   runTransaction,
@@ -76,6 +77,13 @@ export interface LocalDriverMatchResult {
 
 const RADIAL_SEARCH_RINGS_KM = [2, 5, 15, 50, Number.POSITIVE_INFINITY] as const;
 const IMMEDIATE_RING_KM = 5;
+
+/**
+ * Firestore Time-to-Live (TTL) expiration window for ride documents (48 hours).
+ * Paired with a Firestore TTL policy on collection `rides` field `expireAt`.
+ */
+export const RIDE_TTL_HOURS = 48;
+export const RIDE_TTL_MS = RIDE_TTL_HOURS * 60 * 60 * 1000;
 
 function normalizeVehicleType(value?: string | null): VehicleType {
   if (value === 'motorcycle' || value === 'truck' || value === 'car') return value;
@@ -355,7 +363,7 @@ export async function createClientRideBooking(
     promoDiscountZmw: Math.min(2000, Math.max(0, Math.round(promoDiscountZmw))),
     promoCommissionZmw: Math.min(500, Math.max(0, Number(promoCommissionZmw))),
     firstTimePromoApplied: Boolean(firstTimePromoApplied),
-    status: matchedDriver ? ('offered' as const) : ('searching' as const),
+    status: 'pending' as const,
     dispatchLocked: false,
     assignedAt: 0,
     pickedUpAt: 0,
@@ -373,6 +381,7 @@ export async function createClientRideBooking(
     paidMarkedByDriver: false,
     rating: 0,
     ratingComment: '',
+    expireAt: Timestamp.fromMillis(nowMs + RIDE_TTL_MS),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };

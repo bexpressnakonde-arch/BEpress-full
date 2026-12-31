@@ -99,6 +99,12 @@ service cloud.firestore {
       return s in ['active', 'assigned', 'accepted', 'arriving', 'picked_up', 'in_progress'];
     }
 
+    function isActiveDriver() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/drivers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.status == 'active';
+    }
+
     // --- Validation Blueprints ---
 
     function isValidCustomer(data) {
@@ -331,7 +337,7 @@ service cloud.firestore {
           'passengerArrivalAlert', 'passengerArrivalAlertAt',
           'pickupEtaMins', 'pickupDistanceKm', 'pickupRouteMode',
           'paymentMethod', 'paidMarkedByDriver', 'rating', 'ratingComment',
-          'createdAt', 'updatedAt'
+          'expireAt', 'createdAt', 'updatedAt'
         ]);
     }
 
@@ -408,6 +414,7 @@ service cloud.firestore {
         data.paidMarkedByDriver is bool &&
         data.rating is number && data.rating >= 0 && data.rating <= 5 &&
         data.ratingComment is string && data.ratingComment.size() <= 300 &&
+        (!('expireAt' in data) || data.expireAt is timestamp) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1136,13 +1143,15 @@ service cloud.firestore {
         resource.data.customerId == request.auth.uid ||
         resource.data.driverId == request.auth.uid ||
         resource.data.currentOfferDriverId == request.auth.uid ||
+        (resource.data.status == 'pending' && resource.data.driverId == '' && resource.data.currentOfferDriverId == '' && isActiveDriver()) ||
         isAdmin()
       );
       allow list: if isSignedIn() && (
         isAdmin() ||
         resource.data.customerId == request.auth.uid ||
         resource.data.driverId == request.auth.uid ||
-        (resource.data.status in ['pending', 'offered'] && resource.data.currentOfferDriverId == request.auth.uid)
+        (resource.data.status in ['pending', 'offered'] && resource.data.currentOfferDriverId == request.auth.uid) ||
+        (resource.data.status == 'pending' && resource.data.driverId == '' && resource.data.currentOfferDriverId == '' && isActiveDriver())
       );
       allow create: if isVerifiedUser() && isValidId(rideId) &&
         isValidRide(incoming()) &&
@@ -1152,11 +1161,13 @@ service cloud.firestore {
         incoming().paidMarkedByDriver == false &&
         incoming().paymentMethod == 'pending' &&
         incoming().rating == 0 &&
+        (!('expireAt' in incoming()) || incoming().expireAt > request.time) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isVerifiedUser() && isValidId(rideId) &&
         isValidRide(incoming()) &&
         incoming().customerId == existing().customerId &&
+        (!('expireAt' in existing()) || incoming().expireAt == existing().expireAt) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           ((hasAdminTask('rides') || hasAdminTask('overview')) &&
@@ -1175,7 +1186,7 @@ service cloud.firestore {
                 'status', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
                 'notificationSent', 'updatedAt'
               ]) &&
-              incoming().status in ['searching', 'offered']) ||
+              incoming().status in ['pending', 'searching', 'offered']) ||
             // Action: Customer cancels ride at ANY point before completion (immediately terminates without re-dispatch)
             (existing().customerId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1198,10 +1209,11 @@ service cloud.firestore {
             (existing().customerId == request.auth.uid &&
               (existing().status in ['pending', 'searching', 'offered'] || isRidePickupStatus(existing().status)) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['pickupLat', 'pickupLng', 'updatedAt'])) ||
-            // Action: Offered Driver marks booking notification delivered once (prevents notification loops)
+            // Action: Offered or eligible active Driver marks booking notification delivered once (prevents notification loops)
             (existing().status in ['pending', 'offered'] &&
               (!('dispatchLocked' in existing()) || existing().dispatchLocked == false) &&
-              existing().currentOfferDriverId == request.auth.uid &&
+              (existing().currentOfferDriverId == request.auth.uid ||
+                (existing().status == 'pending' && existing().driverId == '' && existing().currentOfferDriverId == '' && isActiveDriver())) &&
               incoming().diff(existing()).affectedKeys().hasOnly(['notificationSent', 'notifiedDriverIds', 'updatedAt']) &&
               incoming().notificationSent == true) ||
             // Action: Atomic Single-Driver Claim (prevents race conditions & locks dispatch state immutably)
@@ -1233,7 +1245,7 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'currentOfferDriverId', 'offeredDriverIds', 'notificationSent', 'updatedAt'
               ]) &&
-              incoming().status in ['searching', 'cancelled']) ||
+              incoming().status in ['pending', 'searching', 'cancelled']) ||
             // Action: Assigned Driver streams live GPS to ride doc, alerts pickup, advances trip status,
             // completes the ride from any active state, or cancels prior to completion
             (existing().driverId == request.auth.uid &&

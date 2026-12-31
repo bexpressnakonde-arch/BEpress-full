@@ -283,6 +283,13 @@ export function DriverView({
     lng: 0,
     ts: 0,
   });
+  const latestDriverTelemetryRef = useRef<{
+    lat: number;
+    lng: number;
+    heading: number;
+    speedKmh: number;
+    isMoving: boolean;
+  } | null>(null);
   const driverRotationDegRef = useRef<number | null>(null);
   const localDriverGpsTimestampRef = useRef<number>(0);
   const latestPhoneFixRef = useRef<PhoneLocationFix | null>(null);
@@ -734,7 +741,9 @@ export function DriverView({
     onReturnHome,
   ]);
 
-  // Strict One-Shot Incoming Ride Offer Listener (Concurrency Control: immediately drops locked/claimed offers)
+  // Real-time Firestore Listeners for Incoming 'pending' Ride Documents
+  // Watches both targeted pending/offered requests and open unassigned 'pending' ride documents,
+  // immediately updating the Driver UI while dropping locked/claimed/cancelled rides.
   useEffect(() => {
     if (!user || driverStatus !== 'active' || !driverIsOnline || !subActive || activeRideId) {
       setIncomingOffer(null);
@@ -742,91 +751,166 @@ export function DriverView({
       return;
     }
 
-    const offerQuery = query(
+    const targetedPendingQuery = query(
       collection(db, 'rides'),
       where('currentOfferDriverId', '==', user.uid),
-      where('status', '==', 'offered'),
+      where('status', 'in', ['pending', 'offered']),
       limit(10)
     );
 
-    const unsub = onSnapshot(
-      offerQuery,
-      (snap) => {
-        const now = Date.now();
-        const validOffers: RideRecord[] = [];
-        snap.forEach((docSnap) => {
-          const offer = {
-            id: docSnap.id,
-            ...(docSnap.data() as Omit<RideRecord, 'id'>),
-          };
-          // Concurrency control & state immutability: immediately skip locked or already-assigned rides
-          if (
-            offer.dispatchLocked === true ||
-            (typeof offer.driverId === 'string' && offer.driverId.trim() !== '') ||
-            isRideLockedByOtherDriver(offer.id, user.uid) ||
-            isRidePermanentlyCancelled(offer.id) ||
-            hasDriverHandledOffer(offer.id)
-          ) {
-            return;
-          }
-          if (typeof offer.offerExpiresAt === 'number' && offer.offerExpiresAt > 0 && offer.offerExpiresAt <= now) {
-            markDriverHandledOffer(offer.id);
-            return;
-          }
-          validOffers.push(offer);
-        });
+    const openPendingQuery = query(
+      collection(db, 'rides'),
+      where('status', '==', 'pending'),
+      where('driverId', '==', ''),
+      where('currentOfferDriverId', '==', ''),
+      limit(10)
+    );
 
-        if (validOffers.length === 0) {
-          setIncomingOffer(null);
-          emitDriverAudioEvent({ type: 'silence_offer' });
+    const targetedOffersMap = new Map<string, RideRecord>();
+    const openPendingMap = new Map<string, RideRecord>();
+
+    const getRideCreatedMillis = (ride: RideRecord): number => {
+      const ts = ride.createdAt as { toMillis?: () => number } | number | undefined;
+      if (typeof ts === 'number') return Number.isFinite(ts) ? ts : 0;
+      if (ts && typeof ts.toMillis === 'function') return ts.toMillis();
+      return 0;
+    };
+
+    const reconcilePendingRequests = () => {
+      const now = Date.now();
+      const myVehicleType = driverRef.current?.vehicleType || 'car';
+      const combined = new Map<string, RideRecord>();
+
+      openPendingMap.forEach((ride, id) => {
+        combined.set(id, ride);
+      });
+      // Targeted offers take precedence if a doc exists in both snapshots
+      targetedOffersMap.forEach((ride, id) => {
+        combined.set(id, ride);
+      });
+
+      const validOffers: RideRecord[] = [];
+      combined.forEach((offer) => {
+        if (
+          offer.customerId === user.uid ||
+          offer.dispatchLocked === true ||
+          (typeof offer.driverId === 'string' && offer.driverId.trim() !== '') ||
+          isRideLockedByOtherDriver(offer.id, user.uid) ||
+          isRidePermanentlyCancelled(offer.id) ||
+          hasDriverHandledOffer(offer.id)
+        ) {
           return;
         }
-
-        validOffers.sort((a, b) => (b.offerExpiresAt || 0) - (a.offerExpiresAt || 0));
-        const freshOffer = validOffers[0];
-        setIncomingOffer(freshOffer);
-
-        const alreadyNotifiedRemote =
-          Boolean(freshOffer.notificationSent) ||
-          (Array.isArray(freshOffer.notifiedDriverIds) && freshOffer.notifiedDriverIds.includes(user.uid));
-
-        if (!hasDriverNotifiedOffer(freshOffer.id) && !alreadyNotifiedRemote) {
-          markDriverNotifiedOffer(freshOffer.id);
-          emitDriverAudioEvent({
-            type: 'incoming_offer',
-            rideId: freshOffer.id,
-            customerName: freshOffer.customerName,
-            priceZmw: freshOffer.priceZmw,
-            pickupName: freshOffer.pickupName,
-            dropoffName: freshOffer.dropoffName,
-            customerPhoto: freshOffer.customerPhoto,
-            onNotificationOpen: () => {
-              setActiveTab('dispatch');
-            },
-          });
-
-          const prevNotified = Array.isArray(freshOffer.notifiedDriverIds)
-            ? freshOffer.notifiedDriverIds
-            : [];
-          const nextNotified = prevNotified.includes(user.uid)
-            ? prevNotified
-            : [...prevNotified, user.uid].slice(-20);
-
-          void updateDoc(doc(db, 'rides', freshOffer.id), {
-            notificationSent: true,
-            notifiedDriverIds: nextNotified,
-            updatedAt: serverTimestamp(),
-          }).catch(() => {
-            // Non-fatal: local one-shot lock already prevents replay
-          });
+        if (
+          typeof offer.offerExpiresAt === 'number' &&
+          offer.offerExpiresAt > 0 &&
+          offer.offerExpiresAt <= now
+        ) {
+          markDriverHandledOffer(offer.id);
+          return;
         }
+        const isTargetedToMe = offer.currentOfferDriverId === user.uid;
+        if (!isTargetedToMe) {
+          const reqVehicle = offer.requestedVehicleType;
+          if (reqVehicle && reqVehicle !== 'any' && reqVehicle !== myVehicleType) {
+            return;
+          }
+        }
+        validOffers.push(offer);
+      });
+
+      if (validOffers.length === 0) {
+        setIncomingOffer(null);
+        emitDriverAudioEvent({ type: 'silence_offer' });
+        return;
+      }
+
+      validOffers.sort((a, b) => {
+        const aTargeted = a.currentOfferDriverId === user.uid ? 1 : 0;
+        const bTargeted = b.currentOfferDriverId === user.uid ? 1 : 0;
+        if (aTargeted !== bTargeted) return bTargeted - aTargeted;
+        const aTime = Math.max(a.offerExpiresAt || 0, getRideCreatedMillis(a));
+        const bTime = Math.max(b.offerExpiresAt || 0, getRideCreatedMillis(b));
+        return bTime - aTime;
+      });
+
+      const freshOffer = validOffers[0];
+      setIncomingOffer(freshOffer);
+
+      const alreadyNotifiedRemote =
+        (freshOffer.currentOfferDriverId === user.uid && Boolean(freshOffer.notificationSent)) ||
+        (Array.isArray(freshOffer.notifiedDriverIds) && freshOffer.notifiedDriverIds.includes(user.uid));
+
+      if (!hasDriverNotifiedOffer(freshOffer.id) && !alreadyNotifiedRemote) {
+        markDriverNotifiedOffer(freshOffer.id);
+        emitDriverAudioEvent({
+          type: 'incoming_offer',
+          rideId: freshOffer.id,
+          customerName: freshOffer.customerName,
+          priceZmw: freshOffer.priceZmw,
+          pickupName: freshOffer.pickupName,
+          dropoffName: freshOffer.dropoffName,
+          customerPhoto: freshOffer.customerPhoto,
+          onNotificationOpen: () => {
+            setActiveTab('dispatch');
+          },
+        });
+
+        const prevNotified = Array.isArray(freshOffer.notifiedDriverIds)
+          ? freshOffer.notifiedDriverIds
+          : [];
+        const nextNotified = prevNotified.includes(user.uid)
+          ? prevNotified
+          : [...prevNotified, user.uid].slice(-20);
+
+        void updateDoc(doc(db, 'rides', freshOffer.id), {
+          notificationSent: true,
+          notifiedDriverIds: nextNotified,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {
+          // Non-fatal: local one-shot lock already prevents replay
+        });
+      }
+    };
+
+    const unsubTargeted = onSnapshot(
+      targetedPendingQuery,
+      (snap) => {
+        targetedOffersMap.clear();
+        snap.forEach((docSnap) => {
+          targetedOffersMap.set(docSnap.id, {
+            id: docSnap.id,
+            ...(docSnap.data() as Omit<RideRecord, 'id'>),
+          });
+        });
+        reconcilePendingRequests();
       },
       (err) => {
-        console.warn('Driver incoming offer listener warning:', err);
+        console.warn('Driver targeted pending ride listener warning:', err);
       }
     );
 
-    return unsub;
+    const unsubOpen = onSnapshot(
+      openPendingQuery,
+      (snap) => {
+        openPendingMap.clear();
+        snap.forEach((docSnap) => {
+          openPendingMap.set(docSnap.id, {
+            id: docSnap.id,
+            ...(docSnap.data() as Omit<RideRecord, 'id'>),
+          });
+        });
+        reconcilePendingRequests();
+      },
+      (err) => {
+        console.warn('Driver open pending ride listener warning:', err);
+      }
+    );
+
+    return () => {
+      unsubTargeted();
+      unsubOpen();
+    };
   }, [user, driverStatus, driverIsOnline, subActive, activeRideId]);
 
   // Real-time SSE ride_locked broadcast subscriber: immediately drops & silences any ride request
@@ -997,8 +1081,42 @@ export function DriverView({
     });
   }, [user, activeRide, activeTripRouteMetrics, liveDriverCoords, driver]);
 
-  // Continuously write the driver's live GPS coordinates directly to the active ride document in Firestore
-  // so the passenger's real-time ride listener receives live vehicle movement directly from rides/{rideId}.
+  // Keep latest driver GPS fix/heading/speed in a ref so the 5-second sync interval
+  // always publishes fresh coordinates without firing continuous per-tick Firestore writes.
+  useEffect(() => {
+    const coord = resolveFirstSafeCoord(
+      latestPhoneFixRef.current,
+      liveDriverCoords,
+      { lat: driver?.lat, lng: driver?.lng }
+    );
+    if (!coord) return;
+    const rawHeading = driverHeading ?? driver?.heading ?? 0;
+    const safeHeading = Number.isFinite(rawHeading) ? ((rawHeading % 360) + 360) % 360 : 0;
+    const rawSpeed = driverSpeedKmh || driver?.speedKmh || 0;
+    const safeSpeed = Number.isFinite(rawSpeed)
+      ? Math.min(200, Math.max(0, Number(rawSpeed.toFixed(1))))
+      : 0;
+    latestDriverTelemetryRef.current = {
+      lat: coord.lat,
+      lng: coord.lng,
+      heading: safeHeading,
+      speedKmh: safeSpeed,
+      isMoving: driverIsMoving,
+    };
+  }, [
+    liveDriverCoords,
+    driverHeading,
+    driverSpeedKmh,
+    driverIsMoving,
+    driver?.lat,
+    driver?.lng,
+    driver?.heading,
+    driver?.speedKmh,
+  ]);
+
+  // 5-Second Driver GPS Sync to Active Ride Document (`rides/{rideId}`):
+  // Writes driver coordinates directly to Firestore strictly every 5 seconds (5000ms)
+  // instead of continuously on every GPS position tick.
   useEffect(() => {
     const rideId = activeRide?.id;
     const uid = user?.uid;
@@ -1011,73 +1129,49 @@ export function DriverView({
       return;
     }
 
-    const pushDriverGpsToRideDoc = (force = false) => {
-      const driverCoord = resolveFirstSafeCoord(
-        latestPhoneFixRef.current,
-        liveDriverCoords,
-        { lat: driver?.lat, lng: driver?.lng }
-      );
-      if (!driverCoord) return;
+    const DRIVER_RIDE_GPS_SYNC_INTERVAL_MS = 5000;
+
+    const pushDriverGpsToRideDoc = () => {
+      const telemetry = latestDriverTelemetryRef.current;
+      const fallbackCoord = telemetry
+        ? { lat: telemetry.lat, lng: telemetry.lng }
+        : resolveFirstSafeCoord(latestPhoneFixRef.current, {
+            lat: driverRef.current?.lat,
+            lng: driverRef.current?.lng,
+          });
+      if (!fallbackCoord) return;
 
       const now = Date.now();
-      const prev = lastRideDocGpsSyncRef.current;
-      const sameRide = prev.rideId === rideId;
-      const elapsedMs = now - prev.ts;
-      const movedMeters = sameRide
-        ? haversineKm({ lat: prev.lat, lng: prev.lng }, driverCoord) * 1000
-        : Infinity;
-
-      // Write immediately for a new ride, on >= 4m movement (throttled >= 1.5s), or every 4.5s heartbeat
-      if (!force && sameRide) {
-        if (elapsedMs < 1500) return;
-        if (movedMeters < 4 && elapsedMs < 4500) return;
-      }
+      const safeHeading = telemetry?.heading ?? 0;
+      const safeSpeed = telemetry?.speedKmh ?? 0;
 
       lastRideDocGpsSyncRef.current = {
         rideId,
-        lat: driverCoord.lat,
-        lng: driverCoord.lng,
+        lat: fallbackCoord.lat,
+        lng: fallbackCoord.lng,
         ts: now,
       };
 
-      const rawHeading = driverHeading ?? driver?.heading ?? 0;
-      const safeHeading = Number.isFinite(rawHeading) ? ((rawHeading % 360) + 360) % 360 : 0;
-      const rawSpeed = driverSpeedKmh || driver?.speedKmh || 0;
-      const safeSpeed = Number.isFinite(rawSpeed)
-        ? Math.min(200, Math.max(0, Number(rawSpeed.toFixed(1))))
-        : 0;
-
       void updateDoc(doc(db, 'rides', rideId), {
-        driverLat: driverCoord.lat,
-        driverLng: driverCoord.lng,
+        driverLat: fallbackCoord.lat,
+        driverLng: fallbackCoord.lng,
         driverHeading: safeHeading,
         driverSpeedKmh: safeSpeed,
         driverLocationUpdatedAt: now,
         updatedAt: serverTimestamp(),
       }).catch(() => {
-        // Non-fatal continuous GPS write
+        // Non-fatal 5-second GPS sync
       });
     };
 
-    pushDriverGpsToRideDoc(lastRideDocGpsSyncRef.current.rideId !== rideId);
-    const heartbeat = window.setInterval(() => {
-      pushDriverGpsToRideDoc(false);
-    }, 4500);
+    // Publish initial fix once when the ride becomes active, then sync strictly every 5 seconds
+    if (lastRideDocGpsSyncRef.current.rideId !== rideId) {
+      pushDriverGpsToRideDoc();
+    }
+    const intervalId = window.setInterval(pushDriverGpsToRideDoc, DRIVER_RIDE_GPS_SYNC_INTERVAL_MS);
 
-    return () => window.clearInterval(heartbeat);
-  }, [
-    user?.uid,
-    activeRide?.id,
-    activeRide?.driverId,
-    activeRide?.status,
-    liveDriverCoords,
-    driverHeading,
-    driverSpeedKmh,
-    driver?.lat,
-    driver?.lng,
-    driver?.heading,
-    driver?.speedKmh,
-  ]);
+    return () => window.clearInterval(intervalId);
+  }, [user?.uid, activeRide?.id, activeRide?.driverId, activeRide?.status]);
 
   // Accumulate actual GPS distance traveled from pickup confirmation ('picked_up' & 'in_progress') for final fare calculation
   useEffect(() => {
@@ -1367,8 +1461,6 @@ export function DriverView({
       setGpsStatus('scanning');
       setGpsFailureReason(null);
 
-      let lastFirestoreWriteMs = 0;
-      let lastBackendStreamMs = 0;
       let firstFixDone = false;
       let watchCancelled = false;
       let writeInFlight = false;
@@ -1430,11 +1522,6 @@ export function DriverView({
                 ? computedBearing
                 : lastWrittenHeadingRef.current ?? 0;
 
-          const headingDeltaAbs = (() => {
-            const raw = Math.abs(resolvedHeading - (lastWrittenHeadingRef.current ?? 0)) % 360;
-            return raw > 180 ? 360 - raw : raw;
-          })();
-
           prevGpsRef.current = { lat: safeFixCoord.lat, lng: safeFixCoord.lng, timeMs: now };
           setDriverIsMoving(movingNow);
           setDriverSpeedKmh(movingNow ? clampedSpeed : 0);
@@ -1458,17 +1545,22 @@ export function DriverView({
           const safeOnline = driverMetaRef.current.isOnline && driverMetaRef.current.subActive;
           const safeHeading = Math.min(360, Math.max(0, Math.round(resolvedHeading)));
 
-          // Stream authenticated Google driver coordinates + compass rotation directly to backend SSE hub
+          // Store latest telemetry locally; periodic 5-second sync interval publishes coordinates
+          // instead of continuous per-tick network/Firestore writes.
           localDriverGpsTimestampRef.current = now;
+          lastWrittenHeadingRef.current = safeHeading;
+          latestDriverTelemetryRef.current = {
+            lat: safeFixCoord.lat,
+            lng: safeFixCoord.lng,
+            heading: safeHeading,
+            speedKmh: clampedSpeed,
+            isMoving: movingNow,
+          };
+
+          // Publish immediately ONLY on the initial lock or explicit user Sync button click
+          if (!(isInitial || isUserClick)) return;
           const liveRotation = driverRotationDegRef.current ?? safeHeading;
-          if (
-            safeOnline &&
-            (isInitial ||
-              isUserClick ||
-              (analysis?.movedMeters ?? 0) >= 2.0 ||
-              now - lastBackendStreamMs >= 750)
-          ) {
-            lastBackendStreamMs = now;
+          if (safeOnline) {
             void publishDriverLocationToBackend({
               user,
               lat: fix.lat,
@@ -1489,20 +1581,7 @@ export function DriverView({
             });
           }
 
-          // High-sensitivity live Firestore broadcast so Passenger & Admin see even slight right/left turns and rounding
           if (writeInFlight) return;
-          const minIntervalMs = 2200;
-          const shouldWriteFirestore =
-            isInitial ||
-            isUserClick ||
-            (now - lastFirestoreWriteMs >= minIntervalMs &&
-              (analysis.movedMeters >= 2.5 ||
-                headingDeltaAbs >= 15 ||
-                now - lastFirestoreWriteMs >= 10000));
-
-          if (!shouldWriteFirestore) return;
-          lastFirestoreWriteMs = now;
-          lastWrittenHeadingRef.current = resolvedHeading;
           writeInFlight = true;
 
           const batch = writeBatch(db);
@@ -1555,30 +1634,45 @@ export function DriverView({
     [user]
   );
 
-  // Background stream heartbeat & visibility flush: keeps Google-authenticated driver coordinates
-  // synced with `/api/driver-location` even across tab switches / background transitions.
+  // 5-Second Driver GPS Sync (`drivers`, `drivers_public`, and live telemetry):
+  // Publishes the driver's latest GPS coordinates strictly every 5 seconds (5000ms) while online.
   useEffect(() => {
     if (!user || !driver || driver?.status !== 'active' || !driver?.isOnline || !subActive) {
       return;
     }
 
+    const DRIVER_FLEET_GPS_SYNC_INTERVAL_MS = 5000;
+    let fleetWriteInFlight = false;
+
     const flushCurrentCoordinates = () => {
       const currentDrv = driverRef.current;
       if (!currentDrv || currentDrv?.status !== 'active') return;
+      const safeOnline = Boolean(driverMetaRef.current?.isOnline && driverMetaRef.current?.subActive);
+      if (!safeOnline) return;
+
       const latestFix = latestPhoneFixRef.current;
+      const telemetry = latestDriverTelemetryRef.current;
       const safeCoord = resolveFirstValidCoord(
+        telemetry ? { lat: telemetry.lat, lng: telemetry.lng } : null,
         latestFix ? { lat: latestFix?.lat, lng: latestFix?.lng } : null,
         { lat: currentDrv?.lat, lng: currentDrv?.lng }
       );
       if (!safeCoord) return;
 
-      const headingVal = Number.isFinite(lastWrittenHeadingRef.current)
-        ? lastWrittenHeadingRef.current || Number(currentDrv?.heading ?? 0) || 0
-        : Number(currentDrv?.heading ?? 0) || 0;
+      const rawHeading =
+        telemetry?.heading ??
+        (Number.isFinite(lastWrittenHeadingRef.current)
+          ? lastWrittenHeadingRef.current
+          : Number(currentDrv?.heading ?? 0) || 0);
+      const headingVal = Math.min(360, Math.max(0, Math.round(rawHeading)));
       const safeSpeedKmh =
-        typeof currentDrv?.speedKmh === 'number' && Number.isFinite(currentDrv.speedKmh)
-          ? currentDrv.speedKmh
-          : 0;
+        typeof telemetry?.speedKmh === 'number' && Number.isFinite(telemetry.speedKmh)
+          ? telemetry.speedKmh
+          : typeof currentDrv?.speedKmh === 'number' && Number.isFinite(currentDrv.speedKmh)
+            ? currentDrv.speedKmh
+            : 0;
+      const movingNow = telemetry?.isMoving ?? Boolean(currentDrv?.isMoving);
+
       void publishDriverLocationToBackend({
         user,
         lat: safeCoord.lat,
@@ -1588,7 +1682,7 @@ export function DriverView({
         rotationDeg: driverRotationDegRef.current ?? headingVal,
         speedKmh: safeSpeedKmh,
         accuracyMeters: latestFix?.accuracyMeters ?? null,
-        isMoving: Boolean(currentDrv?.isMoving),
+        isMoving: movingNow,
         vehicleType: currentDrv?.vehicleType || 'car',
         rideCategory: resolveDriverRideCategory(currentDrv),
         displayName: currentDrv?.name,
@@ -1597,10 +1691,40 @@ export function DriverView({
         carPlate: currentDrv?.carPlate,
         source: 'watchPosition',
       });
+
+      if (fleetWriteInFlight) return;
+      fleetWriteInFlight = true;
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'drivers', user.uid), {
+        isOnline: safeOnline,
+        lat: safeCoord.lat,
+        lng: safeCoord.lng,
+        heading: headingVal,
+        isMoving: movingNow,
+        speedKmh: safeSpeedKmh,
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'drivers_public', user.uid), {
+        isOnline: safeOnline,
+        lat: safeCoord.lat,
+        lng: safeCoord.lng,
+        heading: headingVal,
+        isMoving: movingNow,
+        speedKmh: safeSpeedKmh,
+        updatedAt: serverTimestamp(),
+      });
+      batch
+        .commit()
+        .catch(() => {})
+        .finally(() => {
+          fleetWriteInFlight = false;
+        });
     };
 
-    flushCurrentCoordinates();
-    const bgHeartbeat = window.setInterval(flushCurrentCoordinates, 15000);
+    const syncInterval = window.setInterval(
+      flushCurrentCoordinates,
+      DRIVER_FLEET_GPS_SYNC_INTERVAL_MS
+    );
     const onVisibility = () => {
       flushCurrentCoordinates();
     };
@@ -1608,67 +1732,22 @@ export function DriverView({
     window.addEventListener('pagehide', onVisibility);
 
     return () => {
-      window.clearInterval(bgHeartbeat);
+      window.clearInterval(syncInterval);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onVisibility);
     };
   }, [user, driver?.uid, driver?.status, driver?.isOnline, subActive]);
 
-  // Continuously capture phone/device compass orientation & rotation and stream turns to backend
-  // even while parked, so laptop/customer/admin maps rotate the driver icon smoothly in real time.
+  // Capture local device compass orientation smoothly for the driver HUD; the 5-second GPS sync
+  // loop carries the latest rotationDeg to Firestore/backend without continuous network writes.
   useEffect(() => {
     if (!user || !driver) return;
-    let lastOrientationPushMs = 0;
-    let lastPushedRotationDeg: number | null = null;
 
     return startDeviceOrientationTracker(
       (sample) => {
         if (typeof sample?.rotationDeg !== 'number' || !Number.isFinite(sample.rotationDeg)) return;
         driverRotationDegRef.current = sample.rotationDeg;
         setDriverRotationDeg(sample.rotationDeg);
-
-        const activeDrv = driverRef.current;
-        if (!activeDrv || activeDrv?.status !== 'active') return;
-        const safeOnline = Boolean(driverMetaRef.current?.isOnline && driverMetaRef.current?.subActive);
-        if (!safeOnline) return;
-
-        const now = Date.now();
-        const delta =
-          lastPushedRotationDeg === null
-            ? 180
-            : Math.abs(((sample.rotationDeg - lastPushedRotationDeg + 540) % 360) - 180);
-
-        if (delta < 8 || now - lastOrientationPushMs < 1200) return;
-        const latestFix = latestPhoneFixRef.current;
-        const safeCoord = resolveFirstValidCoord(
-          latestFix ? { lat: latestFix?.lat, lng: latestFix?.lng } : null,
-          { lat: activeDrv?.lat, lng: activeDrv?.lng }
-        );
-        if (!safeCoord) return;
-
-        lastOrientationPushMs = now;
-        lastPushedRotationDeg = sample.rotationDeg;
-        const safeSpeedKmh =
-          typeof activeDrv?.speedKmh === 'number' && Number.isFinite(activeDrv.speedKmh)
-            ? activeDrv.speedKmh
-            : 0;
-        void publishDriverLocationToBackend({
-          user,
-          lat: safeCoord.lat,
-          lng: safeCoord.lng,
-          heading: lastWrittenHeadingRef.current || activeDrv?.heading || sample.rotationDeg,
-          rotationDeg: sample.rotationDeg,
-          speedKmh: safeSpeedKmh,
-          accuracyMeters: latestFix?.accuracyMeters ?? null,
-          isMoving: Boolean(activeDrv?.isMoving),
-          vehicleType: activeDrv?.vehicleType || 'car',
-          rideCategory: resolveDriverRideCategory(activeDrv),
-          displayName: activeDrv?.name,
-          photoUrl: activeDrv?.driverPhoto || user?.photoURL,
-          carModel: activeDrv?.carModel,
-          carPlate: activeDrv?.carPlate,
-          source: 'gps',
-        });
       },
       { minIntervalMs: 180, minDeltaDeg: 4 }
     );
@@ -2468,7 +2547,6 @@ export function DriverView({
 
     markDriverHandledOffer(rideId);
     markDriverNotifiedOffer(rideId);
-    markRidePermanentlyCancelled(rideId);
     setIncomingOffer(null);
     onFocusedRideConsumed?.();
     try {
@@ -2477,6 +2555,14 @@ export function DriverView({
       // Non-fatal
     }
 
+    // If this was an open unassigned pending request, dismiss locally so other online drivers can still accept it
+    if (!offer.currentOfferDriverId || offer.currentOfferDriverId !== driverUidValue) {
+      setTripNotice('Pending ride request dismissed. Status remains Available.');
+      setTripActionBusy(false);
+      return;
+    }
+
+    markRidePermanentlyCancelled(rideId);
     try {
       await terminateRidePermanently({
         ride: offer,

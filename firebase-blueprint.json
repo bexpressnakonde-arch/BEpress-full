@@ -237,6 +237,7 @@
         "paidMarkedByDriver": { "type": "boolean" },
         "rating": { "type": "number" },
         "ratingComment": { "type": "string", "maxLength": 300 },
+        "expireAt": { "type": "string", "format": "date-time", "description": "Firestore Time-to-Live (TTL) auto-deletion timestamp set to 48 hours after ride creation" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
